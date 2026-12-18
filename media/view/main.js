@@ -670,6 +670,7 @@ function syncProgressUi(now = performance.now()) {
 	const dt = Math.min(100, Math.max(0, now - lastTickAt));
 	lastTickAt = now;
 	if (!state || !state.durationMs) {
+		ensureProgressLoop();
 		return;
 	}
 	if (!state.paused && !seeking() && clockDriftMs !== 0 && dt > 0) {
@@ -694,7 +695,7 @@ function syncProgressUi(now = performance.now()) {
 	if (el('remaining').textContent !== totalText) {
 		el('remaining').textContent = totalText;
 	}
-	if (!seeking() && Math.abs(ratio - lastBarRatio) >= 0.00001) {
+	if (!seeking() && Math.abs(ratio - lastBarRatio) >= 0.0005) {
 		lastBarRatio = ratio;
 		setScrubRatio('seek-wrap', 'seek', ratio);
 	}
@@ -705,13 +706,13 @@ function syncProgressUi(now = performance.now()) {
 		if (el('now-remaining').textContent !== remainingText) {
 			el('now-remaining').textContent = remainingText;
 		}
-		if (!seeking() && Math.abs(ratio - lastNowRatio) >= 0.00001) {
+		if (!seeking() && Math.abs(ratio - lastNowRatio) >= 0.0005) {
 			lastNowRatio = ratio;
 			setScrubRatio('now-seek-wrap', 'now-seek', ratio);
 		}
 	}
 	// When playback reaches the track boundary, actively request fresh state every
-	// 350ms (up to 8 tries) until MusicKit hands over the next track cleanly.
+	// 350ms (up to 8 tries) until playback hands over the next track cleanly.
 	if (!state.paused && position >= duration - 120 && state.trackId) {
 		if (lastEndSyncTrackId !== state.trackId) {
 			lastEndSyncTrackId = state.trackId;
@@ -725,14 +726,45 @@ function syncProgressUi(now = performance.now()) {
 		}
 	}
 	updateLyricsPosition();
+	ensureProgressLoop();
+}
+
+let progressRaf = 0;
+
+function shouldRunProgressLoop() {
+	return !!(state && !state.paused && state.durationMs > 0 && document.visibilityState !== 'hidden');
 }
 
 function tickProgress(now) {
-	requestAnimationFrame(tickProgress);
+	progressRaf = 0;
+	if (!shouldRunProgressLoop()) {
+		return;
+	}
 	syncProgressUi(now);
 }
 
-requestAnimationFrame(tickProgress);
+function ensureProgressLoop() {
+	if (shouldRunProgressLoop()) {
+		if (!progressRaf) {
+			progressRaf = requestAnimationFrame(tickProgress);
+		}
+	} else if (progressRaf) {
+		cancelAnimationFrame(progressRaf);
+		progressRaf = 0;
+	}
+}
+
+document.addEventListener('visibilitychange', () => {
+	document.body.classList.toggle('is-page-hidden', document.hidden);
+	if (!document.hidden) {
+		syncProgressUi();
+	} else if (progressRaf) {
+		cancelAnimationFrame(progressRaf);
+		progressRaf = 0;
+	}
+});
+
+ensureProgressLoop();
 
 // ---------------------------------------------------------------- navigation & sidebar
 
@@ -1365,7 +1397,135 @@ document.addEventListener('keydown', (event) => {
  *   iPod Classic translucent tracklist card on the back, playable in place.
  * - Metallic capsule scrubber bar with A-Z Letter HUD on rapid scrub.
  */
-const CF_POOL = 21; // odd pool: center + 10 covers on each side
+// ---------------------------------------------------------------- GPU Cover Pre-Decoder & Zero-Blur Ambient Canvas
+
+/**
+ * Keeps an LRU pool of off-main-thread pre-decoded Image objects so scrolling
+ * Cover Flow / Shelf / Tape never stalls waiting on synchronous JPEG decode.
+ */
+const predecodeCache = new Map();
+const PREDECODE_MAX = 72;
+
+function predecodeCover(url) {
+	if (!url) {
+		return;
+	}
+	if (predecodeCache.has(url)) {
+		const existing = predecodeCache.get(url);
+		predecodeCache.delete(url);
+		predecodeCache.set(url, existing);
+		return;
+	}
+	const img = new Image();
+	img.decoding = 'async';
+	img.src = url;
+	if (typeof img.decode === 'function') {
+		img.decode().catch(() => {});
+	}
+	predecodeCache.set(url, img);
+	if (predecodeCache.size > PREDECODE_MAX) {
+		const oldestKey = predecodeCache.keys().next().value;
+		predecodeCache.delete(oldestKey);
+	}
+}
+
+/**
+ * Renders a pre-blurred 64x64 ambient backdrop onto a tiny `<canvas>` ONCE per
+ * cover change (<0.4ms) and lets the GPU stretch it via hardware bilinear scaling
+ * with zero live full-screen CSS `filter: blur(...)` cost during animations.
+ */
+const ambientBitmapCache = new Map();
+const AMBIENT_CACHE_MAX = 24;
+
+function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate = 1.65) {
+	if (!container || !canvas) {
+		return;
+	}
+	const key = `${url}|${brightness}|${saturate}`;
+	container.dataset.ambientKey = key;
+	if (!url) {
+		const ctx = canvas.getContext('2d');
+		if (ctx) {
+			ctx.clearRect(0, 0, canvas.width, canvas.height);
+		}
+		container.style.opacity = '0';
+		return;
+	}
+	const drawSource = (source) => {
+		if (container.dataset.ambientKey !== key) {
+			return;
+		}
+		const ctx = canvas.getContext('2d');
+		if (!ctx) {
+			return;
+		}
+		ctx.save();
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		ctx.filter = `blur(7px) saturate(${saturate}) brightness(${brightness})`;
+		ctx.drawImage(source, -10, -10, canvas.width + 20, canvas.height + 20);
+		ctx.restore();
+		container.classList.add('has-canvas');
+		container.style.opacity = '';
+	};
+
+	const cached = ambientBitmapCache.get(url);
+	if (cached) {
+		ambientBitmapCache.delete(url);
+		ambientBitmapCache.set(url, cached);
+		drawSource(cached);
+		return;
+	}
+
+	const img = new Image();
+	img.crossOrigin = 'anonymous';
+	img.decoding = 'async';
+	img.onload = () => {
+		if (ambientBitmapCache.size >= AMBIENT_CACHE_MAX) {
+			ambientBitmapCache.delete(ambientBitmapCache.keys().next().value);
+		}
+		ambientBitmapCache.set(url, img);
+		drawSource(img);
+	};
+	img.onerror = () => {
+		if (container.dataset.ambientKey !== key) {
+			return;
+		}
+		container.classList.remove('has-canvas');
+		container.style.backgroundImage = `url("${url}")`;
+		container.style.opacity = '';
+	};
+	img.src = url;
+}
+
+function isLightTheme() {
+	return document.body.classList.contains('vscode-light');
+}
+
+// Re-tint ambient canvases if VS Code switches between dark and light theme live.
+new MutationObserver(() => {
+	const light = isLightTheme();
+	if (coverFlow && coverFlow._lastAmbientSrc && coverFlow.ambientEl && coverFlow.ambientCanvas) {
+		paintAmbientCanvas(
+			coverFlow.ambientEl,
+			coverFlow.ambientCanvas,
+			coverFlow._lastAmbientSrc,
+			light ? 1.18 : 0.52,
+			light ? 1.38 : 1.58,
+		);
+	}
+	const bgEl = el('now-bg-img');
+	if (bgEl && bgEl._ambientCanvas && lastNowArtworkUrl) {
+		paintAmbientCanvas(
+			bgEl,
+			bgEl._ambientCanvas,
+			artSize(lastNowArtworkUrl, 300),
+			light ? 1.18 : 0.58,
+			light ? 1.45 : 1.65,
+		);
+	}
+}).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+const CF_POOL = 15; // odd pool: center + 7 covers on each side (30% fewer 3D GPU layers)
 const CF_HALF = (CF_POOL - 1) / 2;
 
 function smoothstep(edge0, edge1, x) {
@@ -1404,9 +1564,9 @@ function cfTransform(k, size, mode = 'coverflow', turnedOffset = 0) {
 		const ry = isOpeningCenter ? 0 : tapePivot * sideRy;
 		const z = (isOpeningCenter ? 84 : (1 - tapePivot) * 76) - tapePivot * 36 - Math.max(0, abs - 1) * 8;
 		const scale = (1 - tapePivot) * 1.06 + tapePivot * (1 - Math.min(0.14, 0.06 + Math.max(0, abs - 1) * 0.012));
-		const shade = tapePivot * 0.18 + Math.min(0.32, Math.max(0, abs - 1) * 0.05);
-		const fadeStart = CF_HALF - 1.5;
-		const opacity = abs <= fadeStart ? 1 : Math.max(0, 1 - (abs - fadeStart) / 1.5);
+		const shade = tapePivot * 0.18 + Math.min(0.48, Math.max(0, abs - 1) * 0.08);
+		// Keep opacity = 1 on 3D tape boxes so Chromium never flattens preserve-3d into 2D!
+		const opacity = abs < CF_HALF ? 1 : 0;
 		return { x, z, ry, scale, shade, opacity };
 	}
 
@@ -1426,9 +1586,16 @@ function cfTransform(k, size, mode = 'coverflow', turnedOffset = 0) {
 	const scale = 1 - pivot * 0.13 - Math.min(0.14, Math.max(0, abs - 1) * 0.015);
 	const shade = pivot * 0.3 + Math.min(0.44, Math.max(0, abs - 1) * 0.06);
 
-	// Smooth edge fade only on the outermost 1.5 slots so covers never pop in/out abruptly
+	// Keep opacity = 1 on 3D shelf boxes so Chromium never flattens preserve-3d; flat Cover Flow fades smoothly.
 	const fadeStart = CF_HALF - 1.5;
-	const opacity = abs <= fadeStart ? 1 : Math.max(0, 1 - (abs - fadeStart) / 1.5);
+	const opacity =
+		mode === 'shelf'
+			? abs < CF_HALF
+				? 1
+				: 0
+			: abs <= fadeStart
+				? 1
+				: Math.max(0, 1 - (abs - fadeStart) / 1.5);
 
 	return { x, z, ry, scale, shade, opacity };
 }
@@ -1443,6 +1610,7 @@ class CoverFlow {
 		this.vel = 0;
 		this.pool = [];
 		this.raf = 0;
+		this.dragRaf = 0;
 		this.lastTs = 0;
 		this.dragging = false;
 		this.dragDist = 0;
@@ -1463,9 +1631,16 @@ class CoverFlow {
 		const ambient = document.createElement('div');
 		ambient.className = 'cf-ambient';
 		ambient.setAttribute('aria-hidden', 'true');
+		const ambientCanvas = document.createElement('canvas');
+		ambientCanvas.className = 'cf-ambient-canvas';
+		ambientCanvas.width = 64;
+		ambientCanvas.height = 64;
+		ambient.appendChild(ambientCanvas);
 		wrap.appendChild(ambient);
 		this.ambientEl = ambient;
+		this.ambientCanvas = ambientCanvas;
 		this._lastAmbientSrc = '';
+		this._lastCentre = -1;
 
 		const stage = document.createElement('div');
 		stage.className = 'cf-stage';
@@ -1512,7 +1687,7 @@ class CoverFlow {
 
 		const spineHtml = (side) => `
 			<div class="cf-spine cf-spine-${side}" aria-hidden="true">
-				<div class="cf-spine-bg"><img class="cf-spine-img" alt="" draggable="false"></div>
+				<div class="cf-spine-bg"><img class="cf-spine-img" alt="" draggable="false" decoding="async"></div>
 				<span class="cf-spine-year"></span>
 				<span class="cf-spine-title"><span class="cf-spine-t"></span><span class="cf-spine-artist"></span></span>
 				<span class="cf-spine-dot"></span>
@@ -1529,7 +1704,7 @@ class CoverFlow {
 						<div class="cf-inner-tape-slot"></div>
 					</div>
 					<div class="cf-face cf-front">
-						<img class="cf-art" alt="" draggable="false">
+						<img class="cf-art" alt="" draggable="false" decoding="async">
 						<div class="cf-shade"></div>
 						<button class="cf-info-badge" type="button" title="翻转查看曲目列表">
 							${svgUse('ic-info')}
@@ -1560,11 +1735,12 @@ class CoverFlow {
 					${spineHtml('left')}
 					${spineHtml('right')}
 					<div class="cf-edge-top" aria-hidden="true"></div>
+					<div class="cf-edge-bottom" aria-hidden="true"></div>
 				</div>
 				<div class="cf-tape-pull" aria-hidden="true"></div>
 				<div class="cf-shelf-shadow" aria-hidden="true"></div>
 				<div class="cf-reflect" aria-hidden="true">
-					<img class="cf-reflect-img" alt="" draggable="false">
+					<img class="cf-reflect-img" alt="" draggable="false" decoding="async">
 				</div>`;
 
 			node.addEventListener('click', (event) => {
@@ -1702,6 +1878,7 @@ class CoverFlow {
 				stage.setPointerCapture(this.pointerId);
 				stage.classList.add('is-dragging');
 				this.wrap?.classList.add('is-moving');
+				document.body.classList.add('is-cf-moving');
 				this.openingIndex = null;
 				if (this.flippedIndex !== null) {
 					this.unflip();
@@ -1720,12 +1897,22 @@ class CoverFlow {
 			while (this.dragSamples.length > 5 && now - this.dragSamples[0].t > 120) {
 				this.dragSamples.shift();
 			}
-			this.paint();
+			// Coalesce high-frequency macOS trackpad/pointer events to 1 paint per VSync frame.
+			if (!this.dragRaf) {
+				this.dragRaf = requestAnimationFrame(() => {
+					this.dragRaf = 0;
+					this.paint();
+				});
+			}
 		});
 
 		const endDrag = (event) => {
 			if (!this.dragging) {
 				return;
+			}
+			if (this.dragRaf) {
+				cancelAnimationFrame(this.dragRaf);
+				this.dragRaf = 0;
 			}
 			const wasDrag = this.captured;
 			this.dragging = false;
@@ -1871,7 +2058,7 @@ class CoverFlow {
 			this.paint();
 			node.classList.add('is-case-open');
 
-			// Step 2: after front lid swings open & neighbors move aside, lift tape straight up out of case
+			// Step 2: after front lid swings open & neighbors move aside, lift tape smoothly out of case
 			setTimeout(() => {
 				const insideEl = node.querySelector('.cf-case-inside') || cardEl;
 				const insideRect = insideEl.getBoundingClientRect();
@@ -1885,6 +2072,7 @@ class CoverFlow {
 				const tapeGhost = wrap.firstElementChild;
 				tapeGhost.style.left = `${originLeft}px`;
 				tapeGhost.style.top = `${originTop}px`;
+				tapeGhost.style.transition = 'transform 360ms cubic-bezier(0.32, 0.04, 0.24, 1)';
 				tapeGhost.style.transform = `translate3d(0px, 0px, 0px) rotateZ(-90deg) scale(${innerScale.toFixed(4)})`;
 				document.body.appendChild(tapeGhost);
 
@@ -1894,10 +2082,10 @@ class CoverFlow {
 				void tapeGhost.offsetWidth;
 				const liftScale = Math.min(1.0, innerScale * 1.06);
 				requestAnimationFrame(() => {
-					tapeGhost.style.transform = `translate3d(0px, -118px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
+					tapeGhost.style.transform = `translate3d(0px, -124px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
 				});
 
-				// Step 3: rotate horizontal & fly smoothly to exact 280x178 detail hero-tape via pure GPU transform
+				// Step 3: rotate horizontal & glide smoothly to exact 280x178 detail hero-tape
 				setTimeout(() => {
 					this._extracting = false;
 					openDetail(
@@ -1911,8 +2099,8 @@ class CoverFlow {
 							tapeEl: tapeGhost,
 						},
 					);
-				}, 320);
-			}, 360);
+				}, 340);
+			}, 340);
 			return;
 		}
 		const artEl = node ? node.querySelector('.cf-art') : null;
@@ -2071,6 +2259,7 @@ class CoverFlow {
 			return;
 		}
 		this.wrap?.classList.add('is-moving');
+		document.body.classList.add('is-cf-moving');
 		this.lastTs = performance.now();
 		const step = (ts) => {
 			this.raf = 0;
@@ -2081,9 +2270,8 @@ class CoverFlow {
 			const dt = Math.min(0.033, Math.max(0.001, (ts - this.lastTs) / 1000));
 			this.lastTs = ts;
 
-			// True critically-damped spring: preserves velocity across wheel/drag/click
-			// so albums glide into center in one continuous, hitch-free motion.
-			const stiffness = 145;
+			// True critically-damped spring: smooth, weighted glide without jitter.
+			const stiffness = 115;
 			const damping = 2 * Math.sqrt(stiffness);
 			const disp = this.pos - this.target;
 			const accel = -stiffness * disp - damping * this.vel;
@@ -2094,7 +2282,9 @@ class CoverFlow {
 				this.pos = this.target;
 				this.vel = 0;
 				this.wrap?.classList.remove('is-moving');
+				document.body.classList.remove('is-cf-moving');
 				this.paint();
+				this.upgradeCenterRetina();
 				lastCoverFlowPos = Math.round(this.pos);
 				saveUiState();
 				return;
@@ -2105,6 +2295,41 @@ class CoverFlow {
 		this.raf = requestAnimationFrame(step);
 	}
 
+	prewarmAround(centre) {
+		const max = this.albums.length - 1;
+		for (let offset = 0; offset <= 12; offset += 1) {
+			const idxA = centre + offset;
+			const idxB = centre - offset;
+			if (idxA <= max) {
+				const u = this.albums[idxA]?.artworkUrl;
+				if (u) {
+					predecodeCover(artSize(u, 300));
+				}
+			}
+			if (offset > 0 && idxB >= 0) {
+				const u = this.albums[idxB]?.artworkUrl;
+				if (u) {
+					predecodeCover(artSize(u, 300));
+				}
+			}
+		}
+	}
+
+	upgradeCenterRetina() {
+		const centre = Math.round(this.pos);
+		const node = this.nodeForIndex(centre);
+		const album = this.albums[centre];
+		if (!node || !album?.artworkUrl) {
+			return;
+		}
+		const hiSrc = artSize(album.artworkUrl, 600);
+		const artImg = node._refs ? node._refs.artImg : node.querySelector('.cf-art');
+		if (artImg && artImg.src !== hiSrc) {
+			predecodeCover(hiSrc);
+			artImg.src = hiSrc;
+		}
+	}
+
 	paint() {
 		const centre = Math.round(this.pos);
 		const first = Math.max(0, centre - CF_HALF);
@@ -2113,36 +2338,61 @@ class CoverFlow {
 
 		for (let index = first; index <= last; index += 1) {
 			const node = this.pool[((index % CF_POOL) + CF_POOL) % CF_POOL];
+			let refs = node._refs;
+			if (!refs) {
+				refs = {
+					artImg: node.querySelector('.cf-art'),
+					refImg: node.querySelector('.cf-reflect-img'),
+					shadeEl: node.querySelector('.cf-shade'),
+					spineImgs: node.querySelectorAll('.cf-spine-img'),
+					spineYears: node.querySelectorAll('.cf-spine-year'),
+					spineTitles: node.querySelectorAll('.cf-spine-t'),
+					spineArtists: node.querySelectorAll('.cf-spine-artist'),
+				};
+				node._refs = refs;
+			}
 			if (node.dataset.index !== String(index)) {
 				const album = this.albums[index];
 				node.dataset.index = String(index);
 				node.classList.remove('is-flipped');
-				const src = album.artworkUrl ? artSize(album.artworkUrl, 500) : '';
-				const artImg = node.querySelector('.cf-art');
-				const refImg = node.querySelector('.cf-reflect-img');
-				artImg.classList.remove('is-broken');
-				refImg.classList.remove('is-broken');
+				// Use 300px bucket for ~220px cards (4x less decode & GPU texture upload than 600px).
+				const src = album.artworkUrl ? artSize(album.artworkUrl, 300) : '';
+				const { artImg, refImg } = refs;
 				delete artImg.dataset.imgRetry;
 				delete refImg.dataset.imgRetry;
-				artImg.src = src;
-				refImg.src = src;
+				if (src) {
+					artImg.classList.remove('is-broken');
+					refImg.classList.remove('is-broken');
+					artImg.src = src;
+					refImg.src = src;
+				} else {
+					artImg.removeAttribute('src');
+					refImg.removeAttribute('src');
+					artImg.classList.add('is-broken');
+					refImg.classList.add('is-broken');
+				}
 				if (this.mode === 'shelf' || this.mode === 'tape') {
 					const spineSrc = album.artworkUrl ? artSize(album.artworkUrl, 300) : '';
 					if (this.mode === 'tape') {
 						node.style.setProperty('--tape-back-art', src ? `url("${src}")` : 'none');
 					}
-					for (const img of node.querySelectorAll('.cf-spine-img')) {
-						img.classList.remove('is-broken');
+					for (const img of refs.spineImgs) {
 						delete img.dataset.imgRetry;
-						img.src = spineSrc;
+						if (spineSrc) {
+							img.classList.remove('is-broken');
+							img.src = spineSrc;
+						} else {
+							img.removeAttribute('src');
+							img.classList.add('is-broken');
+						}
 					}
-					for (const yr of node.querySelectorAll('.cf-spine-year')) {
+					for (const yr of refs.spineYears) {
 						yr.textContent = album.year || '';
 					}
-					for (const tt of node.querySelectorAll('.cf-spine-t')) {
+					for (const tt of refs.spineTitles) {
 						tt.textContent = album.title || '';
 					}
-					for (const ar of node.querySelectorAll('.cf-spine-artist')) {
+					for (const ar of refs.spineArtists) {
 						ar.textContent = album.artist ? `  ${album.artist}` : '';
 					}
 				}
@@ -2153,29 +2403,51 @@ class CoverFlow {
 
 		for (const node of this.pool) {
 			if (!live.has(node)) {
-				delete node.dataset.index;
-				delete node.dataset.shape;
-				node.classList.remove('is-flipped', 'is-centre', 'is-left', 'is-right');
-				node.style.visibility = 'hidden';
-				node.style.opacity = '0';
-				node.style.transform = 'translate3d(0, 0, -2000px)';
+				const st = node._st;
+				if (!st || st.vis !== false) {
+					delete node.dataset.index;
+					delete node.dataset.shape;
+					node.classList.remove('is-flipped', 'is-centre', 'is-left', 'is-right', 'is-far-reflect');
+					node.style.visibility = 'hidden';
+					node.style.opacity = '0';
+					node.style.transform = 'translate3d(0, 0, -2000px)';
+					node._st = { vis: false };
+				}
 			}
 		}
 
-		const current = this.albums[centre];
-		if (this.ambientEl) {
-			const nextSrc = current && current.artworkUrl ? artSize(current.artworkUrl, 400) : '';
-			if (nextSrc !== this._lastAmbientSrc) {
-				this._lastAmbientSrc = nextSrc;
-				this.ambientEl.style.backgroundImage = nextSrc ? `url("${nextSrc}")` : 'none';
-				this.ambientEl.style.opacity = nextSrc ? '' : '0';
+		if (centre !== this._lastCentre) {
+			this._lastCentre = centre;
+			this.prewarmAround(centre);
+			const current = this.albums[centre];
+			if (this.ambientEl && this.ambientCanvas) {
+				const nextSrc = current && current.artworkUrl ? artSize(current.artworkUrl, 300) : '';
+				if (nextSrc !== this._lastAmbientSrc) {
+					clearTimeout(this.ambientTimer);
+					const applyAmbient = () => {
+						this._lastAmbientSrc = nextSrc;
+						const light = isLightTheme();
+						paintAmbientCanvas(
+							this.ambientEl,
+							this.ambientCanvas,
+							nextSrc,
+							light ? 1.18 : 0.52,
+							light ? 1.38 : 1.58,
+						);
+					};
+					if (this.dragging || this.raf) {
+						this.ambientTimer = setTimeout(applyAmbient, 140);
+					} else {
+						applyAmbient();
+					}
+				}
 			}
-		}
-		el('count').textContent = `${centre + 1} / ${this.albums.length} 张`;
-		this.titleEl.textContent = current ? current.title : '';
-		this.artistEl.textContent = current ? [current.artist, current.year].filter(Boolean).join(' · ') : '';
-		if (this.scrubber && document.activeElement !== this.scrubber) {
-			this.scrubber.value = String(centre);
+			el('count').textContent = `${centre + 1} / ${this.albums.length} 张`;
+			this.titleEl.textContent = current ? current.title : '';
+			this.artistEl.textContent = current ? [current.artist, current.year].filter(Boolean).join(' · ') : '';
+			if (this.scrubber && document.activeElement !== this.scrubber) {
+				this.scrubber.value = String(centre);
+			}
 		}
 	}
 
@@ -2184,33 +2456,83 @@ class CoverFlow {
 		const hasOpening = this.mode === 'tape' && this.openingIndex !== null && Math.abs(this.openingIndex - this.pos) < 0.4;
 		const turnedOffset = isOpening ? 2 : hasOpening ? -2 : 0;
 		const t = cfTransform(k, this.coverSize, this.mode, turnedOffset);
-		if (this.mode === 'tape' && !isOpening) {
+		const st = node._st || (node._st = {});
+
+		if (this.mode === 'tape' && !isOpening && node.classList.contains('is-case-open')) {
 			node.classList.remove('is-case-open');
 		}
-		const isCentre = Math.abs(k) < 0.45;
-		const isFlipped = this.flippedIndex === index;
 
-		node.style.visibility = 'visible';
-		// Only apply opacity on outer fade-out slots so Chromium keeps transform-style: preserve-3d
-		// intact on all inner 3D album boxes (opacity < 1 forces preserve-3d to flatten!).
-		node.style.opacity = t.opacity < 0.999 ? t.opacity.toFixed(3) : '';
-		node.style.transform =
+		if (st.vis !== true) {
+			node.style.visibility = 'visible';
+			st.vis = true;
+		}
+
+		// Pure GPU compositor fast-path: only touch DOM when values actually change.
+		const opStr = t.opacity < 0.999 ? t.opacity.toFixed(3) : '';
+		if (st.op !== opStr) {
+			node.style.opacity = opStr;
+			st.op = opStr;
+		}
+
+		const tx =
 			`translate3d(${t.x.toFixed(1)}px, 0px, ${t.z.toFixed(1)}px) ` +
 			`rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`;
-		node.querySelector('.cf-shade').style.opacity = t.shade.toFixed(3);
-		node.style.zIndex = String(isFlipped ? 250 : 120 - Math.round(Math.abs(k) * 10));
-		node.classList.toggle('is-centre', isCentre);
-		node.classList.toggle('is-left', k < -0.15);
-		node.classList.toggle('is-right', k > 0.15);
+		if (st.tx !== tx) {
+			node.style.transform = tx;
+			st.tx = tx;
+		}
+
+		const shadeStr = t.shade.toFixed(3);
+		if (st.shade !== shadeStr) {
+			const shadeEl = node._refs ? node._refs.shadeEl : node.querySelector('.cf-shade');
+			if (shadeEl) {
+				shadeEl.style.opacity = shadeStr;
+			}
+			st.shade = shadeStr;
+		}
+
+		const isCentre = Math.abs(k) < 0.45;
+		const isLeft = k < -0.15;
+		const isRight = k > 0.15;
+		const isFarReflect = Math.abs(k) > 4.2;
+		const isFlipped = this.flippedIndex === index;
+		const z = isFlipped ? 250 : 120 - Math.round(Math.abs(k) * 10);
+
+		if (st.z !== z) {
+			node.style.zIndex = String(z);
+			st.z = z;
+		}
+		if (st.centre !== isCentre) {
+			node.classList.toggle('is-centre', isCentre);
+			st.centre = isCentre;
+		}
+		if (st.left !== isLeft) {
+			node.classList.toggle('is-left', isLeft);
+			st.left = isLeft;
+		}
+		if (st.right !== isRight) {
+			node.classList.toggle('is-right', isRight);
+			st.right = isRight;
+		}
+		if (st.farReflect !== isFarReflect) {
+			node.classList.toggle('is-far-reflect', isFarReflect);
+			st.farReflect = isFarReflect;
+		}
 	}
 
 	destroy() {
+		document.body.classList.remove('is-cf-moving');
 		if (this.raf) {
 			cancelAnimationFrame(this.raf);
 			this.raf = 0;
 		}
+		if (this.dragRaf) {
+			cancelAnimationFrame(this.dragRaf);
+			this.dragRaf = 0;
+		}
 		clearTimeout(this.wheelTimer);
 		clearTimeout(this.hudTimer);
+		clearTimeout(this.ambientTimer);
 		if (this.resizeObs) {
 			this.resizeObs.disconnect();
 			this.resizeObs = null;
@@ -2890,25 +3212,14 @@ function runFlyCoverTransition(
 		document.body.appendChild(ghost);
 	}
 
-	// Force layout before animating to destination rect
+	// Force layout before animating to destination rect; double-rAF lets detail DOM paint frame 1 cleanly
 	void ghost.offsetWidth;
-	requestAnimationFrame(() => {
-		if (origin.tapeEl) {
-			const dx = toRect.left - origin.originLeft;
-			const dy = toRect.top - origin.originTop;
-			const sx = toRect.width / 280;
-			const sy = toRect.height / 178;
-			ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) rotateZ(0deg) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
-		} else {
-			ghost.style.left = `${toRect.left}px`;
-			ghost.style.top = `${toRect.top}px`;
-			ghost.style.width = `${toRect.width}px`;
-			ghost.style.height = `${toRect.height}px`;
-			ghost.style.borderRadius = targetRadius;
-		}
-	});
-
+	let finished = false;
 	const finish = () => {
+		if (finished) {
+			return;
+		}
+		finished = true;
 		if (origin.tapeEl) {
 			target.classList.add('is-fly-settled');
 		}
@@ -2927,7 +3238,42 @@ function runFlyCoverTransition(
 			ghost.remove();
 		});
 	};
-	setTimeout(finish, 380);
+
+	if (origin.tapeEl) {
+		let flightStarted = false;
+		const onEnd = (ev) => {
+			if (flightStarted && ev.target === ghost && ev.propertyName === 'transform') {
+				ghost.removeEventListener('transitionend', onEnd);
+				finish();
+			}
+		};
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => {
+				ghost.style.transition = 'transform 680ms cubic-bezier(0.38, 0.04, 0.2, 1)';
+				void ghost.offsetWidth;
+				flightStarted = true;
+				ghost.addEventListener('transitionend', onEnd);
+				const dx = toRect.left - origin.originLeft;
+				const dy = toRect.top - origin.originTop;
+				const sx = toRect.width / 280;
+				const sy = toRect.height / 178;
+				ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) rotateZ(0deg) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+			});
+		});
+		setTimeout(() => {
+			ghost.removeEventListener('transitionend', onEnd);
+			finish();
+		}, 820);
+	} else {
+		requestAnimationFrame(() => {
+			ghost.style.left = `${toRect.left}px`;
+			ghost.style.top = `${toRect.top}px`;
+			ghost.style.width = `${toRect.width}px`;
+			ghost.style.height = `${toRect.height}px`;
+			ghost.style.borderRadius = targetRadius;
+		});
+		setTimeout(finish, 380);
+	}
 }
 
 /**
@@ -2995,13 +3341,15 @@ function runTapeReturnTransition(origin, flow) {
 	void tapeGhost.offsetWidth;
 
 	// Step 1: fly from detail hero-tape to above open case while rotating vertical
+	tapeGhost.style.transition = 'transform 600ms cubic-bezier(0.38, 0.04, 0.2, 1)';
 	requestAnimationFrame(() => {
 		flow.wrap?.classList.remove('is-moving');
-		tapeGhost.style.transform = `translate3d(0px, -118px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
+		tapeGhost.style.transform = `translate3d(0px, -124px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
 	});
 
 	// Step 2: lower vertically into the open case tray
 	setTimeout(() => {
+		tapeGhost.style.transition = 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)';
 		tapeGhost.style.transform = `translate3d(0px, 0px, 0px) rotateZ(-90deg) scale(${innerScale.toFixed(4)})`;
 		// Step 3: hand off to inner tape, close lid, then rotate case back to spine-first
 		setTimeout(() => {
@@ -3016,9 +3364,9 @@ function runTapeReturnTransition(origin, flow) {
 				flow.openingIndex = null;
 				flow.turnedIndex = null;
 				flow.paint();
-			}, 320);
-		}, 280);
-	}, 360);
+			}, 340);
+		}, 320);
+	}, 580);
 }
 
 function openDetail(next, from, flyOrigin = null) {
@@ -3140,6 +3488,7 @@ function hero(artworkUrl, title, subtitle, meta, actions, onSubtitleClick = null
 				</div>
 				<div class="hero-sleeve">
 					${imgSrc ? `<img class="hero-art" src="${imgSrc}" alt="">` : '<div class="hero-art"></div>'}
+					<div class="hero-sleeve-edge" aria-hidden="true"></div>
 					<div class="hero-sleeve-tabs" aria-hidden="true"></div>
 					<div class="hero-sleeve-gloss" aria-hidden="true"></div>
 				</div>
@@ -3495,6 +3844,7 @@ function applyNowVisibility(persist = true, animate = true) {
 		nowEl.classList.add('no-anim');
 	}
 	nowEl.classList.toggle('is-open', !!nowVisible);
+	document.body.classList.toggle('is-now-open', !!nowVisible);
 	nowEl.setAttribute('aria-hidden', nowVisible ? 'false' : 'true');
 	if (!nowVisible) {
 		if (animate) {
@@ -3956,6 +4306,34 @@ function renderSongs() {
 			<tbody id="tbody"></tbody>
 		</table>`;
 	const tbody = el('tbody');
+	// Single delegated click listener instead of 3 closures per song row (2,500+ closures saved).
+	tbody.addEventListener('click', (e) => {
+		const row = e.target && e.target.closest ? e.target.closest('tr[data-track-id]') : null;
+		if (!row) {
+			return;
+		}
+		const idx = Number(row.dataset.songIdx);
+		const song = Number.isInteger(idx) ? songs[idx] : undefined;
+		if (!song) {
+			return;
+		}
+		const jumpEl = e.target.closest('[data-jump]');
+		if (jumpEl) {
+			e.stopPropagation();
+			if (jumpEl.dataset.jump === 'artist') {
+				jumpToArtist(song.primaryArtist || song.artist);
+			} else if (jumpEl.dataset.jump === 'album') {
+				const match = (library.albums || []).find(
+					(a) => a.title === song.album && (!song.artist || a.artist === song.artist),
+				);
+				if (match) {
+					openDetail({ kind: 'album', id: match.id, label: match.title }, 'songs');
+				}
+			}
+			return;
+		}
+		send({ type: 'playSongs', trackId: song.id, label: '全部歌曲', shuffled: shuffleOn });
+	});
 	appendSongRows(tbody, songs);
 	scroller().onscroll = () => {
 		const box = scroller();
@@ -3972,8 +4350,9 @@ function appendSongRows(tbody, songs) {
 		const song = songs[i];
 		const row = document.createElement('tr');
 		row.dataset.trackId = song.id;
+		row.dataset.songIdx = String(i);
 		const thumb = song.artworkUrl
-			? `<span class="row-art"><img src="${artSize(song.artworkUrl, 96)}" alt="" loading="lazy"></span>`
+			? `<span class="row-art"><img src="${artSize(song.artworkUrl, 96)}" alt="" loading="lazy" decoding="async"></span>`
 			: `<span class="row-number">${i + 1}</span>`;
 		row.innerHTML = `
 			<td class="col-index">
@@ -3987,23 +4366,6 @@ function appendSongRows(tbody, songs) {
 			<td class="col-artist"><span class="col-link" data-jump="artist">${escapeHtml(song.artist)}</span></td>
 			<td class="col-album"><span class="col-link" data-jump="album">${escapeHtml(song.album)}</span></td>
 			<td class="col-time">${formatMs(song.durationMs)}</td>`;
-
-		row.querySelector('[data-jump="artist"]').addEventListener('click', (e) => {
-			e.stopPropagation();
-			jumpToArtist(song.primaryArtist || song.artist);
-		});
-		row.querySelector('[data-jump="album"]').addEventListener('click', (e) => {
-			e.stopPropagation();
-			const match = (library.albums || []).find(
-				(a) => a.title === song.album && (!song.artist || a.artist === song.artist),
-			);
-			if (match) {
-				openDetail({ kind: 'album', id: match.id, label: match.title }, 'songs');
-			}
-		});
-		row.addEventListener('click', () => {
-			send({ type: 'playSongs', trackId: song.id, label: '全部歌曲', shuffled: shuffleOn });
-		});
 		fragment.appendChild(row);
 	}
 	rendered = end;
@@ -4015,12 +4377,20 @@ function markPlayingRow() {
 	const currentId = state && state.trackId ? state.trackId : null;
 	const paused = !state || state.paused;
 
-	for (const row of document.querySelectorAll('#tbody tr, .track-row, .compact-song, .cf-back-row')) {
-		const isPlaying = !!currentId && row.dataset.trackId === currentId;
-		row.classList.toggle('playing', isPlaying);
+	// Targeted DOM update: only touch previously-playing and newly-playing rows instead of scanning all 800+ rows.
+	for (const prev of document.querySelectorAll('.playing[data-track-id]')) {
+		if (!currentId || prev.dataset.trackId !== currentId) {
+			prev.classList.remove('playing');
+		}
 	}
-	for (const eq of document.querySelectorAll('.eq')) {
-		eq.classList.toggle('is-paused', paused);
+	if (currentId) {
+		const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(currentId) : currentId.replace(/"/g, '\\"');
+		for (const hit of document.querySelectorAll(`[data-track-id="${escaped}"]`)) {
+			hit.classList.add('playing');
+			for (const eq of hit.querySelectorAll('.eq')) {
+				eq.classList.toggle('is-paused', paused);
+			}
+		}
 	}
 	const disc = document.querySelector('.hero-case .hero-disc');
 	if (disc) {
@@ -4072,6 +4442,7 @@ function renderAlbums() {
 		// Measure synchronously now that stage is in the DOM so 3D rect is exact on frame 0
 		coverFlow.measureSize();
 		coverFlow.paint();
+		coverFlow.upgradeCenterRetina();
 		if (returnFly) {
 			if (viewMode === 'tape' && returnFly.isTape) {
 				runTapeReturnTransition(returnFly, coverFlow);
@@ -4283,7 +4654,22 @@ function renderSettings() {
 		{ text: '刷新', onClick: () => send({ type: 'refresh' }) },
 	]);
 
-	row('播放引擎', 'MusicKit（资料库条目可完整播放）', escapeHtml(settings?.origin ?? ''), []);
+	const backendOpts = Array.isArray(settings?.backendOptions) && settings.backendOptions.length
+		? settings.backendOptions
+		: [{ value: 'auto', label: '自动' }];
+	const engineHint =
+		settings?.backendId === 'macos-app'
+			? '当前：macOS 原生 Music.app（支持无损音质，免网页登录）'
+			: `当前：${settings?.origin ?? '网页引擎'}（跨平台无 App 模式）`;
+	if (backendOpts.length > 1) {
+		row('播放引擎', engineHint, '', [], {
+			value: settings?.backendMode || 'auto',
+			options: backendOpts,
+			onChange: (value) => send({ type: 'setBackend', value }),
+		});
+	} else {
+		row('播放引擎', engineHint, escapeHtml(settings?.origin ?? ''), []);
+	}
 	row('地区', '必须与账号一致，否则仅能试听', escapeHtml(settings?.storefront ?? ''), []);
 	const isEnMeta = !settings || settings.metadataLanguage !== 'storefront';
 	row('元数据语言', '歌名、艺人、专辑的显示语言（歌词始终保持原语言）', '', [], {
@@ -4555,21 +4941,32 @@ function updateNow() {
 	updateNowQuality(state.audioQuality || null);
 	el('now-tape-title').textContent = [state.title, state.artist].filter(Boolean).join(' · ');
 	const bigUrl = state.artworkUrl ? artSize(state.artworkUrl, 640) : '';
+	const bgUrl = state.artworkUrl ? artSize(state.artworkUrl, 300) : '';
 	if (bigUrl !== lastNowArtworkUrl) {
 		lastNowArtworkUrl = bigUrl;
+		if (!bgImg._ambientCanvas) {
+			const c = document.createElement('canvas');
+			c.className = 'now-bg-canvas';
+			c.width = 64;
+			c.height = 64;
+			bgImg.appendChild(c);
+			bgImg._ambientCanvas = c;
+		}
 		if (bigUrl) {
 			el('now-art').src = bigUrl;
 			el('now-cd-label').src = bigUrl;
 			el('now-cd-label').dataset.empty = 'false';
 			el('now-tape-art').src = bigUrl;
 			el('now-tape-art').hidden = false;
-			bgImg.style.backgroundImage = `url("${bigUrl}")`;
+			const light = isLightTheme();
+			paintAmbientCanvas(bgImg, bgImg._ambientCanvas, bgUrl, light ? 1.18 : 0.58, light ? 1.45 : 1.65);
 		} else {
 			el('now-art').removeAttribute('src');
 			el('now-cd-label').removeAttribute('src');
 			el('now-cd-label').dataset.empty = 'true';
 			el('now-tape-art').removeAttribute('src');
 			el('now-tape-art').hidden = true;
+			paintAmbientCanvas(bgImg, bgImg._ambientCanvas, '');
 			bgImg.style.backgroundImage = '';
 		}
 	}

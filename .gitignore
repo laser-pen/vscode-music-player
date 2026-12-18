@@ -4,3 +4,5 @@ out/
 
 probe/__pycache__/
 probe/.smoke-storage/
+
+bridge/bin/

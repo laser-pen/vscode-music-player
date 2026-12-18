@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { assignPrimaryArtists, deriveArtists, enrichAndCleanAlbums, LibrarySource } from './api/library';
-import { TokenManager } from './api/tokens';
+import { assignPrimaryArtists, deriveArtists, enrichAndCleanAlbums } from './api/library';
+import type { LibraryProvider } from './api/provider';
+import type { TokenManager } from './api/tokens';
 import {
 	LIBRARY_SCHEMA,
 	type AudioTier,
@@ -18,8 +19,8 @@ import { BinaryCoverCache, JsonCache, type CoverStore } from './cache';
 import { diagnostics } from './diagnostics';
 import type { Lyrics } from './lyrics/lrc';
 import { LyricsService } from './lyrics/service';
-import { CdpBridge } from './play/bridge';
-import { MusicKitBackend, type AuthState } from './play/musickit-backend';
+import type { AuthState, BackendMode, PlaybackBackend } from './play/backend';
+import { createMusicRuntime, listBackendOptions, type MusicRuntime } from './play/runtime';
 import {
 	readJsonFile,
 	resolveSharedCacheDir,
@@ -70,10 +71,14 @@ let panel: vscode.WebviewPanel | undefined;
 let status: vscode.StatusBarItem | undefined;
 let windowViewState: SavedViewState | undefined;
 let viewStateSaveTimer: ReturnType<typeof setTimeout> | undefined;
-let bridge: CdpBridge | undefined;
-let backend: MusicKitBackend | undefined;
+let runtime: MusicRuntime | undefined;
+let backend: PlaybackBackend | undefined;
 let tokens: TokenManager | undefined;
-let source: LibrarySource | undefined;
+let source: LibraryProvider | undefined;
+let unsubBackendPush: (() => void) | undefined;
+let unsubLibraryUpdated: (() => void) | undefined;
+let extensionCtx: vscode.ExtensionContext | undefined;
+let isProbeMode = false;
 let library: Library | undefined;
 let lastState: NowPlaying | undefined;
 let backendAuthOk = false;
@@ -103,21 +108,26 @@ let cache:
 			tracks: JsonCache<Track[]>;
 			covers: CoverStore;
 			audioTraits: JsonCache<string[]>;
+			macArtwork: JsonCache<string | null>;
 	  }
 	| undefined;
 let lyricsService: LyricsService | undefined;
 const inFlightTraits = new Set<string>();
 
+function backendFileSuffix(): string {
+	return runtime?.id === 'macos-app' ? '-macos-app' : '';
+}
+
 function libraryFile(): string {
-	return path.join(sharedCacheDir, 'library.json');
+	return path.join(sharedCacheDir, `library${backendFileSuffix()}.json`);
 }
 
 function sessionFile(): string {
-	return path.join(sharedCacheDir, 'session.json');
+	return path.join(sharedCacheDir, `session${backendFileSuffix()}.json`);
 }
 
 function queueFile(): string {
-	return path.join(sharedCacheDir, 'queue.json');
+	return path.join(sharedCacheDir, `queue${backendFileSuffix()}.json`);
 }
 
 function saveSession(patch: Partial<SharedSession>): void {
@@ -156,59 +166,57 @@ function reloadSharedQueueIfNewer(playingTrackId?: string): boolean {
 	return true;
 }
 
-export function activate(context: vscode.ExtensionContext): void {
-	diagnostics.init();
-	const isProbe = context.extension.packageJSON?.version === '0.0.0-probe';
-	windowViewState = isProbe ? undefined : context.workspaceState.get<SavedViewState>('viewState');
-	sharedCacheDir = isProbe
-		? context.globalStorageUri.fsPath
-		: resolveSharedCacheDir(context.globalStorageUri.fsPath);
-	session = readJsonFile<SharedSession>(sessionFile()) ?? {};
+function readBackendMode(): BackendMode {
+	const raw = vscode.workspace.getConfiguration('music').get<string>('backend', 'auto');
+	return raw === 'browser' || raw === 'macos-app' ? raw : 'auto';
+}
 
-	cache = {
-		lyrics: new JsonCache<Lyrics | null>(sharedCacheDir, 'lyrics', 400),
-		tracks: new JsonCache<Track[]>(sharedCacheDir, 'tracks', 300),
-		covers: new BinaryCoverCache(sharedCacheDir, 'covers', 80),
-		audioTraits: new JsonCache<string[]>(sharedCacheDir, 'audio-traits', 1000),
-	};
-	lyricsService = new LyricsService(cache.lyrics);
-	useCoverCache(cache.covers);
-	diagnostics.info(
-		'cache',
-		`shared dir ${sharedCacheDir}; lyrics ${cache.lyrics.size}, tracks ${cache.tracks.size}, covers ${cache.covers.size}`,
-	);
-	diagnostics.info('activate', `extension ${context.extension.packageJSON.version} starting`);
+function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
+	stopAuthWatcher();
+	stopPlayingWatchdog();
+	if (pendingSkipTimer) {
+		clearTimeout(pendingSkipTimer);
+		pendingSkipTimer = undefined;
+	}
+	unsubBackendPush?.();
+	unsubBackendPush = undefined;
+	unsubLibraryUpdated?.();
+	unsubLibraryUpdated = undefined;
+	runtime?.dispose();
+	runtime = undefined;
+	backend = undefined;
+	source = undefined;
+	tokens = undefined;
+	resumePromise = undefined;
+	lastState = undefined;
+	lastStateAt = 0;
+	lastMkState = undefined;
+	backendAuthOk = false;
+	library = undefined;
+	needsRefreshOnOpen = false;
+	lastQueueFileUpdatedAt = 0;
+	queue.reset([], 0, false);
 
 	const config = vscode.workspace.getConfiguration('music');
+	const mode = readBackendMode();
 	const storefront = config.get<string>('storefront', 'jp') || 'jp';
 	const metadataLanguage = () =>
 		vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'en-US') || 'en-US';
 	const graceSeconds = Math.max(0, config.get<number>('backgroundGraceSeconds', 300));
-	const startLang = metadataLanguage();
-	const startQuery = startLang !== 'storefront' ? `?l=${encodeURIComponent(startLang)}` : '';
+	const browserPath = (config.get<string>('browserPath', '') || '').trim() || undefined;
 
-	bridge = new CdpBridge(path.join(context.extensionUri.fsPath, 'bridge', 'cdp-bridge.ps1'), {
-		port: config.get<number>('debugPort', 9223),
-		startUrl: `${MUSICKIT_ORIGIN}/${storefront}/library/songs${startQuery}`,
-		graceSeconds,
-	});
-	backend = new MusicKitBackend(bridge, storefront, MUSICKIT_ORIGIN);
-
-	// Subscribe to real-time MusicKit push events (playbackState, track, volume)
-	backend.onStatePush((pushed, raw) => {
-		if (typeof raw.authorized === 'boolean' && raw.authorized !== backendAuthOk) {
-			backendAuthOk = raw.authorized;
-			if (raw.authorized) {
-				saveSession({ wasAuthorized: true });
-			}
-			void pushAuth();
-		}
-		applyIncomingState(pushed, raw.state);
-	});
-
-	tokens = new TokenManager(
+	const nextRuntime = createMusicRuntime({
+		mode,
+		extensionPath: context.extensionUri.fsPath,
 		storefront,
-		{
+		origin: MUSICKIT_ORIGIN,
+		debugPort: config.get<number>('debugPort', 9223),
+		graceSeconds,
+		browserPath,
+		metadataLanguage,
+		trackCache: cache!.tracks,
+		macArtworkCache: cache!.macArtwork,
+		devTokenStore: {
 			get: <T>(key: string) => {
 				if (key === 'devToken') {
 					return (session.devToken ?? context.globalState.get<T>(key)) as T | undefined;
@@ -223,62 +231,52 @@ export function activate(context: vscode.ExtensionContext): void {
 				}
 			},
 		},
-		context.secrets
+		secrets: context.secrets
 			? {
 					get: (k) => Promise.resolve(context.secrets.get(k)),
 					set: (k, v) => Promise.resolve(context.secrets.store(k, v)),
 					delete: (k) => Promise.resolve(context.secrets.delete(k)),
 				}
 			: undefined,
-	);
+	});
 
-	const activeBridge = bridge;
-	const activeTokens = tokens;
-	source = new LibrarySource(
-		activeTokens,
-		(forceRefresh) => activeTokens.getUserToken(activeBridge, !!forceRefresh),
-		cache.tracks,
-		metadataLanguage,
-	);
+	runtime = nextRuntime;
+	backend = nextRuntime.backend;
+	source = nextRuntime.libraryProvider;
+	tokens = nextRuntime.tokens;
+	session = readJsonFile<SharedSession>(sessionFile()) ?? {};
 
-	status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-	status.command = 'music.openPlayer';
-	setStatusText(undefined);
-	if (config.get<boolean>('showStatusBar', true)) {
-		status.show();
+	diagnostics.info('runtime', `initialized backend=${nextRuntime.id} (configured=${mode})`);
+
+	unsubBackendPush = backend.onStatePush((pushed, meta) => {
+		if (typeof meta?.authorized === 'boolean' && meta.authorized !== backendAuthOk) {
+			backendAuthOk = meta.authorized;
+			if (meta.authorized) {
+				saveSession({ wasAuthorized: true });
+			}
+			void pushAuth();
+		}
+		applyIncomingState(pushed, meta?.stateCode);
+	});
+
+	if (source.onLibraryUpdated) {
+		unsubLibraryUpdated = source.onLibraryUpdated((updated) => {
+			if (runtime !== nextRuntime) {
+				return;
+			}
+			library = updated;
+			void writeJsonFileAtomic(libraryFile(), updated);
+			void panel?.webview.postMessage({ type: 'library', library: updated });
+			if (lastState) {
+				applyIncomingState(lastState, lastMkState);
+			}
+		});
 	}
 
-	context.subscriptions.push(
-		status,
-		{
-			dispose: () => {
-				stopPlayingWatchdog();
-				if (pendingSkipTimer) {
-					clearTimeout(pendingSkipTimer);
-					pendingSkipTimer = undefined;
-				}
-				bridge?.dispose();
-			},
-		},
-		...(vscode.window.onDidChangeActiveColorTheme
-			? [vscode.window.onDidChangeActiveColorTheme(() => setStatusText(lastState))]
-			: []),
-		vscode.commands.registerCommand('music.openPlayer', () => openPanel(context)),
-		vscode.commands.registerCommand('music.playPause', () => togglePlayPause()),
-		vscode.commands.registerCommand('music.next', () => skip(1)),
-		vscode.commands.registerCommand('music.previous', () => skip(-1)),
-		vscode.commands.registerCommand('music.refreshLibrary', () =>
-			void refreshLibrary().then(() => vscode.window.showInformationMessage('资料库已刷新')),
-		),
-		vscode.commands.registerCommand('music.signIn', () => void signIn()),
-		vscode.commands.registerCommand('music.logout', () => void signOut()),
-		vscode.commands.registerCommand('music.showDiagnostics', () => diagnostics.show()),
-	);
-
-	// Restore shared library snapshot (with one-time migration from legacy globalState).
+	// Restore shared library snapshot (with one-time migration from legacy globalState for browser).
 	let cached = readJsonFile<Library>(libraryFile());
 	let fromLegacy = false;
-	if (!cached) {
+	if (!cached && nextRuntime.id === 'browser') {
 		const legacy = context.globalState.get<Library>('library');
 		if (legacy) {
 			cached = legacy;
@@ -286,7 +284,12 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	}
 
-	const restored = cached ? reviveLibrary(cached, isProbe ? undefined : metadataLanguage()) : undefined;
+	const expectedLang = isProbe
+		? undefined
+		: nextRuntime.id === 'macos-app'
+			? 'macos-app-v2'
+			: metadataLanguage();
+	const restored = cached ? reviveLibrary(cached, expectedLang) : undefined;
 	if (restored) {
 		library = restored.library;
 		if (fromLegacy && !isProbe) {
@@ -297,10 +300,14 @@ export function activate(context: vscode.ExtensionContext): void {
 			saveSession({ wasAuthorized: true });
 		}
 		const ageMs = Date.now() - (restored.library.fetchedAt || 0);
-		if (restored.stale || ageMs > LIBRARY_TTL_MS) {
+		const macCoversMissing =
+			nextRuntime.id === 'macos-app' &&
+			restored.library.albums.length > 0 &&
+			restored.library.albums.filter((a) => !!a.artworkUrl).length < restored.library.albums.length * 0.5;
+		if (restored.stale || ageMs > LIBRARY_TTL_MS || macCoversMissing) {
 			diagnostics.info(
 				'cache',
-				`snapshot is stale (${restored.stale ? 'schema' : 'age'}); showing it, refreshing in background`,
+				`snapshot is stale (${restored.stale ? 'schema' : macCoversMissing ? 'covers' : 'age'}); showing it, refreshing in background`,
 			);
 			needsRefreshOnOpen = true;
 		} else {
@@ -308,7 +315,9 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	} else if (cached) {
 		diagnostics.warn('cache', 'cached library snapshot is unusable, refetching');
-		void context.globalState.update('library', undefined);
+		if (nextRuntime.id === 'browser') {
+			void context.globalState.update('library', undefined);
+		}
 		try {
 			fs.rmSync(libraryFile(), { force: true });
 		} catch {
@@ -316,18 +325,148 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	}
 
-	// Restore last shared queue so reopening a window immediately shows Up Next.
+	// Restore last shared queue so reopening a window immediately shows Up Next
+	// and keeps MacMusicAppBackend synchronized with the active queue across reloads.
 	reloadSharedQueueIfNewer();
+	if (queue.length > 0) {
+		backend.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+	}
+	setStatusText(undefined);
 
-	// If another window already has Edge warm, probe quietly to sync status bar right away.
-	if (session.wasAuthorized && !isProbe) {
+	// Probe quietly if already authorized (or backend needs no web sign-in) to sync status bar right away.
+	if ((session.wasAuthorized || !backend.capabilities.requiresSignIn) && !isProbe) {
 		void backend.authState().then((auth) => {
+			if (runtime !== nextRuntime) {
+				return;
+			}
 			if (auth.running && auth.authorized) {
 				backendAuthOk = true;
 				void refreshState();
 			}
 		});
 	}
+}
+
+async function switchBackendInteractive(): Promise<void> {
+	const config = vscode.workspace.getConfiguration('music');
+	const currentMode = readBackendMode();
+	const browserPath = (config.get<string>('browserPath', '') || '').trim() || undefined;
+	const options = listBackendOptions(browserPath);
+
+	interface BackendPickItem extends vscode.QuickPickItem {
+		mode: BackendMode;
+	}
+
+	const items: BackendPickItem[] = [
+		{
+			label: `${currentMode === 'auto' ? '$(check) ' : ''}自动选择 (auto)`,
+			description: process.platform === 'darwin' ? 'macOS 默认 Music.app' : 'Windows / WSL 默认网页引擎',
+			detail: '根据当前操作系统自动选择最合适的播放引擎',
+			mode: 'auto',
+		},
+		...options.map((opt) => ({
+			label: `${currentMode === opt.id ? '$(check) ' : ''}${opt.label}`,
+			description: opt.available ? '可用' : '未检测到',
+			detail: opt.detail,
+			mode: opt.id as BackendMode,
+		})),
+	];
+
+	const picked = await vscode.window.showQuickPick(items, {
+		title: '选择音乐播放后端',
+		placeHolder: `当前激活：${backend?.capabilities.label ?? '未知'}`,
+	});
+	if (!picked || picked.mode === currentMode) {
+		return;
+	}
+	await config.update('backend', picked.mode, vscode.ConfigurationTarget.Global);
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+	diagnostics.init();
+	extensionCtx = context;
+	const isProbe = context.extension.packageJSON?.version === '0.0.0-probe';
+	isProbeMode = isProbe;
+	windowViewState = isProbe ? undefined : context.workspaceState.get<SavedViewState>('viewState');
+	sharedCacheDir = isProbe
+		? context.globalStorageUri.fsPath
+		: resolveSharedCacheDir(context.globalStorageUri.fsPath);
+
+	cache = {
+		lyrics: new JsonCache<Lyrics | null>(sharedCacheDir, 'lyrics', 400),
+		tracks: new JsonCache<Track[]>(sharedCacheDir, 'tracks', 300),
+		covers: new BinaryCoverCache(sharedCacheDir, 'covers', 80),
+		audioTraits: new JsonCache<string[]>(sharedCacheDir, 'audio-traits', 1000),
+		macArtwork: new JsonCache<string | null>(sharedCacheDir, 'mac-artwork-urls', 1500),
+	};
+	lyricsService = new LyricsService(cache.lyrics);
+	useCoverCache(cache.covers);
+	diagnostics.info(
+		'cache',
+		`shared dir ${sharedCacheDir}; lyrics ${cache.lyrics.size}, tracks ${cache.tracks.size}, covers ${cache.covers.size}`,
+	);
+	diagnostics.info('activate', `extension ${context.extension.packageJSON.version} starting`);
+
+	status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+	status.command = 'music.openPlayer';
+	setStatusText(undefined);
+	if (vscode.workspace.getConfiguration('music').get<boolean>('showStatusBar', true)) {
+		status.show();
+	}
+
+	initRuntime(context, isProbe);
+
+	context.subscriptions.push(
+		status,
+		{
+			dispose: () => {
+				stopPlayingWatchdog();
+				if (pendingSkipTimer) {
+					clearTimeout(pendingSkipTimer);
+					pendingSkipTimer = undefined;
+				}
+				unsubBackendPush?.();
+				unsubLibraryUpdated?.();
+				runtime?.dispose();
+			},
+		},
+		...(vscode.window.onDidChangeActiveColorTheme
+			? [vscode.window.onDidChangeActiveColorTheme(() => setStatusText(lastState))]
+			: []),
+		vscode.workspace.onDidChangeConfiguration((ev) => {
+			if (
+				!extensionCtx ||
+				(!ev.affectsConfiguration('music.backend') && !ev.affectsConfiguration('music.browserPath'))
+			) {
+				return;
+			}
+			const prevId = runtime?.id;
+			initRuntime(extensionCtx, isProbeMode);
+			const nextLabel = backend?.capabilities.label ?? runtime?.id ?? '';
+			if (panel) {
+				void panel.webview.postMessage(buildHydratePayload());
+				if (session.wasAuthorized || !backend?.capabilities.requiresSignIn) {
+					void silentResume();
+				} else {
+					void pushAuth();
+				}
+			}
+			if (prevId !== runtime?.id) {
+				void vscode.window.showInformationMessage(`音乐播放器已切换后端：${nextLabel}`);
+			}
+		}),
+		vscode.commands.registerCommand('music.openPlayer', () => openPanel(context)),
+		vscode.commands.registerCommand('music.playPause', () => togglePlayPause()),
+		vscode.commands.registerCommand('music.next', () => skip(1)),
+		vscode.commands.registerCommand('music.previous', () => skip(-1)),
+		vscode.commands.registerCommand('music.refreshLibrary', () =>
+			void refreshLibrary().then(() => vscode.window.showInformationMessage('资料库已刷新')),
+		),
+		vscode.commands.registerCommand('music.signIn', () => void signIn()),
+		vscode.commands.registerCommand('music.logout', () => void signOut()),
+		vscode.commands.registerCommand('music.switchBackend', () => void switchBackendInteractive()),
+		vscode.commands.registerCommand('music.showDiagnostics', () => diagnostics.show()),
+	);
 }
 
 function needsRefresh(): boolean {
@@ -380,6 +519,7 @@ export function deactivate(): void {
 	cache?.lyrics.flush();
 	cache?.tracks.flush();
 	cache?.covers.flush();
+	cache?.macArtwork.flush();
 	if (session.wasAuthorized !== undefined) {
 		writeJsonFileSync(sessionFile(), session);
 	}
@@ -394,19 +534,23 @@ function postSignInStatus(text: string | undefined, waiting = false): void {
  * flashing a visible browser window or wiping the library UI.
  */
 async function silentResume(): Promise<void> {
-	if (!backend || !session.wasAuthorized) {
+	if (!backend || (!session.wasAuthorized && backend.capabilities.requiresSignIn)) {
 		return;
 	}
 	if (resumePromise) {
 		return resumePromise;
 	}
+	const activeBackend = backend;
 	resumePromise = (async () => {
 		try {
 			// Fast path: already running (warm from grace period or another VS Code window).
-			let auth = await backend!.authState();
+			let auth = await activeBackend.authState();
 			if (!auth.running) {
-				diagnostics.info('auth', 'silently waking headless player to restore session');
-				auth = await backend!.attachHidden();
+				diagnostics.info('auth', `silently waking ${activeBackend.capabilities.id} backend to restore session`);
+				auth = await activeBackend.attachHidden();
+			}
+			if (backend !== activeBackend) {
+				return;
 			}
 			backendAuthOk = auth.authorized;
 			if (auth.authorized) {
@@ -415,10 +559,8 @@ async function silentResume(): Promise<void> {
 					storefront: auth.storefront ?? session.storefront,
 					avatarUrl: auth.avatarUrl ?? session.avatarUrl,
 				});
-				// Warm media-user-token into SecretStorage so future library calls work without Edge.
-				if (bridge && tokens) {
-					void tokens.getUserToken(bridge, false).catch(() => undefined);
-				}
+				// Warm media-user-token into SecretStorage so future library calls work without browser.
+				void activeBackend.warmCredentials?.(false).catch(() => undefined);
 				void postAuthMessage({
 					authorized: true,
 					running: true,
@@ -432,17 +574,17 @@ async function silentResume(): Promise<void> {
 					void refreshLibrary();
 				}
 			} else {
-				// Session genuinely expired in Edge profile — clear flag and show login gate.
-				diagnostics.warn('auth', 'stored session expired; sign-in required');
+				// Session genuinely expired or permission missing — clear flag and show gate.
+				diagnostics.warn('auth', 'stored session expired or unauthorized; sign-in required');
 				saveSession({ wasAuthorized: false });
 				void tokens?.clearUserToken();
 				void postAuthMessage({ authorized: false, running: auth.running, restoring: false });
 			}
 		} catch (e) {
 			diagnostics.warn('auth', 'silent resume failed', e instanceof Error ? e.message : String(e));
-			// Keep cached UI usable; if user clicks play, ensureReady() will retry.
+			// Keep cached UI usable; if user clicks play, backend will retry.
 			void postAuthMessage({
-				authorized: !!session.wasAuthorized,
+				authorized: !!session.wasAuthorized || !activeBackend.capabilities.requiresSignIn,
 				running: false,
 				restoring: false,
 				storefront: session.storefront,
@@ -456,13 +598,31 @@ async function silentResume(): Promise<void> {
 }
 
 async function signIn(): Promise<void> {
+	if (!backend) {
+		return;
+	}
 	try {
+		if (!backend.capabilities.requiresSignIn) {
+			postSignInStatus('正在连接 macOS「音乐」…', true);
+			await backend.signIn();
+			postSignInStatus(undefined);
+			backendAuthOk = true;
+			saveSession({ wasAuthorized: true });
+			await pushAuth();
+			if (!library || needsRefreshOnOpen) {
+				needsRefreshOnOpen = false;
+				await refreshLibrary();
+			}
+			return;
+		}
 		postSignInStatus('正在启动播放器，约 3 秒…', true);
-		await backend?.signIn();
+		await backend.signIn();
 		postSignInStatus('登录页已打开，完成登录后会自动进入资料库。');
 		watchAuth();
 	} catch (e) {
-		postSignInStatus('登录页没有打开，请重试。');
+		postSignInStatus(
+			backend.capabilities.requiresSignIn ? '登录页没有打开，请重试。' : '无法连接 macOS「音乐」，请检查系统自动化权限后重试。',
+		);
 		report(e);
 	}
 }
@@ -509,9 +669,7 @@ function watchAuth(): void {
 					storefront: auth.storefront ?? session.storefront,
 					avatarUrl: auth.avatarUrl ?? session.avatarUrl,
 				});
-				if (bridge && tokens) {
-					void tokens.getUserToken(bridge, true).catch(() => undefined);
-				}
+				void backend?.warmCredentials?.(true).catch(() => undefined);
 				await backend?.hideWindow();
 				// Only refetch the entire library if missing or stale.
 				if (!library || needsRefreshOnOpen) {
@@ -600,6 +758,7 @@ function settingsSnapshot(): SettingsSnapshot {
 	const rawNowStyle = config.get<string>('nowPlayingStyle', 'cover');
 	const nowPlayingStyle: 'cover' | 'cd' | 'tape' =
 		rawNowStyle === 'cd' || rawNowStyle === 'tape' ? rawNowStyle : 'cover';
+	const browserPath = (config.get<string>('browserPath', '') || '').trim() || undefined;
 	return {
 		storefront: config.get<string>('storefront', 'jp') || 'jp',
 		metadataLanguage: config.get<string>('metadataLanguage', 'en-US') || 'en-US',
@@ -607,7 +766,19 @@ function settingsSnapshot(): SettingsSnapshot {
 		albumView,
 		nowPlayingStyle,
 		debugPort: config.get<number>('debugPort', 9223),
-		origin: MUSICKIT_ORIGIN,
+		origin: backend?.capabilities.engineLabel ?? MUSICKIT_ORIGIN,
+		backendMode: readBackendMode(),
+		backendId: runtime?.id ?? 'browser',
+		backendOptions: [
+			{
+				value: 'auto',
+				label: process.platform === 'darwin' ? '自动 (默认 Music.app)' : '自动 (默认网页引擎)',
+			},
+			...listBackendOptions(browserPath).map((o) => ({
+				value: o.id,
+				label: o.id === 'macos-app' ? 'macOS 原生 Music.app' : '网页引擎 (Browser CDP)',
+			})),
+		],
 		library: library
 			? {
 					songs: library.songs.length,
@@ -636,6 +807,9 @@ interface SettingsSnapshot {
 	nowPlayingStyle: 'cover' | 'cd' | 'tape';
 	debugPort: number;
 	origin: string;
+	backendMode: BackendMode;
+	backendId: 'browser' | 'macos-app';
+	backendOptions: { value: BackendMode; label: string }[];
 	library?: { songs: number; albums: number; playlists: number; fetchedAt: number };
 	failures: { at: number; scope: string; message: string }[];
 	cache?: { lyrics: number; tracks: number; covers: number; bytes: number };
@@ -655,7 +829,7 @@ function catalogTierFromTraits(traits: string[]): AudioTier {
 }
 
 function fetchCatalogTraitsInBackground(catalogId: string): void {
-	if (!source || !cache || inFlightTraits.has(catalogId)) {
+	if (!source?.songAudioTraits || !cache || inFlightTraits.has(catalogId)) {
 		return;
 	}
 	inFlightTraits.add(catalogId);
@@ -749,7 +923,10 @@ function schedulePlayingWatchdog(): void {
 	const elapsed = Date.now() - lastStateAt;
 	const estPos = (lastState.positionMs || 0) + (lastState.paused ? 0 : Math.max(0, elapsed));
 	const remaining = lastState.durationMs > 0 ? lastState.durationMs - estPos : Infinity;
-	const delay = transient || remaining <= 4000 ? 500 : 2000;
+	// macOS Music.app pushes state changes in <20ms via NSDistributedNotificationCenter,
+	// so steady polling only needs a gentle 8s drift check instead of spawning osascript every 2s.
+	const steadyMs = runtime?.id === 'macos-app' ? 8000 : 2000;
+	const delay = transient || remaining <= 4000 ? 600 : steadyMs;
 
 	playingWatchdog = setTimeout(() => {
 		playingWatchdog = undefined;
@@ -796,7 +973,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 				emitOptimisticTrack(track, nextIdx);
 			}
 			void backend
-				.setQueue(queue.ids(), nextIdx)
+				.setQueue([...queue.items], nextIdx)
 				.catch((e) => report(e))
 				.finally(() => {
 					autoRedirecting = false;
@@ -824,7 +1001,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 				persistQueueSnapshot();
 				pushQueue();
 				void backend
-					.setQueue(queue.ids(), nextIdx)
+					.setQueue([...queue.items], nextIdx)
 					.then(() => refreshState())
 					.catch((e) => report(e))
 					.finally(() => {
@@ -836,16 +1013,42 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 		queueResyncPending = false;
 	}
 
+	// Never wipe lastState during transient loading frames (stateCode 1 = loading)
+	if (!state && mkPlaybackState === 1) {
+		lastMkState = 1;
+		schedulePlayingWatchdog();
+		return;
+	}
+	if (!state && mkPlaybackState === 3 && lastState) {
+		lastState = { ...lastState, paused: true };
+		lastStateAt = Date.now();
+		lastMkState = 3;
+		setStatusText(lastState);
+		schedulePlayingWatchdog();
+		void panel?.webview.postMessage({
+			type: 'state',
+			state: lastState,
+			queue: queue.items,
+			index: queue.currentIndex,
+			repeat: queue.repeatMode,
+			shuffled: queue.isShuffled,
+		});
+		return;
+	}
+
 	lastState = state;
 	lastStateAt = Date.now();
 	lastMkState = mkPlaybackState;
 	if (state?.trackId) {
 		const reloaded = reloadSharedQueueIfNewer(state.trackId);
-		if (!reloaded) {
+		if (reloaded) {
+			backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+		} else {
 			const idx = queue.indexOf(state.trackId);
 			if (idx >= 0 && idx !== queue.currentIndex) {
 				queue.jump(idx);
 				persistQueueSnapshot();
+				backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
 				pushQueue();
 			}
 		}
@@ -863,7 +1066,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 }
 
 function emitOptimisticTrack(track: Track, index: number): void {
-	optimisticTarget = { trackId: track.id, until: Date.now() + 1800 };
+	optimisticTarget = { trackId: track.id, until: Date.now() + 2800 };
 	const optimistic: NowPlaying = {
 		trackId: track.id,
 		title: track.title,
@@ -900,7 +1103,7 @@ async function playContext(context: PlayContext, shuffled = false): Promise<void
 	persistQueueSnapshot();
 	emitOptimisticTrack(first, queue.currentIndex);
 	try {
-		await backend?.setQueue(queue.ids(), queue.currentIndex);
+		await backend?.setQueue([...queue.items], queue.currentIndex);
 		void backend?.setRepeatMode(queue.repeatMode);
 		pushQueue();
 	} catch (e) {
@@ -925,6 +1128,20 @@ async function togglePlayPause(): Promise<void> {
 		return;
 	}
 	const cur = lastState ?? (await backend.state());
+	// If backend is idle/stopped but PlayQueue already has a selected track, start playing that track
+	// instead of letting Music.app resume whatever unrelated song was last in its own library.
+	if (!cur && queue.current) {
+		const idx = Math.max(0, queue.currentIndex);
+		emitOptimisticTrack(queue.current, idx);
+		try {
+			await backend.setQueue([...queue.items], idx);
+			void backend.setRepeatMode(queue.repeatMode);
+		} catch (e) {
+			optimisticTarget = undefined;
+			report(e);
+		}
+		return;
+	}
 	const willPause = !!(cur && !cur.paused);
 	if (cur) {
 		lastState = { ...cur, paused: willPause };
@@ -956,8 +1173,33 @@ async function skip(delta: 1 | -1): Promise<void> {
 	if (!backend) {
 		return;
 	}
+	// Standard Apple Music behavior: pressing Previous more than 3.5s into a track restarts it from 0:00.
+	if (delta === -1 && lastState?.trackId) {
+		const livePos =
+			(lastState.positionMs || 0) + (lastState.paused ? 0 : Math.max(0, Date.now() - lastStateAt));
+		if (livePos > 3500) {
+			lastState = { ...lastState, positionMs: 0 };
+			lastStateAt = Date.now();
+			void panel?.webview.postMessage({
+				type: 'state',
+				state: lastState,
+				queue: queue.items,
+				index: queue.currentIndex,
+				repeat: queue.repeatMode,
+				shuffled: queue.isShuffled,
+			});
+			await backend.seek(0).catch((e) => report(e));
+			return;
+		}
+	}
 	const next = delta === 1 ? queue.advance() : queue.back();
-	const targetIdx = next >= 0 ? next : Math.max(0, queue.currentIndex);
+	if (next < 0) {
+		if (delta === -1 && lastState?.trackId) {
+			await backend.seek(0).catch((e) => report(e));
+		}
+		return;
+	}
+	const targetIdx = next;
 	const track = queue.items[targetIdx];
 	persistQueueSnapshot();
 	if (track) {
@@ -974,7 +1216,7 @@ async function skip(delta: 1 | -1): Promise<void> {
 			return;
 		}
 		void backend
-			.jump(idx, queue.ids())
+			.jump(idx, [...queue.items])
 			.then(() => {
 				queueResyncPending = false;
 			})
@@ -990,9 +1232,9 @@ async function refreshState(): Promise<void> {
 		return;
 	}
 	try {
-		const raw = await backend.rawState();
-		if (raw) {
-			applyIncomingState(backend.parseRawState(raw), raw.state);
+		const snap = await backend.snapshot();
+		if (snap.state || snap.stateCode !== undefined) {
+			applyIncomingState(snap.state, snap.stateCode);
 		}
 	} catch {
 		// Transient poll failure must not wipe lastState or flicker the status bar tooltip.
@@ -1180,16 +1422,16 @@ function openPanel(context: vscode.ExtensionContext): void {
 			clearInterval(interval);
 			return;
 		}
-		if (bridge?.isAttached) {
+		if (backend?.isConnected) {
 			void refreshState();
 		}
 	}, 10_000);
 	panel.onDidDispose(() => clearInterval(interval));
 
-	// Silently resume headless Edge in the background (no login popup!).
+	// Silently resume backend in the background (no login popup!).
 	// The webview receives a single atomic `hydrate` snapshot once it signals `ready`,
 	// avoiding duplicate pre-ready + post-ready message bursts that cause multi-frame flashes.
-	if (session.wasAuthorized) {
+	if (session.wasAuthorized || (backend && !backend.capabilities.requiresSignIn)) {
 		void silentResume();
 	} else {
 		void pushAuth().then(() => {
@@ -1207,6 +1449,7 @@ type InboundMessage =
 	| { type: 'signIn' }
 	| { type: 'signOut' }
 	| { type: 'setStatusBar'; value: boolean }
+	| { type: 'setBackend'; value: BackendMode }
 	| { type: 'setAlbumView'; value: 'grid' | 'coverflow' | 'shelf' | 'tape' }
 	| { type: 'setNowPlayingStyle'; value: 'cover' | 'cd' | 'tape' }
 	| { type: 'setMetadataLanguage'; value: 'en-US' | 'storefront' }
@@ -1253,9 +1496,9 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			if (!message.hydrated) {
 				void panel.webview.postMessage(buildHydratePayload());
 			}
-			if (session.wasAuthorized && !bridge?.isAttached) {
+			if ((session.wasAuthorized || !backend.capabilities.requiresSignIn) && !backend.isConnected) {
 				void silentResume();
-			} else if (session.wasAuthorized) {
+			} else if (session.wasAuthorized || !backend.capabilities.requiresSignIn) {
 				void refreshState();
 			} else {
 				void pushAuth();
@@ -1276,6 +1519,14 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				.update('showStatusBar', message.value, vscode.ConfigurationTarget.Global);
 			setStatusVisible(message.value);
 			void pushAuth();
+			return;
+		}
+		case 'setBackend': {
+			const nextMode: BackendMode =
+				message.value === 'macos-app' || message.value === 'browser' ? message.value : 'auto';
+			await vscode.workspace
+				.getConfiguration('music')
+				.update('backend', nextMode, vscode.ConfigurationTarget.Global);
 			return;
 		}
 		case 'openSettings':
@@ -1308,6 +1559,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			cache?.lyrics.clear();
 			cache?.tracks.clear();
 			cache?.covers.clear();
+			cache?.macArtwork.clear();
 			void pushAuth();
 			return;
 		}
@@ -1349,6 +1601,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			if (queue.setShuffle(message.enabled)) {
 				queueResyncPending = true;
 				backend.invalidateQueueWindow();
+				backend.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
 				persistQueueSnapshot();
 			}
 			pushQueue();
@@ -1364,7 +1617,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				if (track) {
 					emitOptimisticTrack(track, index);
 				}
-				await backend.jump(index, queue.ids());
+				await backend.jump(index, [...queue.items]);
 				queueResyncPending = false;
 			}
 			return;
@@ -1413,15 +1666,17 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 }
 
 function buildHydratePayload() {
-	const authPayload = session.wasAuthorized
-		? {
-				authorized: true,
-				running: !!bridge?.isAttached,
-				restoring: !bridge?.isAttached,
-				storefront: session.storefront,
-				avatarUrl: session.avatarUrl,
-			}
-		: null;
+	const connected = !!backend?.isConnected;
+	const authPayload =
+		session.wasAuthorized || (backend && !backend.capabilities.requiresSignIn)
+			? {
+					authorized: true,
+					running: connected,
+					restoring: !connected,
+					storefront: session.storefront,
+					avatarUrl: session.avatarUrl,
+				}
+			: null;
 	let cachedDetailTracks: { kind: 'album' | 'playlist'; id: string; tracks: Track[] } | undefined;
 	const savedDetail = windowViewState?.detail;
 	if (savedDetail && (savedDetail.kind === 'album' || savedDetail.kind === 'playlist') && savedDetail.id) {

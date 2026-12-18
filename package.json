@@ -52,6 +52,11 @@
         "category": "Music"
       },
       {
+        "command": "music.switchBackend",
+        "title": "Switch Playback Backend",
+        "category": "Music"
+      },
+      {
         "command": "music.showDiagnostics",
         "title": "Open Diagnostic Log",
         "category": "Music"
@@ -60,6 +65,22 @@
     "configuration": {
       "title": "Music Player",
       "properties": {
+        "music.backend": {
+          "type": "string",
+          "enum": ["auto", "macos-app", "browser"],
+          "enumDescriptions": [
+            "Automatic: native Music.app on macOS, browser CDP engine on Windows/WSL",
+            "macOS native Music.app (lossless audio, no web sign-in required; macOS only)",
+            "Cross-platform browser CDP engine (headless Chrome/Edge/Brave, no music app needed)"
+          ],
+          "default": "auto",
+          "description": "Audio playback & library backend."
+        },
+        "music.browserPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to a Widevine-capable Chromium browser executable (Chrome/Edge/Brave) for the browser backend."
+        },
         "music.storefront": {
           "type": "string",
           "default": "jp",
@@ -110,13 +131,15 @@
   },
   "scripts": {
     "compile": "tsc -p .",
-    "deploy": "./scripts/install.sh",
+    "deploy": "node scripts/install.mjs",
+    "package": "node scripts/install.mjs --package",
     "watch": "tsc -watch -p .",
     "vscode:prepublish": "npm run compile"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.2.1",
     "typescript": "^5.5.0"
   }
 }

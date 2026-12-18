@@ -1,4 +1,11 @@
-import type { NowPlaying } from '../core/model';
+import type { NowPlaying, RepeatMode, Track } from '../core/model';
+import type {
+	AuthState,
+	BackendCapabilities,
+	PlaybackBackend,
+	PlaybackSnapshot,
+	StatePushMeta,
+} from './backend';
 import type { CdpBridge } from './bridge';
 
 const SNAPSHOT_FN = `function __mpSnapshot() {
@@ -239,14 +246,7 @@ const AUTHORIZE = `(() => {
 	} catch (e) { return 'error:' + e.message; }
 })()`;
 
-export interface AuthState {
-	authorized: boolean;
-	running: boolean;
-	/** True while silently restoring a previously authorized session in headless mode. */
-	restoring?: boolean;
-	storefront?: string;
-	avatarUrl?: string;
-}
+export type { AuthState } from './backend';
 
 export interface RawState {
 	ready: boolean;
@@ -275,22 +275,36 @@ export interface RawState {
 const WINDOW_BACK = 5;
 const WINDOW_AHEAD = 35;
 
-export class MusicKitBackend {
+export class MusicKitBackend implements PlaybackBackend {
 	private queueWindow: { fullIds: string[]; offset: number; length: number } | undefined;
 	private verifiedReady = false;
-	private readonly pushHandlers = new Set<(state: NowPlaying | undefined, raw: RawState) => void>();
+	private readonly pushHandlers = new Set<(state: NowPlaying | undefined, meta?: StatePushMeta) => void>();
+
+	readonly capabilities: BackendCapabilities;
 
 	constructor(
 		private readonly bridge: CdpBridge,
 		private readonly storefront: string,
 		private readonly origin: string,
+		private readonly onWarmToken?: (force?: boolean) => Promise<void>,
 	) {
+		this.capabilities = {
+			id: 'browser',
+			label: 'Apple Music 网页引擎 (Browser CDP)',
+			engineLabel: origin,
+			requiresSignIn: true,
+			supportsLossless: false,
+		};
 		this.bridge.onPush((payload) => {
 			try {
 				const raw = JSON.parse(payload) as RawState;
 				const parsed = this.toNowPlaying(raw);
+				const meta: StatePushMeta = {
+					stateCode: raw.state,
+					authorized: typeof raw.authorized === 'boolean' ? raw.authorized : undefined,
+				};
 				for (const handler of this.pushHandlers) {
-					handler(parsed, raw);
+					handler(parsed, meta);
 				}
 			} catch {
 				// Ignore malformed push frames.
@@ -298,7 +312,22 @@ export class MusicKitBackend {
 		});
 	}
 
-	onStatePush(handler: (state: NowPlaying | undefined, raw: RawState) => void): () => void {
+	get isConnected(): boolean {
+		return this.bridge.isAttached;
+	}
+
+	dispose(): void {
+		this.pushHandlers.clear();
+		this.bridge.dispose();
+	}
+
+	async warmCredentials(force = false): Promise<void> {
+		if (this.onWarmToken) {
+			await this.onWarmToken(force);
+		}
+	}
+
+	onStatePush(handler: (state: NowPlaying | undefined, meta?: StatePushMeta) => void): () => void {
 		this.pushHandlers.add(handler);
 		return () => this.pushHandlers.delete(handler);
 	}
@@ -485,7 +514,8 @@ export class MusicKitBackend {
 	 * sequence guard (`__mpNavSeq`) so rapid song clicks never block behind an
 	 * earlier track's 1.5–2.5s DRM buffer handshake.
 	 */
-	async setQueue(ids: string[], startAt = 0): Promise<void> {
+	async setQueue(tracksOrIds: Track[] | string[], startAt = 0): Promise<void> {
+		const ids = tracksOrIds.map((item) => (typeof item === 'string' ? item : item.id));
 		if (!ids.length) {
 			return;
 		}
@@ -548,7 +578,7 @@ export class MusicKitBackend {
 		this.queueWindow = undefined;
 	}
 
-	async setRepeatMode(mode: 'off' | 'one' | 'all'): Promise<void> {
+	async setRepeatMode(mode: RepeatMode): Promise<void> {
 		if (!(await this.bridge.probe())) {
 			return;
 		}
@@ -558,7 +588,8 @@ export class MusicKitBackend {
 			.catch(() => undefined);
 	}
 
-	async jump(index: number, fullIds?: string[]): Promise<void> {
+	async jump(index: number, tracksOrIds?: Track[] | string[]): Promise<void> {
+		const fullIds = tracksOrIds?.map((item) => (typeof item === 'string' ? item : item.id));
 		if (this.queueWindow) {
 			const local = index - this.queueWindow.offset;
 			if (local < 0 || local >= this.queueWindow.length) {
@@ -618,6 +649,14 @@ export class MusicKitBackend {
 		} catch {
 			return undefined;
 		}
+	}
+
+	async snapshot(): Promise<PlaybackSnapshot> {
+		const raw = await this.rawState();
+		return {
+			state: raw ? this.toNowPlaying(raw) : undefined,
+			stateCode: raw?.state,
+		};
 	}
 
 	async state(): Promise<NowPlaying | undefined> {

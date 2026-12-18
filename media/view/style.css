@@ -1704,7 +1704,7 @@ button.primary:active {
 	border-radius: 50%;
 	background: radial-gradient(circle at 50% 50%, #090a0d 0%, #090a0d 28%, #2d313b 29%, #1c1f26 65%, #3a2a20 66%, #241914 100%);
 	box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.18);
-	animation: hero-disc-spin 4.2s linear infinite;
+	animation: hero-disc-spin 7.5s linear infinite;
 	animation-play-state: paused;
 }
 
@@ -1761,20 +1761,22 @@ button.primary:active {
 	border-radius: 1.5px;
 }
 
+.hero-tape.tape-extract-fly,
 .tape-extract-fly {
-	position: fixed;
+	position: fixed !important;
 	z-index: 950;
 	width: 280px;
 	height: 178px;
 	margin: 0;
 	pointer-events: none;
 	animation: none !important;
+	backdrop-filter: none !important;
+	-webkit-backdrop-filter: none !important;
+	background: linear-gradient(160deg, rgba(68, 76, 92, 0.95) 0%, rgba(44, 50, 62, 0.97) 52%, rgba(28, 33, 42, 0.98) 100%);
 	transform-origin: center center;
-	will-change: transform, opacity;
-	transition:
-		transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
-		opacity 220ms ease;
-	box-shadow: 0 26px 56px rgba(0, 0, 0, 0.72);
+	will-change: transform;
+	transition: transform 680ms cubic-bezier(0.38, 0.04, 0.2, 1);
+	box-shadow: 0 24px 52px rgba(0, 0, 0, 0.56);
 }
 
 .hero-tape.is-flying-target,
@@ -1894,6 +1896,7 @@ button.primary:active {
 	width: 332px;
 	height: 224px;
 	perspective: 960px;
+	transform-style: preserve-3d;
 	user-select: none;
 }
 
@@ -1972,7 +1975,7 @@ button.primary:active {
 	height: 210px;
 	z-index: 1;
 	opacity: 0;
-	transform: translateX(0px) rotate(-145deg) scale(0.95);
+	transform: translate3d(0px, 0px, -4px) rotate(-145deg) scale(0.95);
 	will-change: transform, opacity;
 	transition:
 		transform 560ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -1982,16 +1985,16 @@ button.primary:active {
 
 .hero-case.is-opened .hero-disc-wrap {
 	opacity: 1;
-	transform: translateX(104px) rotate(0deg) scale(1);
+	transform: translate3d(104px, 0px, -4px) rotate(0deg) scale(1);
 }
 
 .hero-case.is-opened:hover .hero-disc-wrap {
-	transform: translateX(116px) rotate(16deg) scale(1);
+	transform: translate3d(116px, 0px, -4px) rotate(16deg) scale(1);
 }
 
 .hero-case.is-closing .hero-disc-wrap {
 	opacity: 0;
-	transform: translateX(0px) rotate(-90deg) scale(0.95);
+	transform: translate3d(0px, 0px, -4px) rotate(-90deg) scale(0.95);
 	transition: transform 200ms ease, opacity 160ms ease;
 }
 
@@ -2016,7 +2019,7 @@ button.primary:active {
 		inset 0 0 0 3px rgba(0, 0, 0, 0.18);
 	overflow: hidden;
 	will-change: transform;
-	animation: hero-disc-spin 14s linear infinite;
+	animation: hero-disc-spin 18s linear infinite;
 	animation-play-state: paused;
 }
 
@@ -2111,20 +2114,21 @@ button.primary:active {
 	pointer-events: none;
 }
 
-/* Front hinged clear acrylic jewel-case lid (starts right after the 2.5px hinge gap!) */
+/* Front hinged clear acrylic jewel-case lid (pinned strictly to left hinge pins, with 3D right lip) */
 .hero-sleeve {
 	position: absolute;
 	left: 13.5px;
 	top: 0;
-	z-index: 2;
+	z-index: 3;
 	width: 216px;
 	height: 224px;
 	padding: 2px;
 	border-radius: 2px 7px 7px 2px;
 	border: 1px solid rgba(255, 255, 255, 0.22);
-	overflow: hidden;
+	overflow: visible;
+	transform-style: preserve-3d;
 	background: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.03) 50%, rgba(255, 255, 255, 0.1) 100%);
-	transform-origin: -2.5px center;
+	transform-origin: -1.5px center;
 	box-shadow:
 		inset 0 0 0 1px rgba(255, 255, 255, 0.16),
 		inset 0 1px 0 rgba(255, 255, 255, 0.28),
@@ -2132,207 +2136,38 @@ button.primary:active {
 		10px 18px 42px rgba(0, 0, 0, 0.58);
 }
 
+/* Inward-folded acrylic right thickness edge of the CD jewel-case lid (-Z) */
+.hero-sleeve-edge {
+	position: absolute;
+	top: 2px;
+	bottom: 2px;
+	right: 0;
+	width: 7px;
+	border-radius: 1px;
+	transform-origin: right center;
+	transform: rotateY(-90deg);
+	background: linear-gradient(180deg, rgba(240, 246, 255, 0.42) 0%, rgba(165, 180, 205, 0.2) 50%, rgba(235, 244, 255, 0.36) 100%);
+	border: 1px solid rgba(255, 255, 255, 0.32);
+	pointer-events: none;
+}
+
 .hero-case.is-open-flourish .hero-sleeve {
-	animation: hero-case-open 500ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	animation: hero-case-open 620ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes hero-case-open {
 	0% {
-		transform: rotateY(0deg) translateZ(0px);
+		transform: rotateY(0deg);
 	}
-	34% {
-		transform: rotateY(-18deg) translateZ(10px);
+	36% {
+		transform: rotateY(-24deg);
 	}
 	100% {
-		transform: rotateY(0deg) translateZ(0px);
+		transform: rotateY(0deg);
 	}
 }
 
-.hero-sleeve /* ---------- Physical Cassette Tape Hero (Album Detail when in Tape mode) ---------- */
-
-.hero-tape {
-	position: relative;
-	width: 280px;
-	height: 178px;
-	border-radius: 10px;
-	background: linear-gradient(160deg, rgba(210, 218, 230, 0.28) 0%, rgba(125, 134, 150, 0.22) 52%, rgba(84, 92, 108, 0.3) 100%);
-	backdrop-filter: blur(10px);
-	border: 1px solid rgba(255, 255, 255, 0.28);
-	box-shadow:
-		inset 0 1px 0 rgba(255, 255, 255, 0.4),
-		inset 0 -2px 6px rgba(0, 0, 0, 0.35),
-		0 18px 44px rgba(0, 0, 0, 0.6);
-	padding: 12px 14px 36px;
-	overflow: hidden;
-	user-select: none;
-	animation: hero-tape-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes hero-tape-in {
-	from {
-		opacity: 0.4;
-		transform: perspective(800px) rotateX(12deg) translateY(8px);
-	}
-	to {
-		opacity: 1;
-		transform: perspective(800px) rotateX(0deg) translateY(0);
-	}
-}
-
-.hero-tape-screw {
-	position: absolute;
-	width: 7px;
-	height: 7px;
-	border-radius: 50%;
-	background: radial-gradient(circle at 35% 35%, rgba(255, 255, 255, 0.55) 0%, rgba(45, 50, 60, 0.9) 75%);
-	box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
-	z-index: 5;
-}
-
-.hero-tape-screw.tl { top: 6px; left: 6px; }
-.hero-tape-screw.tr { top: 6px; right: 6px; }
-.hero-tape-screw.bl { bottom: 6px; left: 6px; }
-.hero-tape-screw.br { bottom: 6px; right: 6px; }
-
-.hero-tape-title {
-	position: relative;
-	z-index: 3;
-	font-size: 9.5px;
-	font-weight: 700;
-	color: rgba(255, 255, 255, 0.88);
-	text-align: center;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	margin: -4px 16px 5px;
-	text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
-}
-
-.hero-tape-label {
-	position: relative;
-	width: 100%;
-	height: 100%;
-	border-radius: 5px;
-	overflow: hidden;
-	background: #1a1c22;
-	box-shadow:
-		0 0 0 1px rgba(0, 0, 0, 0.45),
-		inset 0 0 0 1px rgba(255, 255, 255, 0.12);
-	display: flex;
-	align-items: center;
-	justify-content: center;
-}
-
-.hero-tape-art {
-	position: absolute;
-	inset: 0;
-	width: 100%;
-	height: 100%;
-	object-fit: cover;
-	filter: saturate(1.1) brightness(0.84);
-}
-
-.hero-tape-window {
-	position: relative;
-	z-index: 2;
-	width: 68%;
-	height: 46px;
-	border-radius: 23px;
-	background: rgba(12, 14, 18, 0.88);
-	border: 2px solid rgba(255, 255, 255, 0.28);
-	box-shadow:
-		inset 0 4px 10px rgba(0, 0, 0, 0.9),
-		0 2px 8px rgba(0, 0, 0, 0.55);
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	padding: 0 10px;
-}
-
-.hero-tape-band {
-	position: absolute;
-	left: 32px;
-	right: 32px;
-	top: 50%;
-	height: 14px;
-	transform: translateY(-50%);
-	background: repeating-linear-gradient(
-		90deg,
-		rgba(56, 78, 128, 0.45) 0px,
-		rgba(56, 78, 128, 0.45) 2px,
-		rgba(18, 22, 32, 0.72) 2px,
-		rgba(18, 22, 32, 0.72) 4.5px
-	);
-	border-top: 1px solid rgba(255, 255, 255, 0.1);
-	border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.hero-tape-reel {
-	position: relative;
-	z-index: 2;
-	width: 30px;
-	height: 30px;
-	border-radius: 50%;
-	background: radial-gradient(circle at 50% 50%, #090a0d 0%, #090a0d 28%, #2d313b 29%, #1c1f26 65%, #3a2a20 66%, #241914 100%);
-	box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.18);
-	animation: hero-disc-spin 4.2s linear infinite;
-	animation-play-state: paused;
-}
-
-.hero-tape.is-spinning .hero-tape-reel {
-	animation-play-state: running;
-}
-
-.hero-tape-reel::before {
-	content: '';
-	position: absolute;
-	inset: 4px;
-	border-radius: 50%;
-	background: conic-gradient(
-		from 0deg,
-		rgba(255, 255, 255, 0.45) 0deg 24deg,
-		transparent 24deg 120deg,
-		rgba(255, 255, 255, 0.45) 120deg 144deg,
-		transparent 144deg 240deg,
-		rgba(255, 255, 255, 0.45) 240deg 264deg,
-		transparent 264deg 360deg
-	);
-	-webkit-mask-image: radial-gradient(circle, transparent 0 38%, #000 39% 100%);
-	mask-image: radial-gradient(circle, transparent 0 38%, #000 39% 100%);
-}
-
-/* Bottom trapezoidal magnetic tape head bridge */
-.hero-tape-bridge {
-	position: absolute;
-	left: 16%;
-	right: 16%;
-	bottom: 0;
-	height: 28px;
-	background: linear-gradient(180deg, rgba(160, 168, 184, 0.24) 0%, rgba(78, 86, 102, 0.42) 100%);
-	border-top: 1px solid rgba(255, 255, 255, 0.26);
-	clip-path: polygon(8% 0%, 92% 0%, 100% 100%, 0% 100%);
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	gap: 18px;
-	z-index: 3;
-}
-
-.hero-tape-bridge span {
-	width: 7px;
-	height: 7px;
-	border-radius: 50%;
-	background: rgba(10, 12, 16, 0.85);
-	box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
-}
-
-.hero-tape-bridge span:nth-child(2) {
-	width: 8px;
-	height: 6px;
-	border-radius: 1.5px;
-}
-
-.hero-art {
+.hero-sleeve .hero-art {
 	width: 100%;
 	height: 100%;
 	border-radius: 2px 4px 4px 2px;
@@ -2739,15 +2574,45 @@ button.primary:active {
 /* Dynamic ambient glow tinted by the centered album cover */
 .cf-ambient {
 	position: absolute;
-	inset: -18%;
+	inset: -12%;
 	z-index: 0;
 	background-position: center 40%;
 	background-size: cover;
-	filter: blur(82px) saturate(1.6) brightness(0.46);
-	opacity: 0.66;
+	filter: blur(36px) saturate(1.5) brightness(0.5);
+	opacity: 0.64;
 	pointer-events: none;
-	transition: opacity 420ms ease;
+	contain: strict;
+	transform: translateZ(0);
+	transition: opacity 320ms ease;
 	will-change: opacity;
+}
+
+.cf-ambient.has-canvas {
+	filter: none !important;
+	background-image: none !important;
+	opacity: 0.62;
+}
+
+.cf-ambient-canvas,
+.now-bg-canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	pointer-events: none;
+}
+
+.now-bg-img.has-canvas {
+	filter: none !important;
+	background-image: none !important;
+}
+
+body.vscode-light .cf-ambient.has-canvas {
+	opacity: 0.36;
+}
+
+body.vscode-light .now-bg-img.has-canvas {
+	opacity: 0.5;
 }
 
 /* Soft studio overhead spotlight + refined vignette */
@@ -2782,6 +2647,7 @@ button.primary:active {
 	min-height: 0;
 	--cf-size: clamp(190px, 24vw, 270px);
 	overflow: hidden;
+	contain: layout style paint;
 	cursor: grab;
 	outline: none;
 	touch-action: pan-y;
@@ -2876,9 +2742,8 @@ button.primary:active {
 	height: 24px;
 	border-radius: 50%;
 	border: none;
-	background: rgba(0, 0, 0, 0.55);
-	backdrop-filter: blur(8px);
-	color: rgba(255, 255, 255, 0.9);
+	background: rgba(16, 16, 20, 0.72);
+	color: rgba(255, 255, 255, 0.92);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -2912,6 +2777,15 @@ button.primary:active {
 	display: flex;
 	flex-direction: column;
 	cursor: default;
+}
+
+/* Only hide back face in flat Cover Flow when not flipped; keep visible on 3D shelf & tape boxes! */
+.cf-wrap:not(.is-shelf):not(.is-tape) .cf-back {
+	visibility: hidden;
+}
+
+.cf-wrap:not(.is-shelf):not(.is-tape) .cf-item.is-flipped .cf-back {
+	visibility: visible;
 }
 
 .cf-back-head {
@@ -3051,19 +2925,38 @@ button.primary:active {
 	text-decoration: underline;
 }
 
-/* Authentic glossy mirror reflection below each album sleeve */
+/* Lightweight mirror reflection below each album sleeve (no per-card GPU mask-image pass) */
 .cf-reflect {
 	position: absolute;
 	top: calc(100% + 2px);
 	left: 0;
 	width: 100%;
-	height: 62%;
+	height: 54%;
 	overflow: hidden;
 	pointer-events: none;
 	border-radius: 5px;
-	-webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0%, rgba(0, 0, 0, 0.08) 52%, transparent 92%);
-	mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0%, rgba(0, 0, 0, 0.08) 52%, transparent 92%);
-	transition: opacity 260ms ease;
+	opacity: 0.28;
+	transition: opacity 220ms ease;
+}
+
+.cf-reflect::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	background: linear-gradient(to bottom, rgba(7, 8, 11, 0.12) 0%, rgba(7, 8, 11, 0.78) 54%, #07080b 94%);
+	pointer-events: none;
+}
+
+body.vscode-light .cf-reflect {
+	opacity: 0.22;
+}
+
+body.vscode-light .cf-reflect::after {
+	background: linear-gradient(to bottom, rgba(226, 230, 238, 0.14) 0%, rgba(223, 227, 236, 0.82) 56%, #dfe3ec 94%);
+}
+
+.cf-item.is-far-reflect .cf-reflect {
+	display: none;
 }
 
 .cf-item.is-flipped .cf-reflect,
@@ -3090,17 +2983,26 @@ button.primary:active {
 	border-radius: 3px;
 }
 
-/* Clean physical sleeve front face: translucent acrylic shell rim, studio edge & specular sheen */
+/* Clean physical sleeve front face: opaque smoked tray rim under glossy acrylic edge sheen */
 .cf-wrap.is-shelf .cf-front {
 	border-radius: 4px;
 	padding: 3.5px;
-	background: linear-gradient(145deg, rgba(255, 255, 255, 0.28) 0%, rgba(185, 198, 220, 0.14) 55%, rgba(255, 255, 255, 0.22) 100%);
+	background:
+		linear-gradient(145deg, rgba(255, 255, 255, 0.26) 0%, rgba(185, 198, 220, 0.08) 55%, rgba(255, 255, 255, 0.18) 100%),
+		#1a1c22;
 	border: 1px solid rgba(255, 255, 255, 0.32);
 	transform: translateZ(calc(var(--cf-depth) / 2));
 	box-shadow:
 		0 16px 36px rgba(0, 0, 0, 0.65),
 		inset 0 0 0 1px rgba(255, 255, 255, 0.24),
 		inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+body.vscode-light .cf-wrap.is-shelf .cf-front {
+	background:
+		linear-gradient(145deg, rgba(255, 255, 255, 0.82) 0%, rgba(220, 226, 238, 0.6) 55%, rgba(248, 250, 255, 0.85) 100%),
+		#cfd4df;
+	border-color: rgba(0, 0, 0, 0.14);
 }
 
 .cf-wrap.is-shelf .cf-front .cf-art {
@@ -3135,6 +3037,7 @@ button.primary:active {
 
 .cf-spine,
 .cf-edge-top,
+.cf-edge-bottom,
 .cf-shelf-shadow,
 .cf-shelf-ledge {
 	display: none;
@@ -3183,8 +3086,8 @@ button.primary:active {
 	width: 100%;
 	height: 100%;
 	object-fit: cover;
-	filter: blur(16px) saturate(140%) brightness(0.48);
-	transform: scale(1.8);
+	opacity: 0.42;
+	transform: scale(2.4);
 }
 
 .cf-spine::after {
@@ -3247,18 +3150,27 @@ button.primary:active {
 	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
 }
 
-.cf-wrap.is-shelf .cf-edge-top {
+.cf-wrap.is-shelf .cf-edge-top,
+.cf-wrap.is-shelf .cf-edge-bottom {
 	display: block;
 	position: absolute;
 	left: 0;
-	top: calc(var(--cf-depth) / -2);
 	width: 100%;
 	height: var(--cf-depth);
 	border: 1px solid rgba(255, 255, 255, 0.2);
 	background: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(180, 190, 210, 0.14) 55%, rgba(0, 0, 0, 0.28) 100%);
-	transform: rotateX(90deg);
 	backface-visibility: hidden;
 	pointer-events: none;
+}
+
+.cf-wrap.is-shelf .cf-edge-top {
+	top: calc(var(--cf-depth) / -2);
+	transform: rotateX(90deg);
+}
+
+.cf-wrap.is-shelf .cf-edge-bottom {
+	bottom: calc(var(--cf-depth) / -2);
+	transform: rotateX(-90deg);
 }
 
 /* ---------- QQ Music-style 3D Cassette Tape Cover Flow (pure tape flow + turn-to-cover) ---------- */
@@ -3281,6 +3193,14 @@ button.primary:active {
 	transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.cf-wrap.is-moving .cf-item:not(.is-centre) .cf-front {
+	box-shadow: 0 8px 18px rgba(0, 0, 0, 0.45);
+}
+
+body.vscode-light .cf-wrap.is-moving .cf-item:not(.is-centre) .cf-front {
+	box-shadow: 0 6px 14px rgba(0, 0, 0, 0.14);
+}
+
 .cf-wrap.is-tape.is-moving .cf-item,
 .cf-wrap.is-tape.is-scrubbing .cf-item {
 	transition: none;
@@ -3291,7 +3211,9 @@ button.primary:active {
 	padding: 3.5px;
 	overflow: visible;
 	transform-style: preserve-3d;
-	background: linear-gradient(145deg, rgba(255, 255, 255, 0.28) 0%, rgba(190, 204, 226, 0.14) 55%, rgba(255, 255, 255, 0.22) 100%);
+	background:
+		linear-gradient(145deg, rgba(255, 255, 255, 0.24) 0%, rgba(190, 204, 226, 0.1) 55%, rgba(255, 255, 255, 0.18) 100%),
+		#1a1c22;
 	border: 1px solid rgba(255, 255, 255, 0.32);
 	transform-origin: left center;
 	transform: translateZ(calc(var(--cf-depth) / 2));
@@ -3307,6 +3229,8 @@ button.primary:active {
 .cf-wrap.is-tape .cf-front .cf-art {
 	border-radius: 1.5px;
 	transform: translateZ(0.2px);
+	backface-visibility: hidden;
+	-webkit-backface-visibility: hidden;
 }
 
 .cf-wrap.is-tape .cf-item.is-case-open .cf-front {
@@ -3336,7 +3260,9 @@ button.primary:active {
 	width: 18px;
 	height: 100%;
 	transform-origin: right center;
-	transform: rotateY(90deg);
+	transform: rotateY(-90deg);
+	backface-visibility: visible;
+	-webkit-backface-visibility: visible;
 	background:
 		linear-gradient(
 			180deg,
@@ -3512,20 +3438,35 @@ button.primary:active {
 .cf-wrap.is-tape .cf-spine-right {
 	right: calc(var(--cf-depth) / -2);
 	transform: rotateY(90deg);
+	transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.cf-wrap.is-tape .cf-edge-top {
+/* Pure GPU scaleX split: lid carries front 18px lip, tray keeps rear 24px wall (z in [-21, +3]) with 0 layout recalc */
+.cf-wrap.is-tape .cf-item.is-case-open .cf-spine-right {
+	transform: translateZ(-9px) rotateY(90deg) scaleX(0.5714);
+}
+
+.cf-wrap.is-tape .cf-edge-top,
+.cf-wrap.is-tape .cf-edge-bottom {
 	display: block;
 	position: absolute;
 	left: 0;
-	top: calc(var(--cf-depth) / -2);
 	width: 100%;
 	height: var(--cf-depth);
 	border: 1px solid rgba(255, 255, 255, 0.22);
 	background: linear-gradient(180deg, rgba(255, 255, 255, 0.26) 0%, rgba(190, 200, 220, 0.14) 55%, rgba(0, 0, 0, 0.3) 100%);
-	transform: rotateX(90deg);
 	backface-visibility: hidden;
 	pointer-events: none;
+}
+
+.cf-wrap.is-tape .cf-edge-top {
+	top: calc(var(--cf-depth) / -2);
+	transform: rotateX(90deg);
+}
+
+.cf-wrap.is-tape .cf-edge-bottom {
+	bottom: calc(var(--cf-depth) / -2);
+	transform: rotateX(-90deg);
 }
 
 .cf-tape-pull,
@@ -3565,10 +3506,9 @@ button.primary:active {
 	width: 36px;
 	height: 36px;
 	border-radius: 50%;
-	border: 1px solid rgba(255, 255, 255, 0.14);
-	background: rgba(20, 20, 24, 0.55);
-	backdrop-filter: blur(12px);
-	color: rgba(255, 255, 255, 0.82);
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	background: rgba(20, 20, 24, 0.74);
+	color: rgba(255, 255, 255, 0.86);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -3608,6 +3548,7 @@ button.primary:active {
 	align-items: center;
 	gap: 4px;
 	padding: 4px 24px 18px;
+	contain: layout style;
 	pointer-events: auto;
 }
 
@@ -3696,8 +3637,8 @@ button.primary:active {
 	width: 74px;
 	height: 74px;
 	border-radius: 16px;
-	background: rgba(20, 20, 24, 0.78);
-	backdrop-filter: blur(20px);
+	background: rgba(20, 20, 24, 0.86);
+	backdrop-filter: blur(10px);
 	border: 1px solid rgba(255, 255, 255, 0.18);
 	color: #fff;
 	font-size: 34px;
@@ -4121,12 +4062,13 @@ body.is-booting .app {
 
 .now-bg-img {
 	position: absolute;
-	inset: -80px;
+	inset: -60px;
 	background-size: cover;
 	background-position: center;
-	filter: blur(88px) saturate(190%) brightness(0.55);
-	transform: scale(1.18);
-	transition: background-image 500ms ease;
+	filter: blur(36px) saturate(165%) brightness(0.58);
+	transform: translateZ(0) scale(1.18);
+	contain: strict;
+	transition: background-image 420ms ease;
 }
 
 .now-bg-scrim {
@@ -4143,8 +4085,7 @@ body.is-booting .app {
 	height: 34px;
 	border: none;
 	border-radius: 50%;
-	background: rgba(255, 255, 255, 0.12);
-	backdrop-filter: blur(12px);
+	background: rgba(255, 255, 255, 0.14);
 	color: rgba(255, 255, 255, 0.88);
 	cursor: pointer;
 	display: flex;
@@ -4179,9 +4120,8 @@ body.is-booting .app {
 	align-items: center;
 	padding: 2px;
 	border-radius: 999px;
-	background: rgba(255, 255, 255, 0.1);
-	backdrop-filter: blur(12px);
-	border: 1px solid rgba(255, 255, 255, 0.12);
+	background: rgba(255, 255, 255, 0.12);
+	border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .now-style-btn {
@@ -4324,7 +4264,7 @@ body.is-booting .app {
 }
 
 .now.is-tape .now-art-wrap:not(.is-paused) .now-tape .hero-tape-reel {
-	animation: hero-disc-spin 4.2s linear infinite;
+	animation: hero-disc-spin 7.5s linear infinite;
 }
 
 .now.is-cd .now-art-wrap {
@@ -4363,7 +4303,7 @@ body.is-booting .app {
 		inset 0 0 0 4px rgba(0, 0, 0, 0.16);
 	overflow: hidden;
 	will-change: transform;
-	animation: hero-disc-spin 16s linear infinite;
+	animation: hero-disc-spin 20s linear infinite;
 	animation-play-state: running;
 }
 
@@ -4943,10 +4883,10 @@ body.is-booting .app {
 	font-weight: 700;
 	line-height: 1.32;
 	letter-spacing: -0.015em;
-	color: rgba(255, 255, 255, 0.34);
-	filter: blur(1.1px);
+	color: #ffffff;
+	opacity: 0.34;
 	transform-origin: left center;
-	transition: color 240ms ease, filter 240ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease;
+	transition: opacity 220ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .lyric-line.is-seekable {
@@ -4954,34 +4894,33 @@ body.is-booting .app {
 }
 
 .lyric-line.is-past {
-	color: rgba(255, 255, 255, 0.28);
+	opacity: 0.28;
 }
 
 .lyric-line.is-active {
-	color: #ffffff;
-	filter: blur(0);
+	opacity: 1;
 	transform: scale(1.02);
 }
 
 .lyric-line.is-plain {
-	color: rgba(255, 255, 255, 0.84);
-	filter: blur(0);
+	opacity: 0.84;
 	font-size: clamp(19px, 1.9vw, 25px);
 	font-weight: 600;
 }
 
 .side-body .lyric-line.is-plain {
 	color: var(--am-fg);
+	opacity: 0.9;
 	font-size: 14.5px;
 	font-weight: 500;
 }
 
-.now-lyrics:hover .lyric-line {
-	filter: blur(0);
+.now-lyrics:hover .lyric-line:not(.is-active) {
+	opacity: 0.52;
 }
 
 .lyric-line.is-seekable:hover {
-	color: rgba(255, 255, 255, 0.85);
+	opacity: 0.9;
 }
 
 .lyric-dots {
@@ -5024,9 +4963,8 @@ body.is-booting .app {
 	height: 36px;
 	border: none;
 	border-radius: 10px;
-	background: rgba(255, 255, 255, 0.12);
-	backdrop-filter: blur(12px);
-	color: rgba(255, 255, 255, 0.72);
+	background: rgba(255, 255, 255, 0.14);
+	color: rgba(255, 255, 255, 0.78);
 	cursor: pointer;
 	display: flex;
 	align-items: center;
@@ -5088,8 +5026,8 @@ body.is-booting .app {
 	background:
 		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 52%, var(--glass-sheen-bot) 100%),
 		var(--glass-bg);
-	-webkit-backdrop-filter: blur(44px) saturate(235%) brightness(1.08);
-	backdrop-filter: blur(44px) saturate(235%) brightness(1.08);
+	-webkit-backdrop-filter: blur(24px) saturate(200%) brightness(1.06);
+	backdrop-filter: blur(24px) saturate(200%) brightness(1.06);
 	border: 1px solid var(--glass-border);
 	box-shadow:
 		var(--glass-shadow),
@@ -5099,8 +5037,23 @@ body.is-booting .app {
 }
 
 body.vscode-light .bar {
-	-webkit-backdrop-filter: blur(44px) saturate(220%) brightness(1.03);
-	backdrop-filter: blur(44px) saturate(220%) brightness(1.03);
+	-webkit-backdrop-filter: blur(24px) saturate(195%) brightness(1.03);
+	backdrop-filter: blur(24px) saturate(195%) brightness(1.03);
+}
+
+/* While Cover Flow 3D is actively sliding, skip per-frame backdrop blur readback over the 3D stage */
+body.is-cf-moving .bar {
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
+	background:
+		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 52%, var(--glass-sheen-bot) 100%),
+		color-mix(in srgb, var(--glass-base) 82%, transparent);
+}
+
+body.vscode-light.is-cf-moving .bar {
+	background:
+		linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, transparent 52%, var(--glass-sheen-bot) 100%),
+		color-mix(in srgb, var(--glass-base) 88%, #ffffff 12%);
 }
 
 .bar-controls {
@@ -5326,8 +5279,8 @@ body.vscode-light .bar {
 	background:
 		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 60%),
 		var(--glass-vol-bg);
-	-webkit-backdrop-filter: blur(36px) saturate(215%);
-	backdrop-filter: blur(36px) saturate(215%);
+	-webkit-backdrop-filter: blur(16px) saturate(180%);
+	backdrop-filter: blur(16px) saturate(180%);
 	border: 1px solid var(--glass-vol-border);
 	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--glass-specular);
 	display: flex;
@@ -5525,7 +5478,7 @@ body.vscode-light .bar {
 	border-radius: 50%;
 	background: radial-gradient(circle at 50% 50%, #090a0d 0%, #090a0d 28%, #2d313b 29%, #1c1f26 65%, #3a2a20 66%, #241914 100%);
 	box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.18);
-	animation: hero-disc-spin 4.2s linear infinite;
+	animation: hero-disc-spin 7.5s linear infinite;
 	animation-play-state: paused;
 }
 
@@ -5590,4 +5543,356 @@ body.vscode-light .bar {
 		gap: 6px;
 		padding: 0 10px;
 	}
+}
+
+
+/* ================================================================
+   Performance: containment, content-visibility & off-screen pause
+   ================================================================ */
+
+.card,
+.artist-card {
+	contain: layout style;
+	content-visibility: auto;
+	contain-intrinsic-size: 180px 230px;
+}
+
+.table tbody tr {
+	contain: layout style;
+}
+
+.list-item {
+	contain: layout style;
+}
+
+/* Pause continuous CSS animations whenever the webview tab is hidden */
+body.is-page-hidden *,
+body.is-page-hidden *::before,
+body.is-page-hidden *::after {
+	animation-play-state: paused !important;
+}
+
+/* Avoid compositing backdrop blur behind the floating bar while full-screen Now Playing covers it */
+body.is-now-open .bar-dock {
+	visibility: hidden;
+}
+
+/* ================================================================
+   Light VS Code theme — 3D Album Stage (Cover Flow / Shelf / Tape)
+   ================================================================ */
+
+body.vscode-light .cf-wrap {
+	background: radial-gradient(ellipse 92% 76% at 50% 34%, #f8f9fc 0%, #eceff5 58%, #dfe3ec 100%);
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 10px 30px rgba(0, 0, 0, 0.08);
+	border: 1px solid color-mix(in srgb, var(--am-fg) 10%, transparent);
+}
+
+body.vscode-light .cf-ambient {
+	filter: blur(36px) saturate(1.35) brightness(1.14);
+	opacity: 0.34;
+}
+
+body.vscode-light .cf-wrap::before {
+	background: radial-gradient(
+		ellipse 66% 52% at 50% 24%,
+		rgba(255, 255, 255, 0.65) 0%,
+		rgba(244, 246, 250, 0.25) 54%,
+		rgba(218, 223, 234, 0.52) 100%
+	);
+}
+
+body.vscode-light .cf-wrap::after {
+	background:
+		linear-gradient(90deg, transparent 4%, rgba(255, 255, 255, 0.85) 50%, transparent 96%) top / 100% 1px no-repeat,
+		linear-gradient(to bottom, rgba(255, 255, 255, 0.42) 0%, rgba(242, 244, 249, 0.2) 24%, rgba(212, 217, 228, 0.55) 100%);
+}
+
+body.vscode-light .cf-front {
+	background: #e6e8ee;
+	box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+body.vscode-light .cf-item:not(.is-centre):hover .cf-front {
+	box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(0, 0, 0, 0.16);
+}
+
+body.vscode-light .cf-item.is-left .cf-shade {
+	background: linear-gradient(270deg, rgba(255, 255, 255, 0.04) 0%, rgba(20, 24, 34, 0.32) 100%);
+}
+
+body.vscode-light .cf-item.is-right .cf-shade {
+	background: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 0%, rgba(20, 24, 34, 0.32) 100%);
+}
+
+body.vscode-light .cf-back {
+	background: linear-gradient(165deg, rgba(255, 255, 255, 0.96) 0%, rgba(242, 244, 248, 0.98) 100%);
+	border: 1px solid rgba(0, 0, 0, 0.12);
+	box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+	color: #1c1c1e;
+}
+
+body.vscode-light .cf-back-head {
+	border-bottom-color: rgba(0, 0, 0, 0.08);
+	background: rgba(0, 0, 0, 0.03);
+}
+
+body.vscode-light .cf-back-artist,
+body.vscode-light .cf-back-num,
+body.vscode-light .cf-back-dur,
+body.vscode-light .cf-back-count {
+	color: rgba(0, 0, 0, 0.56);
+}
+
+body.vscode-light .cf-back-btn {
+	background: rgba(0, 0, 0, 0.07);
+	color: #1c1c1e;
+}
+
+body.vscode-light .cf-back-btn:hover {
+	background: rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .cf-back-row:hover {
+	background: rgba(0, 0, 0, 0.05);
+}
+
+body.vscode-light .cf-nav-btn {
+	border-color: rgba(0, 0, 0, 0.1);
+	background: rgba(255, 255, 255, 0.86);
+	color: rgba(28, 28, 30, 0.84);
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+body.vscode-light .cf-nav-btn:hover {
+	background: #ffffff;
+	color: #000000;
+}
+
+body.vscode-light .cf-title {
+	color: #1c1c1e;
+	text-shadow: 0 1px 6px rgba(255, 255, 255, 0.85);
+}
+
+body.vscode-light .cf-artist {
+	color: rgba(28, 28, 30, 0.66);
+}
+
+body.vscode-light .cf-hint {
+	color: rgba(28, 28, 30, 0.45);
+}
+
+body.vscode-light .cf-scrubber {
+	background: rgba(0, 0, 0, 0.08);
+	border-color: rgba(0, 0, 0, 0.12);
+	box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .cf-scrubber::-webkit-slider-thumb {
+	background: linear-gradient(180deg, #ffffff 0%, #d4d8e2 100%);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.26);
+	border: 1px solid rgba(0, 0, 0, 0.12);
+}
+
+body.vscode-light .cf-hud {
+	background: rgba(255, 255, 255, 0.88);
+	border-color: rgba(0, 0, 0, 0.12);
+	color: #1c1c1e;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+
+/* ================================================================
+   Light VS Code theme — Full-Screen Now Playing & Lyrics Overlay
+   ================================================================ */
+
+body.vscode-light .now {
+	color: #1c1c1e;
+	background: var(--vscode-editor-background, #f5f5f8);
+}
+
+body.vscode-light .now-bg-img {
+	filter: blur(38px) saturate(145%) brightness(1.18);
+	opacity: 0.48;
+}
+
+body.vscode-light .now-bg-scrim {
+	background: radial-gradient(
+		circle at 28% 48%,
+		rgba(255, 255, 255, 0.58) 0%,
+		rgba(245, 246, 250, 0.84) 100%
+	);
+}
+
+body.vscode-light .now-close {
+	background: rgba(0, 0, 0, 0.07);
+	color: rgba(28, 28, 30, 0.82);
+}
+
+body.vscode-light .now-close:hover {
+	background: rgba(0, 0, 0, 0.14);
+	color: #000000;
+}
+
+body.vscode-light .now-style-toggle {
+	background: rgba(0, 0, 0, 0.06);
+	border-color: rgba(0, 0, 0, 0.09);
+}
+
+body.vscode-light .now-style-btn {
+	color: rgba(28, 28, 30, 0.62);
+}
+
+body.vscode-light .now-style-btn:hover {
+	color: #1c1c1e;
+}
+
+body.vscode-light .now-style-btn.is-active {
+	background: rgba(255, 255, 255, 0.9);
+	color: #1c1c1e;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+}
+
+body.vscode-light .now-source-pill {
+	color: rgba(28, 28, 30, 0.62);
+	background: rgba(0, 0, 0, 0.06);
+}
+
+body.vscode-light .now-art-wrap {
+	box-shadow: 0 18px 46px rgba(0, 0, 0, 0.18);
+}
+
+body.vscode-light .now-art-wrap.is-paused {
+	box-shadow: 0 10px 26px rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .now-title {
+	color: #1c1c1e;
+}
+
+body.vscode-light .now-sub {
+	color: rgba(28, 28, 30, 0.62);
+}
+
+body.vscode-light .now-icon-pill {
+	background: rgba(0, 0, 0, 0.07);
+	color: rgba(28, 28, 30, 0.84);
+}
+
+body.vscode-light .now-icon-pill:hover {
+	background: rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .aq-pill {
+	background: rgba(0, 0, 0, 0.06);
+	color: rgba(28, 28, 30, 0.82);
+	border-color: rgba(0, 0, 0, 0.1);
+}
+
+body.vscode-light .aq-pill.is-gold {
+	background: rgba(212, 161, 42, 0.14);
+	color: #8f6300;
+	border-color: rgba(212, 161, 42, 0.36);
+}
+
+body.vscode-light .aq-pill.is-lossless {
+	background: rgba(0, 0, 0, 0.08);
+	color: #1c1c1e;
+	border-color: rgba(0, 0, 0, 0.16);
+}
+
+body.vscode-light .aq-pill.is-atmos {
+	background: rgba(10, 110, 210, 0.1);
+	color: #0b5cb5;
+	border-color: rgba(10, 110, 210, 0.24);
+}
+
+body.vscode-light .hires-badge.is-hq {
+	border-color: rgba(0, 0, 0, 0.22);
+	background: rgba(0, 0, 0, 0.04);
+}
+
+body.vscode-light .hires-badge.is-hq .hires-top {
+	color: #1c1c1e;
+	background: rgba(0, 0, 0, 0.04);
+}
+
+body.vscode-light .hires-badge.is-hq .hires-bot {
+	color: rgba(28, 28, 30, 0.72);
+	background: rgba(0, 0, 0, 0.1);
+}
+
+body.vscode-light .now-times,
+body.vscode-light .now-vol-ic {
+	color: rgba(28, 28, 30, 0.56);
+}
+
+body.vscode-light .now-btn {
+	color: rgba(28, 28, 30, 0.86);
+}
+
+body.vscode-light .now-btn.sm {
+	color: rgba(28, 28, 30, 0.56);
+}
+
+body.vscode-light .now-btn.lg {
+	color: #1c1c1e;
+}
+
+body.vscode-light .now-btn:hover {
+	background: rgba(0, 0, 0, 0.08);
+	color: #000000;
+}
+
+body.vscode-light .now-btn.is-on {
+	color: var(--am-accent);
+	background: var(--am-accent-soft);
+}
+
+body.vscode-light .scrub-now .scrub-track {
+	background: rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .scrub-now:hover .scrub-track,
+body.vscode-light .scrub-now.is-dragging .scrub-track {
+	background: rgba(0, 0, 0, 0.2);
+}
+
+body.vscode-light .scrub-now .scrub-fill {
+	background: #1c1c1e;
+}
+
+body.vscode-light .scrub-now .scrub-thumb {
+	background: #1c1c1e;
+	box-shadow: 0 1px 5px rgba(0, 0, 0, 0.24);
+}
+
+body.vscode-light .now-volume .am-range {
+	background: rgba(0, 0, 0, 0.14);
+}
+
+body.vscode-light .now-volume .am-range::-webkit-slider-thumb {
+	background: #1c1c1e;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+body.vscode-light .lyric-line {
+	color: #1c1c1e;
+}
+
+body.vscode-light .now-lyrics .empty {
+	color: rgba(28, 28, 30, 0.52);
+}
+
+body.vscode-light .now-lyrics-fab {
+	background: rgba(0, 0, 0, 0.07);
+	color: rgba(28, 28, 30, 0.72);
+}
+
+body.vscode-light .now-lyrics-fab.is-on {
+	background: rgba(0, 0, 0, 0.16);
+	color: #1c1c1e;
+}
+
+body.vscode-light .now-lyrics-fab:hover {
+	background: rgba(0, 0, 0, 0.22);
+	color: #000000;
 }

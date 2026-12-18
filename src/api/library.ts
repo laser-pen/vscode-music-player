@@ -1,4 +1,5 @@
 import { ApiHttpError, apiGet, ORIGIN, TokenManager } from '../api/tokens';
+import type { LibraryProvider } from '../api/provider';
 import type { JsonCache } from '../cache';
 import { LIBRARY_SCHEMA, type Album, type Artist, type Library, type Playlist, type Track } from '../core/model';
 
@@ -72,7 +73,7 @@ async function paginate<T>(
 	return out;
 }
 
-export class LibrarySource {
+export class LibrarySource implements LibraryProvider {
 	constructor(
 		private readonly tokens: TokenManager,
 		private readonly userToken: (forceRefresh?: boolean) => Promise<string>,

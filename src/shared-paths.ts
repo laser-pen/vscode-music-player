@@ -9,15 +9,22 @@ export function isWsl(): boolean {
 }
 
 /**
- * Resolves a single shared data root accessible from both Windows native VS Code
- * and WSL Remote VS Code (`%LOCALAPPDATA%\music-player`). That way library
- * snapshots, lyrics, track lists, covers, session metadata and the active queue
- * are shared seamlessly across all windows and both hosts.
+ * Resolves a single shared data root per host OS:
+ * - Windows native & WSL Remote VS Code: `%LOCALAPPDATA%\music-player`
+ * - macOS: `~/Library/Application Support/music-player`
+ * - Other Linux: falls back to `fallbackDir` (VS Code globalStorageUri)
+ *
+ * That way library snapshots, lyrics, track lists, covers, session metadata and
+ * the active queue are shared seamlessly across all VS Code windows.
  */
 export function resolveSharedRoot(fallbackDir: string): string {
 	if (process.platform === 'win32') {
 		const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 		return path.join(local, 'music-player');
+	}
+
+	if (process.platform === 'darwin') {
+		return path.join(os.homedir(), 'Library', 'Application Support', 'music-player');
 	}
 
 	if (isWsl()) {

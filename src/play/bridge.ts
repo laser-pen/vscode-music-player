@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createCdpWebSocket, type WebSocketLike } from './ws-client';
 
 const READY_TIMEOUT_MS = 20_000;
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -22,10 +23,14 @@ const HEADLESS_BLOCKED_URLS = [
 
 export interface BridgeOptions {
 	port: number;
-	/** Windows path. Defaults to %LOCALAPPDATA%\music-player\browser. */
+	/** Browser user-data-dir. Defaults to OS shared root `/browser`. */
 	profileDir?: string;
+	/** Optional custom path to a Widevine-capable Chromium browser executable. */
+	browserPath?: string;
+	/** Path to `bridge/grace-watchdog.js` for cross-platform detached idle shutdown. */
+	watchdogScriptPath?: string;
 	startUrl: string;
-	/** Seconds to keep headless Edge warm after the last VS Code window closes (default 300). */
+	/** Seconds to keep headless browser warm after the last VS Code window closes (default 300). */
 	graceSeconds?: number;
 }
 
@@ -37,18 +42,9 @@ interface Pending {
 	timer: ReturnType<typeof setTimeout>;
 }
 
-interface NativeWebSocketLike {
-	readyState: number;
-	send(data: string): void;
-	close(): void;
-	addEventListener(type: string, listener: (event: { data?: unknown }) => void): void;
-}
-
-type NativeWebSocketCtor = new (url: string) => NativeWebSocketLike;
-
-function nativeWebSocketCtor(): NativeWebSocketCtor | undefined {
-	const ctor = (globalThis as unknown as { WebSocket?: NativeWebSocketCtor }).WebSocket;
-	return typeof ctor === 'function' ? ctor : undefined;
+export interface DetectedBrowser {
+	name: string;
+	path: string;
 }
 
 function powershellPath(): string {
@@ -67,17 +63,65 @@ function toWindowsPath(linuxPath: string): string {
 	return `\\\\wsl.localhost\\${distro}\\${normalized}`;
 }
 
-function defaultWindowsProfileDir(): string {
+function defaultNativeProfileDir(): string {
+	if (process.platform === 'darwin') {
+		return path.join(os.homedir(), 'Library', 'Application Support', 'music-player', 'browser');
+	}
 	const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 	return path.join(local, 'music-player', 'browser');
 }
 
-function findEdgeBinary(): string | undefined {
-	const candidates = [
-		'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-		'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-	];
-	return candidates.find((p) => fs.existsSync(p));
+export function detectInstalledBrowsers(customPath?: string): DetectedBrowser[] {
+	const found: DetectedBrowser[] = [];
+	const seen = new Set<string>();
+	const addIfExists = (name: string, p: string | undefined) => {
+		if (!p) {
+			return;
+		}
+		const trimmed = p.trim();
+		if (!trimmed || seen.has(trimmed)) {
+			return;
+		}
+		if (fs.existsSync(trimmed)) {
+			seen.add(trimmed);
+			found.push({ name, path: trimmed });
+		}
+	};
+
+	addIfExists('Custom Browser', customPath);
+
+	if (process.platform === 'darwin') {
+		const homeApps = path.join(os.homedir(), 'Applications');
+		const candidates: [string, string][] = [
+			['Google Chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+			['Google Chrome', path.join(homeApps, 'Google Chrome.app/Contents/MacOS/Google Chrome')],
+			['Microsoft Edge', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+			['Microsoft Edge', path.join(homeApps, 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge')],
+			['Brave Browser', '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
+			['Brave Browser', path.join(homeApps, 'Brave Browser.app/Contents/MacOS/Brave Browser')],
+		];
+		for (const [name, p] of candidates) {
+			addIfExists(name, p);
+		}
+	} else if (process.platform === 'win32') {
+		const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+		const candidates: [string, string][] = [
+			['Microsoft Edge', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'],
+			['Microsoft Edge', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'],
+			['Google Chrome', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'],
+			['Google Chrome', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'],
+			['Google Chrome', path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe')],
+			['Brave Browser', 'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe'],
+		];
+		for (const [name, p] of candidates) {
+			addIfExists(name, p);
+		}
+	}
+	return found;
+}
+
+function findBrowserBinary(customPath?: string): DetectedBrowser | undefined {
+	return detectInstalledBrowsers(customPath)[0];
 }
 
 function sleep(ms: number): Promise<void> {
@@ -92,10 +136,11 @@ interface CdpTarget {
 
 /**
  * Unified CDP transport:
- * - On Windows native VS Code (Node 20+ with built-in WebSocket): talks directly
- *   to Edge on 127.0.0.1 with zero PowerShell startup overhead (<10ms connect).
+ * - On Windows native & macOS VS Code: talks directly to a Widevine-capable
+ *   Chromium browser (Edge / Chrome / Brave) on 127.0.0.1 with zero shell
+ *   bridge overhead (<10ms connect).
  * - On WSL Remote VS Code: uses `bridge/cdp-bridge.ps1` across the WSL interop
- *   boundary so Edge's loopback port stays reachable.
+ *   boundary so Windows Edge's loopback port stays reachable.
  *
  * Both paths support real-time `Runtime.bindingCalled` (`__mpPush`) events and
  * headless asset blocking.
@@ -104,7 +149,7 @@ export class CdpBridge {
 	private readonly useDirectNative: boolean;
 	private readonly pushListeners = new Set<(payload: string) => void>();
 
-	// PowerShell bridge state (WSL or fallback)
+	// PowerShell bridge state (WSL)
 	private child: ChildProcess | undefined;
 	private seq = 0;
 	private readonly pending = new Map<number, Pending>();
@@ -112,18 +157,18 @@ export class CdpBridge {
 	private ready: Promise<void> | undefined;
 	private stderrTail: string[] = [];
 
-	// Direct native Windows CDP state
-	private ws: NativeWebSocketLike | undefined;
+	// Direct native CDP state (Windows & macOS)
+	private ws: WebSocketLike | undefined;
 	private wsSeq = 0;
 	private readonly wsPending = new Map<number, Pending>();
 	private nativeRegistered = false;
-	private edgeMode: WindowMode | undefined;
+	private browserMode: WindowMode | undefined;
 
 	private attached = false;
 	private mode: WindowMode = 'hidden';
 
 	constructor(private readonly scriptPath: string, private readonly options: BridgeOptions) {
-		this.useDirectNative = process.platform === 'win32' && !!nativeWebSocketCtor();
+		this.useDirectNative = process.platform === 'win32' || process.platform === 'darwin';
 	}
 
 	get isAttached(): boolean {
@@ -236,7 +281,7 @@ export class CdpBridge {
 		const graceSeconds = this.options.graceSeconds ?? 300;
 		if (this.useDirectNative) {
 			this.nativeCloseSocket();
-			const profileDir = this.options.profileDir || defaultWindowsProfileDir();
+			const profileDir = this.nativeProfileDir();
 			if (this.nativeUnregisterClient(profileDir)) {
 				this.nativeScheduleGraceWatchdog(profileDir, graceSeconds);
 			}
@@ -257,10 +302,10 @@ export class CdpBridge {
 		child.once('exit', () => clearTimeout(timer));
 	}
 
-	// ------------------------------------------------------------ Direct native Windows CDP
+	// ------------------------------------------------------------ Direct native CDP (Windows & macOS)
 
 	private nativeProfileDir(): string {
-		return this.options.profileDir || defaultWindowsProfileDir();
+		return this.options.profileDir || defaultNativeProfileDir();
 	}
 
 	private async nativeGetTargets(): Promise<CdpTarget[]> {
@@ -354,6 +399,29 @@ export class CdpBridge {
 	}
 
 	private nativeScheduleGraceWatchdog(profileDir: string, graceSeconds: number): void {
+		const watchdogScript =
+			this.options.watchdogScriptPath || path.join(path.dirname(this.scriptPath), 'grace-watchdog.js');
+		if (fs.existsSync(watchdogScript)) {
+			try {
+				const proc = spawn(
+					process.execPath,
+					[watchdogScript, profileDir, String(this.options.port), String(graceSeconds)],
+					{
+						detached: true,
+						stdio: 'ignore',
+						windowsHide: true,
+						env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+					},
+				);
+				proc.unref();
+				return;
+			} catch {
+				// fall through to win32 PowerShell fallback if needed
+			}
+		}
+		if (process.platform !== 'win32') {
+			return;
+		}
 		const escapedProfile = profileDir.replace(/'/g, "''");
 		const waitPart =
 			graceSeconds > 0
@@ -371,6 +439,93 @@ export class CdpBridge {
 		} catch {
 			// best effort
 		}
+	}
+
+	private async nativeCleanupOrphanProfileBrowser(profileDir: string): Promise<void> {
+		if (process.platform !== 'darwin') {
+			return;
+		}
+		const needle = `--user-data-dir=${profileDir}`;
+		const lines = await new Promise<string[]>((resolve) => {
+			execFile('ps', ['-eo', 'pid=,command='], { maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+				if (err || !stdout) {
+					resolve([]);
+					return;
+				}
+				resolve(stdout.split('\n'));
+			});
+		});
+
+		const matchingPids: number[] = [];
+		const ports = new Set<number>();
+		for (const raw of lines) {
+			const line = raw.trim();
+			if (!line || !line.includes(needle)) {
+				continue;
+			}
+			const m = line.match(/^(\d+)\s+(.*)$/);
+			if (!m) {
+				continue;
+			}
+			const pid = Number(m[1]);
+			const cmd = m[2];
+			if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+				matchingPids.push(pid);
+			}
+			const pm = cmd.match(/--remote-debugging-port=(\d+)/);
+			if (pm) {
+				const p = Number(pm[1]);
+				if (p > 0) {
+					ports.add(p);
+				}
+			}
+		}
+
+		if (matchingPids.length === 0) {
+			return;
+		}
+
+		for (const p of ports) {
+			try {
+				const res = await fetch(`http://127.0.0.1:${p}/json/version`);
+				if (res.ok) {
+					const ver = (await res.json()) as { webSocketDebuggerUrl?: string };
+					if (ver.webSocketDebuggerUrl) {
+						await new Promise<void>((resolve) => {
+							const sock = createCdpWebSocket(ver.webSocketDebuggerUrl!);
+							const t = setTimeout(() => {
+								sock.close();
+								resolve();
+							}, 1500);
+							sock.addEventListener('open', () => {
+								sock.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+								setTimeout(() => {
+									clearTimeout(t);
+									sock.close();
+									resolve();
+								}, 200);
+							});
+							sock.addEventListener('error', () => {
+								clearTimeout(t);
+								resolve();
+							});
+						});
+					}
+				}
+			} catch {
+				// ignore
+			}
+		}
+
+		await sleep(300);
+		for (const pid of matchingPids) {
+			try {
+				process.kill(pid, 'SIGTERM');
+			} catch {
+				// already exited
+			}
+		}
+		await sleep(250);
 	}
 
 	private nativeCloseSocket(): void {
@@ -395,9 +550,8 @@ export class CdpBridge {
 			return;
 		}
 		this.nativeCloseSocket();
-		const Ctor = nativeWebSocketCtor()!;
 		await new Promise<void>((resolve, reject) => {
-			const sock = new Ctor(wsUrl);
+			const sock = createCdpWebSocket(wsUrl);
 			const timer = setTimeout(() => {
 				try {
 					sock.close();
@@ -459,7 +613,7 @@ export class CdpBridge {
 
 		const profileDir = this.nativeProfileDir();
 		this.nativeRegisterClient(profileDir);
-		const effectiveMode = this.edgeMode ?? this.nativeStoredMode(profileDir) ?? this.mode;
+		const effectiveMode = this.browserMode ?? this.nativeStoredMode(profileDir) ?? this.mode;
 		await this.nativeApplyOptimizations(effectiveMode);
 	}
 
@@ -509,7 +663,7 @@ export class CdpBridge {
 
 	private async nativeAttach(mode: WindowMode): Promise<void> {
 		const profileDir = this.nativeProfileDir();
-		const currentMode = this.edgeMode ?? this.nativeStoredMode(profileDir);
+		const currentMode = this.browserMode ?? this.nativeStoredMode(profileDir);
 		const portOpen = await this.nativePortOpen();
 
 		if (currentMode && currentMode !== mode && portOpen) {
@@ -526,15 +680,20 @@ export class CdpBridge {
 				}
 				await sleep(120);
 			}
-			this.edgeMode = undefined;
+			this.browserMode = undefined;
 		}
 
 		let target = await this.nativeFindTarget();
 		if (!target) {
 			if (!(await this.nativePortOpen())) {
-				const edge = findEdgeBinary();
-				if (!edge) {
-					throw new Error('Microsoft Edge not found');
+				await this.nativeCleanupOrphanProfileBrowser(profileDir);
+				const browser = findBrowserBinary(this.options.browserPath);
+				if (!browser) {
+					throw new Error(
+						process.platform === 'darwin'
+							? '未检测到支持 Widevine 的浏览器（请安装 Google Chrome / Microsoft Edge / Brave，或在设置 music.browserPath 指定路径）'
+							: '未检测到 Microsoft Edge / Google Chrome（请在设置 music.browserPath 指定浏览器路径）',
+					);
 				}
 				fs.mkdirSync(profileDir, { recursive: true });
 				const args = [
@@ -549,14 +708,15 @@ export class CdpBridge {
 					'--disable-background-timer-throttling',
 					'--disable-renderer-backgrounding',
 					'--disable-backgrounding-occluded-windows',
+					...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
 					// Do NOT pass --mute-audio=false: Chromium checks HasSwitch("mute-audio"),
 					// so any --mute-audio* flag (even =false) silences all audio!
 					...(mode === 'hidden' ? ['--headless=new'] : ['--window-size=1180,820']),
 					this.options.startUrl,
 				];
-				const proc = spawn(edge, args, { detached: true, stdio: 'ignore' });
+				const proc = spawn(browser.path, args, { detached: true, stdio: 'ignore' });
 				proc.unref();
-				this.edgeMode = mode;
+				this.browserMode = mode;
 				fs.writeFileSync(path.join(profileDir, '.bridge-mode'), mode, 'ascii');
 			}
 			const deadline = Date.now() + 45_000;
