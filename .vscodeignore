@@ -1,0 +1,15 @@
+.vscode/**
+docs/**
+probe/**
+src/**
+# development-only deploy script
+scripts/**
+tsconfig.json
+package-lock.json
+**/*.map
+**/*.ts
+# No runtime dependencies: the bridge runs inside PowerShell, so nothing from
+# node_modules is needed at install time.
+node_modules/**
+*.vsix
+.gitignore

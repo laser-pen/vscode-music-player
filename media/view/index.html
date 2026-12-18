@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="UTF-8">
+	<meta http-equiv="Content-Security-Policy"
+		content="default-src 'none'; style-src __CSP_SOURCE__ 'unsafe-inline'; script-src __CSP_SOURCE__ 'nonce-__NONCE__'; img-src __CSP_SOURCE__ https: data:; font-src __CSP_SOURCE__;">
+	__INLINE_STYLE__
+	<title>Music</title>
+</head>
+<body class="is-booting">
+	<!-- Shared SVG sprite symbols for crisp SF-Symbols-like iconography -->
+	<svg class="svg-defs" aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden">
+		<defs>
+			<symbol id="ic-apple-music" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.67-.81 1.12-1.94 1-3.07-.96.04-2.13.64-2.82 1.45-.61.71-1.15 1.86-1.01 2.96 1.08.08 2.16-.53 2.83-1.34z"/>
+			</symbol>
+			<symbol id="ic-search" viewBox="0 0 24 24">
+				<circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/>
+				<path d="M15.5 15.5L20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+			</symbol>
+			<symbol id="ic-songs" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 17.5V6.2l10-2.2v11.3"/>
+				<circle cx="6.5" cy="17.5" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<circle cx="16.5" cy="15.3" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+			</symbol>
+			<symbol id="ic-albums" viewBox="0 0 24 24">
+				<rect x="4" y="6" width="16" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M7.5 3.5h9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+				<circle cx="12" cy="13" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+			</symbol>
+			<symbol id="ic-artists" viewBox="0 0 24 24">
+				<rect x="9" y="3.5" width="6" height="10" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M6.5 11.5a5.5 5.5 0 0 0 11 0M12 17v3.5M9 20.5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+			</symbol>
+			<symbol id="ic-playlists" viewBox="0 0 24 24">
+				<path d="M4 6h11M4 11h11M4 16h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+				<path d="M17.5 16.5V10l3.5-.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+				<circle cx="15.8" cy="17" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+			</symbol>
+			<symbol id="ic-queue" viewBox="0 0 24 24">
+				<circle cx="5" cy="7" r="1.25" fill="currentColor"/>
+				<circle cx="5" cy="12" r="1.25" fill="currentColor"/>
+				<circle cx="5" cy="17" r="1.25" fill="currentColor"/>
+				<path d="M9 7h10.5M9 12h10.5M9 17h10.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+			</symbol>
+			<symbol id="ic-lyrics" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M5.5 5h13A2.5 2.5 0 0 1 21 7.5v7A2.5 2.5 0 0 1 18.5 17H11l-4.2 3v-3H5.5A2.5 2.5 0 0 1 3 14.5v-7A2.5 2.5 0 0 1 5.5 5z"/>
+				<circle cx="9.2" cy="11" r="1.35" fill="currentColor"/>
+				<circle cx="14.8" cy="11" r="1.35" fill="currentColor"/>
+			</symbol>
+			<symbol id="ic-shuffle" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M3 7h3.2c1.4 0 2.6.8 3.4 2l3.8 6c.8 1.2 2 2 3.4 2H20M20 7h-3.2c-1.4 0-2.6.8-3.4 2l-.9 1.4M3 17h3.2c1.4 0 2.6-.8 3.4-2l.9-1.4M17.5 4.5L20.5 7l-3 2.5M17.5 14.5L20.5 17l-3 2.5"/>
+			</symbol>
+			<symbol id="ic-repeat" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17 4.5l3 2.5-3 2.5M4 11V9.5A2.5 2.5 0 0 1 6.5 7H20M7 19.5L4 17l3-2.5M20 13v1.5a2.5 2.5 0 0 1-2.5 2.5H4"/>
+			</symbol>
+			<symbol id="ic-repeat-one" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17 4.5l3 2.5-3 2.5M4 11V9.5A2.5 2.5 0 0 1 6.5 7H20M7 19.5L4 17l3-2.5M20 13v1.5a2.5 2.5 0 0 1-2.5 2.5H4"/>
+				<text x="12" y="14.5" text-anchor="middle" font-size="7.5" font-weight="800" fill="currentColor">1</text>
+			</symbol>
+			<symbol id="ic-prev" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M11.6 6.7c.7-.45 1.6.05 1.6.88v8.84c0 .83-.9 1.33-1.6.88l-6.9-4.42a1.04 1.04 0 0 1 0-1.76l6.9-4.42zm9.3 0c.7-.45 1.6.05 1.6.88v8.84c0 .83-.9 1.33-1.6.88l-6.9-4.42a1.04 1.04 0 0 1 0-1.76l6.9-4.42z"/>
+			</symbol>
+			<symbol id="ic-next" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M12.4 6.7c-.7-.45-1.6.05-1.6.88v8.84c0 .83.9 1.33 1.6.88l6.9-4.42a1.04 1.04 0 0 0 0-1.76l-6.9-4.42zm-9.3 0c-.7-.45-1.6.05-1.6.88v8.84c0 .83.9 1.33 1.6.88l6.9-4.42a1.04 1.04 0 0 0 0-1.76L3.1 6.7z"/>
+			</symbol>
+			<symbol id="ic-play" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M7.5 5.3c0-.95 1.03-1.53 1.85-1.05l10.2 6.02a1.2 1.2 0 0 1 0 2.08l-10.2 6.02c-.82.48-1.85-.1-1.85-1.05V5.3z"/>
+			</symbol>
+			<symbol id="ic-pause" viewBox="0 0 24 24">
+				<rect x="6" y="4.5" width="4.4" height="15" rx="1.4" fill="currentColor"/>
+				<rect x="13.6" y="4.5" width="4.4" height="15" rx="1.4" fill="currentColor"/>
+			</symbol>
+			<symbol id="ic-vol-high" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M4.5 9.2h3.4l4.7-3.8c.6-.48 1.4-.05 1.4.72v11.76c0 .77-.8 1.2-1.4.72l-4.7-3.8H4.5A1.5 1.5 0 0 1 3 13.3v-2.6a1.5 1.5 0 0 1 1.5-1.5z"/>
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M16.8 9.2a4.3 4.3 0 0 1 0 5.6M19.3 6.8a7.8 7.8 0 0 1 0 10.4"/>
+			</symbol>
+			<symbol id="ic-vol-low" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M5.5 9.2h3.4l4.7-3.8c.6-.48 1.4-.05 1.4.72v11.76c0 .77-.8 1.2-1.4.72l-4.7-3.8H5.5A1.5 1.5 0 0 1 4 13.3v-2.6a1.5 1.5 0 0 1 1.5-1.5z"/>
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M17.5 9.5a4 4 0 0 1 0 5"/>
+			</symbol>
+			<symbol id="ic-vol-mute" viewBox="0 0 24 24">
+				<path fill="currentColor" d="M4.5 9.2h3.4l4.7-3.8c.6-.48 1.4-.05 1.4.72v11.76c0 .77-.8 1.2-1.4.72l-4.7-3.8H4.5A1.5 1.5 0 0 1 3 13.3v-2.6a1.5 1.5 0 0 1 1.5-1.5z"/>
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M16.5 9.5l4.5 5M21 9.5l-4.5 5"/>
+			</symbol>
+			<symbol id="ic-expand" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M14.5 5.5h4v4M9.5 18.5h-4v-4M18.2 5.8L13 11M5.8 18.2L11 13"/>
+			</symbol>
+			<symbol id="ic-more" viewBox="0 0 24 24">
+				<circle cx="5.5" cy="12" r="1.8" fill="currentColor"/>
+				<circle cx="12" cy="12" r="1.8" fill="currentColor"/>
+				<circle cx="18.5" cy="12" r="1.8" fill="currentColor"/>
+			</symbol>
+			<symbol id="ic-close" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/>
+			</symbol>
+			<symbol id="ic-back" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/>
+			</symbol>
+			<symbol id="ic-refresh" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.5 12a7.5 7.5 0 1 1-2.1-5.2M19.5 4.5v3.8h-3.8"/>
+			</symbol>
+			<symbol id="ic-grid" viewBox="0 0 24 24">
+				<rect x="4" y="4" width="6.5" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<rect x="13.5" y="4" width="6.5" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<rect x="4" y="13.5" width="6.5" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+			</symbol>
+			<symbol id="ic-coverflow" viewBox="0 0 24 24">
+				<rect x="7.5" y="5" width="9" height="14" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M4.2 7.5v9M19.8 7.5v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+			</symbol>
+			<symbol id="ic-shelf" viewBox="0 0 24 24">
+				<path d="M4 18.5h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+				<rect x="5" y="6" width="3.2" height="10.5" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+				<rect x="10.4" y="5" width="3.2" height="11.5" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+				<rect x="15.8" y="6.5" width="3.2" height="10" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+			</symbol>
+			<symbol id="ic-tape" viewBox="0 0 24 24">
+				<rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/>
+				<circle cx="8.5" cy="11.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/>
+				<circle cx="15.5" cy="11.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/>
+				<path d="M8.5 13.3h7M6.5 18l1-2.5h9l1 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+			</symbol>
+			<symbol id="ic-info" viewBox="0 0 24 24">
+				<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+				<circle cx="12" cy="8" r="1.1" fill="currentColor"/>
+			</symbol>
+			<symbol id="ic-sidebar" viewBox="0 0 24 24">
+				<rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M9 4v16" stroke="currentColor" stroke-width="1.8"/>
+				<path d="M5.5 8.5h1.2M5.5 11.5h1.2M5.5 14.5h1.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+			</symbol>
+		</defs>
+	</svg>
+
+	<div class="app">
+		<nav class="nav">
+			<div class="brand">
+				<svg class="brand-apple" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-apple-music"/></svg>
+				<span class="brand-text">music</span>
+				<span class="brand-badge">BETA</span>
+				<button id="nav-collapse" class="nav-toggle-btn" type="button" title="收起侧边栏">
+					<svg viewBox="0 0 24 24"><use href="#ic-sidebar"/></svg>
+				</button>
+			</div>
+
+			<div class="nav-scroll">
+				<ul class="nav-list" id="nav-top">
+					<li data-page="search">
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-search"/></svg>
+						<span>搜索</span>
+						<kbd class="nav-kbd">⌘K</kbd>
+					</li>
+				</ul>
+
+				<div class="nav-group-label">资料库</div>
+				<ul class="nav-list" id="nav">
+					<li data-page="songs" class="is-active">
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-songs"/></svg>
+						<span>歌曲</span>
+					</li>
+					<li data-page="albums">
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-albums"/></svg>
+						<span>专辑</span>
+					</li>
+					<li data-page="artists">
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-artists"/></svg>
+						<span>艺人</span>
+					</li>
+				</ul>
+
+				<div class="nav-group-label">播放列表</div>
+				<ul class="nav-list" id="nav-pl-head">
+					<li data-page="playlists">
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-playlists"/></svg>
+						<span>所有歌单</span>
+					</li>
+				</ul>
+				<ul class="nav-list nav-playlists" id="nav-playlists"></ul>
+			</div>
+
+			<div class="nav-foot">
+				<button id="refresh" class="nav-action" type="button">
+					<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-refresh"/></svg>
+					<span>刷新资料库</span>
+				</button>
+				<button id="account" class="account" type="button">
+					<img id="account-avatar" class="account-avatar" alt="" hidden>
+					<span id="account-initial" class="account-initial">?</span>
+					<span class="account-meta">
+						<span id="account-name" class="account-name">登录</span>
+						<span id="account-sub" class="account-sub">Apple Music</span>
+					</span>
+				</button>
+			</div>
+		</nav>
+
+		<main class="main" id="main">
+			<section id="gate" class="gate" hidden>
+				<div class="gate-logo">
+					<svg viewBox="0 0 24 24"><use href="#ic-apple-music"/></svg>
+				</div>
+				<h2>登录 Apple Music</h2>
+				<p class="gate-text">
+					播放需要你的 Apple Music 账号。点击登录后会弹出 Apple 登录页，完成登录即可，本页面会自动识别。
+				</p>
+				<button id="gate-signin" class="primary">登录 Apple Music</button>
+				<p id="gate-status" class="gate-hint"></p>
+			</section>
+
+			<div id="app-body" hidden>
+				<header class="head" id="head">
+					<button id="nav-expand" class="icon nav-expand-btn" type="button" title="展开侧边栏">
+						<svg viewBox="0 0 24 24"><use href="#ic-sidebar"/></svg>
+					</button>
+					<button id="back" class="icon back" type="button" title="返回" hidden>
+						<svg viewBox="0 0 24 24"><use href="#ic-back"/></svg>
+					</button>
+					<h1 id="title">歌曲</h1>
+					<div class="head-actions">
+						<select id="album-sort" class="am-select" title="专辑排序方式" hidden>
+							<option value="title">按名称 (A–Z)</option>
+							<option value="artist">按艺人 (A–Z)</option>
+							<option value="year">按年份 (新→旧)</option>
+						</select>
+						<div id="album-view-toggle" class="seg-toggle" hidden>
+							<button type="button" class="seg-btn" data-view="grid" title="网格视图">
+								<svg viewBox="0 0 24 24"><use href="#ic-grid"/></svg>
+								<span>网格</span>
+							</button>
+							<button type="button" class="seg-btn" data-view="coverflow" title="iPod Classic Cover Flow">
+								<svg viewBox="0 0 24 24"><use href="#ic-coverflow"/></svg>
+								<span>Cover Flow</span>
+							</button>
+							<button type="button" class="seg-btn" data-view="shelf" title="3D 实体唱片架">
+								<svg viewBox="0 0 24 24"><use href="#ic-shelf"/></svg>
+								<span>实体唱片</span>
+							</button>
+							<button type="button" class="seg-btn" data-view="tape" title="QQ 音乐风格磁带 Cover Flow">
+								<svg viewBox="0 0 24 24"><use href="#ic-tape"/></svg>
+								<span>磁带</span>
+							</button>
+						</div>
+						<button id="play-all" class="am-play" type="button">
+							<svg class="am-glyph" viewBox="0 0 24 24"><use href="#ic-play"/></svg>
+							<span>播放全部</span>
+						</button>
+						<button id="shuffle-all" class="am-circle" type="button" title="随机播放">
+							<svg viewBox="0 0 24 24"><use href="#ic-shuffle"/></svg>
+						</button>
+						<span id="count" class="count"></span>
+					</div>
+				</header>
+				<div id="content" class="content"></div>
+			</div>
+
+			<!-- Full-screen Now Playing & Lyrics Overlay (Apple Music Beta style) -->
+			<section id="now" class="now" hidden aria-hidden="true">
+				<div class="now-bg" aria-hidden="true">
+					<div id="now-bg-img" class="now-bg-img"></div>
+					<div class="now-bg-scrim"></div>
+				</div>
+				<button id="now-close" class="now-close" type="button" title="关闭 (Esc)">
+					<svg viewBox="0 0 24 24"><use href="#ic-close"/></svg>
+				</button>
+				<div class="now-top-right">
+					<span id="now-lyrics-source" class="now-source-pill"></span>
+					<div id="now-style-toggle" class="now-style-toggle" role="group" aria-label="播放界面样式">
+						<button type="button" class="now-style-btn is-active" data-style="cover" title="经典封面">封面</button>
+						<button type="button" class="now-style-btn" data-style="cd" title="CD 旋转">CD 旋转</button>
+						<button type="button" class="now-style-btn" data-style="tape" title="磁带">磁带</button>
+					</div>
+				</div>
+
+				<div class="now-grid" id="now-grid">
+					<div class="now-left">
+						<div class="now-art-wrap" id="now-art-wrap">
+							<img id="now-art" class="now-art" alt="">
+							<div id="now-cd-disc" class="now-cd-disc" aria-hidden="true">
+								<div class="now-cd-sheen"></div>
+								<img id="now-cd-label" class="now-cd-label" data-empty="true" alt="">
+								<div class="now-cd-ring"></div>
+								<div class="now-cd-hole"></div>
+							</div>
+							<div id="now-tape" class="hero-tape now-tape" aria-hidden="true">
+								<span class="hero-tape-screw tl"></span>
+								<span class="hero-tape-screw tr"></span>
+								<span class="hero-tape-screw bl"></span>
+								<span class="hero-tape-screw br"></span>
+								<div id="now-tape-title" class="hero-tape-title"></div>
+								<div class="hero-tape-label">
+									<img id="now-tape-art" class="hero-tape-art" alt="">
+									<div class="hero-tape-window">
+										<div class="hero-tape-band"></div>
+										<div class="hero-tape-reel"></div>
+										<div class="hero-tape-reel"></div>
+									</div>
+								</div>
+								<div class="hero-tape-bridge"><span></span><span></span><span></span></div>
+							</div>
+						</div>
+						<div class="now-info-row">
+							<div class="now-titles">
+								<div id="now-title" class="now-title">未在播放</div>
+								<div id="now-sub" class="now-sub"></div>
+							</div>
+							<button id="now-goto-album" class="now-icon-pill" type="button" title="前往专辑">
+								<svg viewBox="0 0 24 24"><use href="#ic-more"/></svg>
+							</button>
+						</div>
+						<div id="now-quality" class="now-quality" hidden></div>
+						<div class="now-progress">
+							<div class="scrub scrub-now" id="now-seek-wrap" style="--ratio: 0">
+								<div class="scrub-track">
+									<div class="scrub-fill"></div>
+								</div>
+								<div class="scrub-thumb-track">
+									<div class="scrub-thumb"></div>
+								</div>
+								<input id="now-seek" class="scrub-input" type="range" min="0" max="1000" step="any" value="0" aria-label="播放进度">
+							</div>
+							<div class="now-times">
+								<span id="now-elapsed">0:00</span>
+								<span id="now-remaining">-0:00</span>
+							</div>
+						</div>
+						<div class="now-buttons">
+							<button id="now-shuffle" class="now-btn sm" type="button" title="随机播放">
+								<svg viewBox="0 0 24 24"><use href="#ic-shuffle"/></svg>
+							</button>
+							<button id="now-prev" class="now-btn md" type="button" title="上一首">
+								<svg viewBox="0 0 24 24"><use href="#ic-prev"/></svg>
+							</button>
+							<button id="now-toggle" class="now-btn lg" type="button" title="播放/暂停">
+								<svg viewBox="0 0 24 24"><use href="#ic-play"/></svg>
+							</button>
+							<button id="now-next" class="now-btn md" type="button" title="下一首">
+								<svg viewBox="0 0 24 24"><use href="#ic-next"/></svg>
+							</button>
+							<button id="now-repeat" class="now-btn sm" type="button" title="循环">
+								<svg viewBox="0 0 24 24"><use href="#ic-repeat"/></svg>
+							</button>
+						</div>
+						<div class="now-volume">
+							<svg class="now-vol-ic" viewBox="0 0 24 24"><use href="#ic-vol-low"/></svg>
+							<input id="now-volume" class="am-range" type="range" min="0" max="100" value="100">
+							<svg class="now-vol-ic" viewBox="0 0 24 24"><use href="#ic-vol-high"/></svg>
+						</div>
+					</div>
+					<div class="now-right" id="now-right">
+						<div id="now-lyrics" class="now-lyrics"></div>
+					</div>
+				</div>
+
+				<button id="now-lyrics-toggle" class="now-lyrics-fab is-on" type="button" title="切换歌词显示">
+					<svg viewBox="0 0 24 24"><use href="#ic-lyrics"/></svg>
+				</button>
+			</section>
+		</main>
+
+		<aside id="side" class="side" hidden>
+			<header class="side-head">
+				<span id="side-title" class="side-title"></span>
+				<button id="side-close" class="side-close" type="button" title="关闭">
+					<svg viewBox="0 0 24 24"><use href="#ic-close"/></svg>
+				</button>
+			</header>
+			<div id="side-body" class="side-body"></div>
+		</aside>
+
+		<!-- Floating Liquid Glass Pill Playback Bar (beta.music.apple.com) -->
+		<div class="bar-dock" id="bar-dock" hidden>
+			<footer class="bar is-idle" id="bar">
+				<div class="bar-controls">
+					<button id="shuffle" class="bar-btn sm" type="button" title="随机播放">
+						<svg viewBox="0 0 24 24"><use href="#ic-shuffle"/></svg>
+					</button>
+					<button id="prev" class="bar-btn md" type="button" title="上一首">
+						<svg viewBox="0 0 24 24"><use href="#ic-prev"/></svg>
+					</button>
+					<button id="toggle" class="bar-btn lg" type="button" title="播放/暂停">
+						<svg viewBox="0 0 24 24"><use href="#ic-play"/></svg>
+					</button>
+					<button id="next" class="bar-btn md" type="button" title="下一首">
+						<svg viewBox="0 0 24 24"><use href="#ic-next"/></svg>
+					</button>
+					<button id="repeat" class="bar-btn sm" type="button" title="循环">
+						<svg viewBox="0 0 24 24"><use href="#ic-repeat"/></svg>
+					</button>
+				</div>
+
+				<div class="bar-center">
+					<div class="bar-idle" id="bar-idle" aria-label="Apple Music">
+						<svg viewBox="0 0 24 24"><use href="#ic-apple-music"/></svg>
+					</div>
+					<div class="bar-track" id="bar-track" hidden>
+						<div class="bar-track-row">
+							<button id="bar-art-btn" class="bar-art-btn" type="button" title="展开正在播放与歌词">
+								<img id="bar-art" class="bar-art" alt="">
+								<span class="bar-art-expand" aria-hidden="true">
+									<svg viewBox="0 0 24 24"><use href="#ic-expand"/></svg>
+								</span>
+							</button>
+							<div class="bar-meta" id="bar-meta" title="点击展开正在播放">
+								<div id="bar-title" class="bar-title">未在播放</div>
+								<div id="bar-artist" class="bar-artist"></div>
+							</div>
+							<span class="bar-time-hint" id="bar-time-hint">
+								<span id="elapsed">0:00</span> / <span id="remaining">0:00</span>
+							</span>
+							<button id="bar-more" class="bar-btn sm bar-more-btn" type="button" title="前往当前专辑">
+								<svg viewBox="0 0 24 24"><use href="#ic-more"/></svg>
+							</button>
+						</div>
+						<div class="bar-progress">
+							<div class="scrub scrub-bar" id="seek-wrap" style="--ratio: 0">
+								<div class="scrub-track">
+									<div class="scrub-fill"></div>
+								</div>
+								<div class="scrub-thumb-track">
+									<div class="scrub-thumb"></div>
+								</div>
+								<input id="seek" class="scrub-input" type="range" min="0" max="1000" step="any" value="0" aria-label="播放进度">
+							</div>
+						</div>
+					</div>
+				</div>
+
+				<div class="bar-right">
+					<button id="side-lyrics" class="bar-btn md" type="button" title="歌词">
+						<svg viewBox="0 0 24 24"><use href="#ic-lyrics"/></svg>
+					</button>
+					<button id="side-queue" class="bar-btn md" type="button" title="播放队列">
+						<svg viewBox="0 0 24 24"><use href="#ic-queue"/></svg>
+					</button>
+					<button id="volume-button" class="bar-btn md" type="button" title="音量">
+						<svg id="volume-icon-svg" viewBox="0 0 24 24"><use href="#ic-vol-high"/></svg>
+					</button>
+				</div>
+
+				<!-- Inline nested capsule volume overlay matching beta.music.apple.com -->
+				<div id="volume-pop" class="volume-pop" hidden>
+					<div class="volume-track-wrap">
+						<input id="volume-pop-slider" class="volume-capsule-slider" type="range" min="0" max="100" value="100" aria-label="音量调节">
+					</div>
+					<button id="volume-pop-btn" class="bar-btn md volume-pop-btn" type="button" title="收起音量">
+						<svg id="volume-pop-icon-svg" viewBox="0 0 24 24"><use href="#ic-vol-high"/></svg>
+					</button>
+				</div>
+			</footer>
+		</div>
+	</div>
+	__INITIAL_HYDRATE_SCRIPT__
+	__INLINE_SCRIPT__
+</body>
+</html>

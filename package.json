@@ -1,0 +1,122 @@
+{
+  "name": "music-player",
+  "displayName": "Music Player",
+  "description": "Apple Music library browser and player inside VS Code, driven by the Apple Music client or a browser fallback",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "music.openPlayer",
+        "title": "Open Music Player",
+        "category": "Music"
+      },
+      {
+        "command": "music.playPause",
+        "title": "Play / Pause",
+        "category": "Music"
+      },
+      {
+        "command": "music.next",
+        "title": "Next Track",
+        "category": "Music"
+      },
+      {
+        "command": "music.previous",
+        "title": "Previous Track",
+        "category": "Music"
+      },
+      {
+        "command": "music.signIn",
+        "title": "Sign In to Apple Music",
+        "category": "Music"
+      },
+      {
+        "command": "music.refreshLibrary",
+        "title": "Refresh Library",
+        "category": "Music"
+      },
+      {
+        "command": "music.logout",
+        "title": "Sign Out",
+        "category": "Music"
+      },
+      {
+        "command": "music.showDiagnostics",
+        "title": "Open Diagnostic Log",
+        "category": "Music"
+      }
+    ],
+    "configuration": {
+      "title": "Music Player",
+      "properties": {
+        "music.storefront": {
+          "type": "string",
+          "default": "jp",
+          "description": "Apple Music storefront (e.g. jp, us). Must match the account's own region; library items play in full regardless of the IP-forced redirect."
+        },
+        "music.debugPort": {
+          "type": "number",
+          "default": 9223,
+          "description": "Remote debugging port for the controlled browser window."
+        },
+        "music.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the now-playing item in the status bar."
+        },
+        "music.albumView": {
+          "type": "string",
+          "enum": ["grid", "coverflow", "shelf", "tape"],
+          "enumDescriptions": ["Grid of covers", "3D Cover Flow carousel", "3D Physical Record Shelf", "QQ Music style Cassette Tape Cover Flow"],
+          "default": "grid",
+          "description": "How the albums page lays out covers."
+        },
+        "music.nowPlayingStyle": {
+          "type": "string",
+          "enum": ["cover", "cd", "tape"],
+          "enumDescriptions": ["Full album artwork", "Spinning holographic CD disc", "Translucent cassette tape"],
+          "default": "cover",
+          "description": "Visual style for the full-screen Now Playing view."
+        },
+        "music.backgroundGraceSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "description": "Seconds to keep the headless audio engine warm after closing the last VS Code window so reloads and window switches reconnect instantly (0 closes immediately)."
+        },
+        "music.metadataLanguage": {
+          "type": "string",
+          "enum": ["en-US", "storefront"],
+          "enumDescriptions": [
+            "English / Romanized metadata (avoids Japanese katakana on JP accounts; lyrics stay in original language)",
+            "Follow storefront default language"
+          ],
+          "default": "en-US",
+          "description": "Language used for song, album, and artist metadata."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "deploy": "./scripts/install.sh",
+    "watch": "tsc -watch -p .",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.5.0"
+  }
+}
