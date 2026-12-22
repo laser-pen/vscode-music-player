@@ -47,14 +47,14 @@ export interface DetectedBrowser {
 	path: string;
 }
 
-function powershellPath(): string {
+export function powershellPath(): string {
 	if (process.platform === 'win32') {
 		return 'powershell.exe';
 	}
 	return '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
 }
 
-function toWindowsPath(linuxPath: string): string {
+export function toWindowsPath(linuxPath: string): string {
 	if (process.platform === 'win32') {
 		return linuxPath;
 	}

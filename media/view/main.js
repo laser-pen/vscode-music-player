@@ -22,6 +22,9 @@ let signInHint = null;
 let nowVisible = false;
 let nowLyricsShown = true;
 let sideMode = null;
+let lastSideQueueSig = '';
+let lastSideQueueItemsSig = '';
+let lastSideQueueIndex = -2;
 let lyricsTrackId = null;
 /** 'idle' | 'loading' | 'ready' | 'empty' */
 let lyricsStatus = 'idle';
@@ -482,6 +485,8 @@ window.addEventListener('message', (event) => {
 		}
 		const now = performance.now();
 		const incoming = message.state;
+		const wasLoading = !!(state && state.loading);
+		const finishedLoading = wasLoading && !!(incoming && !incoming.loading);
 		const prevTrackId = state && state.trackId ? state.trackId : null;
 		const trackChanged = !!(incoming && incoming.trackId && incoming.trackId !== prevTrackId);
 		if (trackChanged) {
@@ -494,7 +499,9 @@ window.addEventListener('message', (event) => {
 			lastBarRatio = -1;
 			lastNowRatio = -1;
 		} else if (incoming && state && incoming.trackId === state.trackId) {
-			if (now < seekLockUntil && typeof state.positionMs === 'number') {
+			if (finishedLoading) {
+				// Accept the real playback position directly once loading completes.
+			} else if (now < seekLockUntil && typeof state.positionMs === 'number') {
 				incoming.positionMs = livePosition();
 				clockDriftMs = 0;
 			} else if (!incoming.paused && !state.paused && !seeking() && typeof incoming.positionMs === 'number') {
@@ -519,11 +526,17 @@ window.addEventListener('message', (event) => {
 			} else {
 				clockDriftMs = 0;
 			}
-			if (now < volumeLockUntil && typeof state.volume === 'number') {
-				incoming.volume = state.volume;
-			}
 		} else {
 			clockDriftMs = 0;
+		}
+		if (finishedLoading) {
+			seekLockUntil = 0;
+			clockDriftMs = 0;
+			lastBarRatio = -1;
+			lastNowRatio = -1;
+		}
+		if (incoming && now < volumeLockUntil && state && typeof state.volume === 'number') {
+			incoming.volume = state.volume;
 		}
 		state = incoming;
 		stateAt = now;
@@ -589,6 +602,57 @@ function artSize(url, size) {
 	return url.replace(/\/\d+x\d+([a-z]*\.[a-z0-9]+)(?=\?|$)/i, `/${canonical}x${canonical}$1`);
 }
 
+let lazyImageObserver = null;
+function getLazyImageObserver() {
+	if (!lazyImageObserver && typeof IntersectionObserver === 'function') {
+		lazyImageObserver = new IntersectionObserver(
+			(entries) => {
+				for (const entry of entries) {
+					if (!entry.isIntersecting) {
+						continue;
+					}
+					const img = entry.target;
+					if (img.loading === 'lazy') {
+						img.loading = 'eager';
+					}
+					if (img.classList.contains('is-broken') && img.isConnected) {
+						const retries = Number(img.dataset.imgRetry || 0);
+						const src = img.getAttribute('src');
+						if (src && retries < 6) {
+							img.classList.remove('is-broken');
+							img.dataset.imgRetry = String(retries + 1);
+							img.removeAttribute('src');
+							requestAnimationFrame(() => {
+								if (img.isConnected) {
+									img.src = src;
+								}
+							});
+						}
+					}
+					if (!img.classList.contains('is-broken')) {
+						lazyImageObserver?.unobserve(img);
+					}
+				}
+			},
+			{ root: scroller(), rootMargin: '800px 0px' },
+		);
+	}
+	return lazyImageObserver;
+}
+
+/**
+ * Fallback primer for native lazy loading: when a card scrolls near the viewport,
+ * switch it to eager and retry any transiently failed CDN request. Large album
+ * grids (~500 cards) were left blank if the webview's lazy heuristics skipped them.
+ */
+function primeLazyImages(root) {
+	const observer = getLazyImageObserver();
+	if (!observer || !root) {
+		return;
+	}
+	root.querySelectorAll('img[loading="lazy"], img.is-broken').forEach((img) => observer.observe(img));
+}
+
 // Clear broken state whenever a recycled <img> (e.g. Cover Flow pool) loads a valid cover.
 document.addEventListener(
 	'load',
@@ -599,6 +663,7 @@ document.addEventListener(
 		}
 		img.classList.remove('is-broken');
 		delete img.dataset.imgRetry;
+		lazyImageObserver?.unobserve(img);
 	},
 	true,
 );
@@ -612,7 +677,7 @@ document.addEventListener(
 			return;
 		}
 		const retries = Number(img.dataset.imgRetry || 0);
-		if (retries < 2) {
+		if (retries < 4) {
 			img.dataset.imgRetry = String(retries + 1);
 			const cur = img.getAttribute('src');
 			// On first retry, step down trailing 600->300 if applicable; otherwise retry after backoff
@@ -624,7 +689,7 @@ document.addEventListener(
 				if (img.isConnected && img.getAttribute('src') === cur) {
 					img.src = next;
 				}
-			}, 400 + retries * 700);
+			}, 500 + retries * 900);
 			return;
 		}
 		img.classList.add('is-broken');
@@ -659,7 +724,7 @@ function livePosition() {
 	if (!state || typeof state.positionMs !== 'number') {
 		return 0;
 	}
-	if (state.paused || seeking()) {
+	if (state.paused || state.loading || seeking()) {
 		return state.positionMs;
 	}
 	const drift = performance.now() - stateAt;
@@ -669,6 +734,23 @@ function livePosition() {
 function syncProgressUi(now = performance.now()) {
 	const dt = Math.min(100, Math.max(0, now - lastTickAt));
 	lastTickAt = now;
+	if (state && state.loading) {
+		const totalText = formatMs(state.durationMs || 0);
+		el('elapsed').textContent = formatMs(0);
+		el('remaining').textContent = totalText;
+		if (el('now-elapsed').textContent !== '0:00') {
+			el('now-elapsed').textContent = '0:00';
+		}
+		if (nowVisible) {
+			el('now-remaining').textContent = '-' + totalText;
+		}
+		if (!seeking()) {
+			setScrubRatio('seek-wrap', 'seek', 0, true);
+			setScrubRatio('now-seek-wrap', 'now-seek', 0, true);
+		}
+		ensureProgressLoop();
+		return;
+	}
 	if (!state || !state.durationMs) {
 		ensureProgressLoop();
 		return;
@@ -732,7 +814,13 @@ function syncProgressUi(now = performance.now()) {
 let progressRaf = 0;
 
 function shouldRunProgressLoop() {
-	return !!(state && !state.paused && state.durationMs > 0 && document.visibilityState !== 'hidden');
+	return !!(
+		state &&
+		!state.paused &&
+		!state.loading &&
+		state.durationMs > 0 &&
+		document.visibilityState !== 'hidden'
+	);
 }
 
 function tickProgress(now) {
@@ -953,7 +1041,7 @@ function commitSeek(positionMs) {
 		state.positionMs = clamped;
 		stateAt = performance.now();
 		clockDriftMs = 0;
-		seekLockUntil = performance.now() + 1200;
+		seekLockUntil = performance.now() + 1800;
 		if (state.durationMs) {
 			const ratio = Math.max(0, Math.min(1, clamped / state.durationMs));
 			lastBarRatio = ratio;
@@ -967,6 +1055,26 @@ function commitSeek(positionMs) {
 }
 
 function optimisticSkip(delta) {
+	if (delta === -1 && state && state.trackId && livePosition() > 3500) {
+		// Apple Music behavior: Previous past 3.5s restarts the current track from 0:00.
+		state.positionMs = 0;
+		stateAt = performance.now();
+		clockDriftMs = 0;
+		seekLockUntil = stateAt + 1800;
+		lastBarRatio = 0;
+		lastNowRatio = 0;
+		setScrubRatio('seek-wrap', 'seek', 0, true);
+		setScrubRatio('now-seek-wrap', 'now-seek', 0, true);
+		el('elapsed').textContent = formatMs(0);
+		el('now-elapsed').textContent = formatMs(0);
+		if (state.durationMs) {
+			el('remaining').textContent = formatMs(state.durationMs);
+			el('now-remaining').textContent = '-' + formatMs(state.durationMs);
+		}
+		updateLyricsPosition();
+		send({ type: 'previous' });
+		return;
+	}
 	if (queue.length && queueIndex >= 0) {
 		let nextIdx = queueIndex + delta;
 		if (nextIdx >= queue.length) {
@@ -996,6 +1104,7 @@ function optimisticSkip(delta) {
 				paused: false,
 				index: nextIdx,
 				queueLength: queue.length,
+				loading: settings?.backendId === 'windows-app',
 			};
 			stateAt = performance.now();
 			updateBar();
@@ -1244,7 +1353,8 @@ let lastVolumeSentAt = 0;
 let lastNonZeroVolume = 80;
 
 function syncVolumeUi(val100, skipId = null) {
-	const clamped = Math.max(0, Math.min(100, Math.round(Number(val100))));
+	const numeric = Number(val100);
+	const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(numeric) ? numeric : 0)));
 	if (clamped > 0) {
 		lastNonZeroVolume = clamped;
 	}
@@ -1261,12 +1371,19 @@ function syncVolumeUi(val100, skipId = null) {
 	const iconId = volumeIconId(clamped);
 	setBtnIcon('volume-button', iconId);
 	setBtnIcon('volume-pop-btn', iconId);
+	const nowVolIcons = document.querySelectorAll('#now .now-vol-ic');
+	if (nowVolIcons[0]) {
+		setBtnIcon(nowVolIcons[0], clamped <= 0 ? 'ic-vol-mute' : 'ic-vol-low');
+	}
+	if (nowVolIcons[1]) {
+		setBtnIcon(nowVolIcons[1], 'ic-vol-high');
+	}
 }
 
 function sendVolume(val100, immediate = false) {
 	const now = performance.now();
 	const normalized = Math.max(0, Math.min(1, Number(val100) / 100));
-	volumeLockUntil = now + 900;
+	volumeLockUntil = now + 1200;
 	if (state) {
 		state.volume = normalized;
 	}
@@ -1303,7 +1420,7 @@ function toggleVolumePop(force) {
 
 el('volume-button').addEventListener('click', (event) => {
 	event.stopPropagation();
-	toggleVolumePop(true);
+	toggleVolumePop();
 });
 
 el('volume-pop-btn').addEventListener('click', (event) => {
@@ -1341,9 +1458,15 @@ document.addEventListener('click', (event) => {
 
 // Global keyboard shortcuts (Cmd/Ctrl+K Search, Space play/pause, Escape close layers)
 document.addEventListener('keydown', (event) => {
+	const activeEl = document.activeElement;
+	const activeTag = activeEl ? activeEl.tagName : '';
 	const inInput =
-		document.activeElement &&
-		(document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
+		!!activeEl &&
+		(activeTag === 'INPUT' ||
+			activeTag === 'TEXTAREA' ||
+			activeTag === 'SELECT' ||
+			activeTag === 'BUTTON' ||
+			activeEl.isContentEditable);
 
 	if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
 		event.preventDefault();
@@ -1358,6 +1481,21 @@ document.addEventListener('keydown', (event) => {
 	if (!inInput && event.key === '/' && !nowVisible) {
 		event.preventDefault();
 		navigateTo('search');
+		return;
+	}
+
+	if (
+		!inInput &&
+		(event.key === ' ' || event.code === 'Space') &&
+		!event.metaKey &&
+		!event.ctrlKey &&
+		!event.altKey &&
+		!event.shiftKey
+	) {
+		event.preventDefault();
+		if (!event.repeat) {
+			optimisticToggle();
+		}
 		return;
 	}
 
@@ -4061,12 +4199,21 @@ function closeSide() {
 	renderSide();
 }
 
+function resetSideQueueCache() {
+	lastSideQueueSig = '';
+	lastSideQueueItemsSig = '';
+	lastSideQueueIndex = -2;
+}
+
 function renderSide() {
 	const panel = el('side');
 	panel.hidden = sideMode === null;
 	el('side-queue').classList.toggle('is-on', sideMode === 'queue');
 	el('side-lyrics').classList.toggle('is-on', sideMode === 'lyrics');
 	document.querySelector('.app').classList.toggle('has-side', sideMode !== null);
+	if (sideMode !== 'queue') {
+		resetSideQueueCache();
+	}
 	if (sideMode === null) {
 		return;
 	}
@@ -4083,7 +4230,60 @@ function renderSide() {
 function renderSideQueue() {
 	const body = el('side-body');
 	if (!queue.length) {
+		resetSideQueueCache();
 		body.replaceChildren(empty('队列为空，先在歌曲页点击一首歌'));
+		return;
+	}
+	const paused = !state || state.paused;
+	const currentTrack =
+		queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
+	const nextTrack =
+		queueIndex >= 0 && queueIndex + 1 < queue.length ? queue[queueIndex + 1] : null;
+	let artworkCount = 0;
+	let itemsHash = queue.length;
+	for (let i = 0; i < queue.length; i += 1) {
+		const track = queue[i];
+		const id = track && track.id ? String(track.id) : '';
+		const hasArt = track && track.artworkUrl ? 1 : 0;
+		if (hasArt) {
+			artworkCount += 1;
+		}
+		itemsHash = (itemsHash * 31 + i) | 0;
+		for (let j = 0; j < id.length; j += 1) {
+			itemsHash = (itemsHash * 31 + id.charCodeAt(j)) | 0;
+		}
+		itemsHash = (itemsHash * 31 + hasArt) | 0;
+	}
+	const itemsSig = `${queue.length}|${itemsHash}|${artworkCount}`;
+	const sig = [
+		itemsSig,
+		currentTrack && currentTrack.id ? currentTrack.id : '',
+		nextTrack && nextTrack.id ? nextTrack.id : '',
+		queueIndex,
+		paused ? '1' : '0',
+	].join('|');
+	const existingList = body.querySelector('.side-list');
+	if (existingList && sig === lastSideQueueSig) {
+		return;
+	}
+	if (existingList && itemsSig === lastSideQueueItemsSig) {
+		for (const row of existingList.querySelectorAll('.side-row.is-current')) {
+			row.classList.remove('is-current');
+		}
+		const activeRow = queueIndex >= 0 ? existingList.children[queueIndex] : null;
+		if (activeRow) {
+			activeRow.classList.add('is-current');
+			const eq = activeRow.querySelector('.eq');
+			if (eq) {
+				eq.classList.toggle('is-paused', paused);
+			}
+		}
+		if (queueIndex >= 0 && queueIndex !== lastSideQueueIndex && activeRow) {
+			body.scrollTop = Math.max(0, activeRow.offsetTop - 8);
+		}
+		lastSideQueueSig = sig;
+		lastSideQueueItemsSig = itemsSig;
+		lastSideQueueIndex = queueIndex;
 		return;
 	}
 	const list = document.createElement('div');
@@ -4091,6 +4291,7 @@ function renderSideQueue() {
 	queue.forEach((track, index) => {
 		const row = document.createElement('div');
 		row.className = 'side-row';
+		row.dataset.index = String(index);
 		if (index === queueIndex) {
 			row.classList.add('is-current');
 		}
@@ -4111,6 +4312,24 @@ function renderSideQueue() {
 		list.appendChild(row);
 	});
 	body.replaceChildren(list);
+	lastSideQueueSig = sig;
+	lastSideQueueItemsSig = itemsSig;
+	lastSideQueueIndex = queueIndex;
+	if (queueIndex >= 0) {
+		const scrollToActive = () => {
+			const activeRow =
+				list.children[queueIndex] || list.querySelector('.side-row.is-current');
+			if (!activeRow) {
+				return;
+			}
+			body.scrollTop = Math.max(0, activeRow.offsetTop - 8);
+		};
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(scrollToActive);
+		} else {
+			scrollToActive();
+		}
+	}
 }
 
 el('side-queue').addEventListener('click', () => openSide('queue'));
@@ -4228,6 +4447,9 @@ function render() {
 		el('title').hidden = true;
 		renderDetail();
 		applyPendingScroll();
+		lazyImageObserver?.disconnect();
+		lazyImageObserver = null;
+		primeLazyImages(content);
 		return;
 	}
 	el('back').hidden = !(navStack.length > 0 || page === 'settings');
@@ -4292,6 +4514,9 @@ function render() {
 		renderQueue();
 	}
 	applyPendingScroll();
+	lazyImageObserver?.disconnect();
+	lazyImageObserver = null;
+	primeLazyImages(content);
 }
 
 function renderSongs() {
@@ -4370,6 +4595,7 @@ function appendSongRows(tbody, songs) {
 	}
 	rendered = end;
 	tbody.appendChild(fragment);
+	primeLazyImages(tbody);
 	markPlayingRow();
 }
 
@@ -4623,6 +4849,9 @@ function renderSettings() {
 				const o = document.createElement('option');
 				o.value = opt.value;
 				o.textContent = opt.label;
+				if (opt.disabled) {
+					o.disabled = true;
+				}
 				control.appendChild(o);
 			}
 			control.value = select.value;
@@ -4654,13 +4883,16 @@ function renderSettings() {
 		{ text: '刷新', onClick: () => send({ type: 'refresh' }) },
 	]);
 
-	const backendOpts = Array.isArray(settings?.backendOptions) && settings.backendOptions.length
-		? settings.backendOptions
-		: [{ value: 'auto', label: '自动' }];
+	const backendOpts =
+		Array.isArray(settings?.backendOptions) && settings.backendOptions.length
+			? settings.backendOptions.map((opt) => ({ ...opt, disabled: opt.available === false }))
+			: [{ value: 'auto', label: '自动' }];
 	const engineHint =
 		settings?.backendId === 'macos-app'
 			? '当前：macOS 原生 Music.app（支持无损音质，免网页登录）'
-			: `当前：${settings?.origin ?? '网页引擎'}（跨平台无 App 模式）`;
+			: settings?.backendId === 'windows-app'
+				? '当前：Apple Music Windows 客户端（后台静默播放，不弹出桌面窗口）'
+				: `当前：${settings?.origin ?? '网页引擎'}（跨平台无 App 模式）`;
 	if (backendOpts.length > 1) {
 		row('播放引擎', engineHint, '', [], {
 			value: settings?.backendMode || 'auto',
@@ -4775,6 +5007,15 @@ function renderQueue() {
 
 function updateBar() {
 	const has = !!(state && state.trackId);
+	const loading = !!(state && state.loading);
+	const seekWrap = el('seek-wrap');
+	const nowSeekWrap = el('now-seek-wrap');
+	if (seekWrap) {
+		seekWrap.classList.toggle('is-loading', loading);
+	}
+	if (nowSeekWrap) {
+		nowSeekWrap.classList.toggle('is-loading', loading);
+	}
 	const pending = playingPhase && playingPhase.phase === 'loading' ? playingPhase : null;
 	const barEl = el('bar');
 	const idleEl = el('bar-idle');
@@ -4784,6 +5025,16 @@ function updateBar() {
 	barEl.classList.toggle('is-idle', !showTrack);
 	idleEl.hidden = showTrack;
 	trackEl.hidden = !showTrack;
+
+	if (loading && state) {
+		const totalText = formatMs(state.durationMs || 0);
+		el('elapsed').textContent = formatMs(0);
+		el('remaining').textContent = totalText;
+		el('now-elapsed').textContent = '0:00';
+		el('now-remaining').textContent = '-' + totalText;
+		setScrubRatio('seek-wrap', 'seek', 0, true);
+		setScrubRatio('now-seek-wrap', 'now-seek', 0, true);
+	}
 
 	if (!has && pending) {
 		el('bar-title').textContent = pending.title ?? '正在加载…';
@@ -4833,7 +5084,7 @@ function updateBar() {
 	el('repeat').classList.toggle('is-on', repeatMode !== 'off');
 	el('shuffle').classList.toggle('is-on', shuffleOn);
 
-	if (has && typeof state.volume === 'number' && performance.now() >= volumeLockUntil) {
+	if (state && typeof state.volume === 'number' && performance.now() >= volumeLockUntil) {
 		syncVolumeUi(Math.round(state.volume * 100));
 	}
 
@@ -4916,6 +5167,21 @@ function updateNowQuality(q) {
 function updateNow() {
 	const artWrap = el('now-art-wrap');
 	const bgImg = el('now-bg-img');
+	const loading = !!(state && state.loading);
+	const seekWrap = el('seek-wrap');
+	const nowSeekWrap = el('now-seek-wrap');
+	if (seekWrap) {
+		seekWrap.classList.toggle('is-loading', loading);
+	}
+	if (nowSeekWrap) {
+		nowSeekWrap.classList.toggle('is-loading', loading);
+	}
+	if (loading && state) {
+		const totalText = formatMs(state.durationMs || 0);
+		el('now-elapsed').textContent = '0:00';
+		el('now-remaining').textContent = '-' + totalText;
+		setScrubRatio('now-seek-wrap', 'now-seek', 0, true);
+	}
 	if (!state || !state.trackId) {
 		el('now-title').textContent = '未在播放';
 		el('now-sub').textContent = '';

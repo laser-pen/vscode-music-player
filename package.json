@@ -67,11 +67,12 @@
       "properties": {
         "music.backend": {
           "type": "string",
-          "enum": ["auto", "macos-app", "browser"],
+          "enum": ["auto", "macos-app", "browser", "windows-app"],
           "enumDescriptions": [
             "Automatic: native Music.app on macOS, browser CDP engine on Windows/WSL",
             "macOS native Music.app (lossless audio, no web sign-in required; macOS only)",
-            "Cross-platform browser CDP engine (headless Chrome/Edge/Brave, no music app needed)"
+            "Cross-platform browser CDP engine (headless Chrome/Edge/Brave, no music app needed)",
+            "Apple Music Windows client (full playback, volume, and seek controls via SMTC + UI Automation; runs silently in the background with no desktop window popup or taskbar entry; Windows/WSL only)"
           ],
           "default": "auto",
           "description": "Audio playback & library backend."

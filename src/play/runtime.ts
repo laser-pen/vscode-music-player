@@ -6,11 +6,15 @@ import { TokenManager, type SecretBox } from '../api/tokens';
 import type { JsonCache } from '../cache';
 import type { Track } from '../core/model';
 import { diagnostics } from '../diagnostics';
+import { isWsl } from '../shared-paths';
 import type { BackendMode, PlaybackBackend, ResolvedBackendId } from './backend';
 import { CdpBridge, detectInstalledBrowsers } from './bridge';
 import { isMacMusicAppInstalled } from './macos-jxa';
 import { MacMusicAppBackend } from './macos-music-backend';
 import { MusicKitBackend } from './musickit-backend';
+import { WindowsMusicDaemonBackend } from './windows-music-daemon-backend';
+import { WindowsMusicDaemonClient } from './windows-music-daemon-client';
+import { isWindowsMusicAppInstalled } from './windows-music-client';
 
 export interface MusicRuntime {
 	readonly id: ResolvedBackendId;
@@ -27,6 +31,7 @@ export interface RuntimeConfig {
 	origin: string;
 	debugPort: number;
 	graceSeconds: number;
+	sharedCacheDir: string;
 	browserPath?: string;
 	metadataLanguage: () => string;
 	trackCache: JsonCache<Track[]>;
@@ -53,6 +58,16 @@ export function resolveBackendId(mode: BackendMode): ResolvedBackendId {
 		diagnostics.warn(
 			'runtime',
 			'music.backend is set to macos-app, but Music.app is unavailable on this host; falling back to browser',
+		);
+		return 'browser';
+	}
+	if (mode === 'windows-app') {
+		if ((process.platform === 'win32' || isWsl()) && isWindowsMusicAppInstalled()) {
+			return 'windows-app';
+		}
+		diagnostics.warn(
+			'runtime',
+			'music.backend is set to windows-app, but the Apple Music Windows client is unavailable on this host; falling back to browser',
 		);
 		return 'browser';
 	}
@@ -92,6 +107,17 @@ export function listBackendOptions(customBrowserPath?: string): BackendOptionInf
 		detail: `跨平台免装音乐 App，后台无窗口播放（${browserSummary}）`,
 		available: browsers.length > 0 || process.platform === 'linux',
 	});
+	if (process.platform === 'win32' || isWsl()) {
+		const hasWindowsClient = isWindowsMusicAppInstalled();
+		options.push({
+			id: 'windows-app',
+			label: 'Apple Music Windows 客户端',
+			detail: hasWindowsClient
+				? '直接调用已安装的 Apple Music 客户端播放，绕开网页地区限制；资料库仍用网页登录'
+				: '未检测到 Apple Music Windows 客户端',
+			available: hasWindowsClient,
+		});
+	}
 	return options;
 }
 
@@ -128,6 +154,50 @@ export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 		graceSeconds: cfg.graceSeconds,
 	});
 	const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
+	if (resolved === 'windows-app') {
+		const authBackend = new MusicKitBackend(bridge, cfg.storefront, cfg.origin, async (force = false) => {
+			await tokens.getUserToken(bridge, force);
+		});
+		const userToken = async (force = false): Promise<string> => {
+			if (!force && (await tokens.hasCachedUserToken())) {
+				return tokens.getUserToken(bridge, false);
+			}
+			try {
+				return await tokens.getUserToken(bridge, force);
+			} catch (err) {
+				if (!bridge.isAttached) {
+					await bridge.attach('hidden').catch(() => undefined);
+				}
+				return tokens.getUserToken(bridge, true);
+			}
+		};
+		const libraryProvider = new LibrarySource(tokens, userToken, cfg.trackCache, cfg.metadataLanguage);
+		const bridgeScriptPath = path.join(cfg.extensionPath, 'bridge', 'windows-music-bridge.ps1');
+		const daemonClient = new WindowsMusicDaemonClient({
+			daemonScriptPath: path.join(cfg.extensionPath, 'out', 'play', 'windows-music-daemon.js'),
+			bridgeScriptPath,
+			sharedCacheDir: cfg.sharedCacheDir,
+			storefront: cfg.storefront,
+		});
+		const backend = new WindowsMusicDaemonBackend({
+			storefront: cfg.storefront,
+			daemonClient,
+			tokens,
+			webBridge: bridge,
+			authDelegate: authBackend,
+			resolveCatalogIds: (ids) => libraryProvider.catalogIdsOf(ids),
+			resolveArtwork: (title, artist) => libraryProvider.artworkForTrack(title, artist),
+		});
+		return {
+			id: 'windows-app',
+			backend,
+			libraryProvider,
+			tokens,
+			dispose: () => {
+				backend.dispose();
+			},
+		};
+	}
 	const backend = new MusicKitBackend(bridge, cfg.storefront, cfg.origin, async (force = false) => {
 		await tokens.getUserToken(bridge, force);
 	});

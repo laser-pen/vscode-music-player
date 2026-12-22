@@ -46,8 +46,12 @@ interface SharedQueueSnapshot {
 	index: number;
 	repeat: RepeatMode;
 	shuffled?: boolean;
+	ownerId?: string;
+	ownerPid?: number;
 	updatedAt: number;
 }
+
+const WINDOW_ID = crypto.randomBytes(6).toString('hex');
 
 interface SavedViewState {
 	page?: string;
@@ -77,6 +81,7 @@ let tokens: TokenManager | undefined;
 let source: LibraryProvider | undefined;
 let unsubBackendPush: (() => void) | undefined;
 let unsubLibraryUpdated: (() => void) | undefined;
+let unsubQueueSync: (() => void) | undefined;
 let extensionCtx: vscode.ExtensionContext | undefined;
 let isProbeMode = false;
 let library: Library | undefined;
@@ -90,6 +95,8 @@ let resumePromise: Promise<void> | undefined;
 let sharedCacheDir = '';
 let session: SharedSession = {};
 let lastQueueFileUpdatedAt = 0;
+let lastQueueOwnerId: string | undefined;
+let lastQueueOwnerPid: number | undefined;
 /** True when PlayQueue order diverged from MusicKit's internal queue (e.g. live shuffle toggle). */
 let queueResyncPending = false;
 let autoRedirecting = false;
@@ -113,6 +120,7 @@ let cache:
 	| undefined;
 let lyricsService: LyricsService | undefined;
 const inFlightTraits = new Set<string>();
+const failedTraitsUntil = new Map<string, number>();
 
 function backendFileSuffix(): string {
 	return runtime?.id === 'macos-app' ? '-macos-app' : '';
@@ -135,40 +143,77 @@ function saveSession(patch: Partial<SharedSession>): void {
 	void writeJsonFileAtomic(sessionFile(), session);
 }
 
+function isProcessAlive(pid: number | undefined): boolean {
+	if (!pid || pid <= 0) {
+		return false;
+	}
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+	}
+}
+
+function isPlaybackOwner(): boolean {
+	return (
+		!lastQueueOwnerId ||
+		lastQueueOwnerId === WINDOW_ID ||
+		!isProcessAlive(lastQueueOwnerPid)
+	);
+}
+
+function claimPlaybackOwnership(): void {
+	lastQueueOwnerId = WINDOW_ID;
+	lastQueueOwnerPid = process.pid;
+}
+
 function persistQueueSnapshot(): void {
+	if (runtime?.id === 'windows-app') {
+		// The shared Windows daemon owns queue.json persistence for windows-app.
+		return;
+	}
 	const snap: SharedQueueSnapshot = {
 		tracks: [...queue.items],
 		original: [...queue.originalItems()],
 		index: queue.currentIndex,
 		repeat: queue.repeatMode,
 		shuffled: queue.isShuffled,
+		ownerId: lastQueueOwnerId ?? WINDOW_ID,
+		ownerPid: lastQueueOwnerPid ?? process.pid,
 		updatedAt: Date.now(),
 	};
 	lastQueueFileUpdatedAt = snap.updatedAt;
 	void writeJsonFileAtomic(queueFile(), snap);
 }
 
-function reloadSharedQueueIfNewer(playingTrackId?: string): boolean {
+function reloadSharedQueueIfNewer(): boolean {
 	const snap = readJsonFile<SharedQueueSnapshot>(queueFile());
 	if (!snap || !Array.isArray(snap.tracks)) {
 		return false;
 	}
-	const needSync =
-		snap.updatedAt > lastQueueFileUpdatedAt ||
-		(!!playingTrackId && queue.current?.id !== playingTrackId && snap.tracks.some((t) => t.id === playingTrackId));
-	if (!needSync) {
+	if (snap.updatedAt <= lastQueueFileUpdatedAt) {
 		return false;
 	}
 	lastQueueFileUpdatedAt = snap.updatedAt;
-	const idx = playingTrackId ? snap.tracks.findIndex((t) => t.id === playingTrackId) : snap.index;
-	queue.reset(snap.tracks, idx >= 0 ? idx : Math.max(0, snap.index), !!snap.shuffled, snap.original);
+	lastQueueOwnerId = snap.ownerId;
+	lastQueueOwnerPid = snap.ownerPid;
+	const idx = Math.max(0, Math.min(snap.index, snap.tracks.length - 1));
+	queue.reset(snap.tracks, idx, !!snap.shuffled, snap.original);
 	queue.setRepeatMode(snap.repeat ?? 'off');
 	return true;
 }
 
+function reloadSharedQueueIfNewerFromDisk(): boolean {
+	if (runtime?.id === 'windows-app') {
+		return false;
+	}
+	return reloadSharedQueueIfNewer();
+}
+
 function readBackendMode(): BackendMode {
 	const raw = vscode.workspace.getConfiguration('music').get<string>('backend', 'auto');
-	return raw === 'browser' || raw === 'macos-app' ? raw : 'auto';
+	return raw === 'browser' || raw === 'macos-app' || raw === 'windows-app' ? raw : 'auto';
 }
 
 function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
@@ -180,6 +225,8 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	}
 	unsubBackendPush?.();
 	unsubBackendPush = undefined;
+	unsubQueueSync?.();
+	unsubQueueSync = undefined;
 	unsubLibraryUpdated?.();
 	unsubLibraryUpdated = undefined;
 	runtime?.dispose();
@@ -195,6 +242,8 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	library = undefined;
 	needsRefreshOnOpen = false;
 	lastQueueFileUpdatedAt = 0;
+	lastQueueOwnerId = undefined;
+	lastQueueOwnerPid = undefined;
 	queue.reset([], 0, false);
 
 	const config = vscode.workspace.getConfiguration('music');
@@ -212,6 +261,7 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 		origin: MUSICKIT_ORIGIN,
 		debugPort: config.get<number>('debugPort', 9223),
 		graceSeconds,
+		sharedCacheDir,
 		browserPath,
 		metadataLanguage,
 		trackCache: cache!.tracks,
@@ -257,6 +307,36 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 			void pushAuth();
 		}
 		applyIncomingState(pushed, meta?.stateCode);
+	});
+
+	unsubQueueSync = backend.onQueueSync?.((clientTracks, currentIndex, meta) => {
+		if (runtime !== nextRuntime) {
+			return;
+		}
+		if (meta?.origin === 'extension') {
+			// Authoritative queue broadcast from the shared daemon: every window mirrors one list.
+			optimisticTarget = undefined;
+			queue.reset(clientTracks, currentIndex, !!meta.shuffled, meta.original);
+			if (meta.repeat) {
+				queue.setRepeatMode(meta.repeat);
+			}
+			queueResyncPending = false;
+			pushQueue();
+			return;
+		}
+		if (!clientTracks.length) {
+			return;
+		}
+		// Never overwrite an active extension-owned library/playlist queue with Apple Music's album/autoplay queue.
+		const currentIsExtensionQueue =
+			queue.length > 0 && !queue.items.some((t) => t.id.startsWith('win:') || t.id.startsWith('winq:'));
+		if (currentIsExtensionQueue) {
+			return;
+		}
+		const enriched = clientTracks.map((track) => enrichClientTrack(track));
+		queue.reset(enriched, currentIndex, false);
+		backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+		pushQueue();
 	});
 
 	if (source.onLibraryUpdated) {
@@ -426,6 +506,7 @@ export function activate(context: vscode.ExtensionContext): void {
 					pendingSkipTimer = undefined;
 				}
 				unsubBackendPush?.();
+				unsubQueueSync?.();
 				unsubLibraryUpdated?.();
 				runtime?.dispose();
 			},
@@ -773,10 +854,19 @@ function settingsSnapshot(): SettingsSnapshot {
 			{
 				value: 'auto',
 				label: process.platform === 'darwin' ? '自动 (默认 Music.app)' : '自动 (默认网页引擎)',
+				available: true,
 			},
 			...listBackendOptions(browserPath).map((o) => ({
 				value: o.id,
-				label: o.id === 'macos-app' ? 'macOS 原生 Music.app' : '网页引擎 (Browser CDP)',
+				label:
+					o.id === 'macos-app'
+						? 'macOS 原生 Music.app'
+						: o.id === 'windows-app'
+							? o.available
+								? 'Apple Music Windows 客户端'
+								: 'Apple Music Windows 客户端（未检测到）'
+							: '网页引擎 (Browser CDP)',
+				available: o.available,
 			})),
 		],
 		library: library
@@ -808,8 +898,8 @@ interface SettingsSnapshot {
 	debugPort: number;
 	origin: string;
 	backendMode: BackendMode;
-	backendId: 'browser' | 'macos-app';
-	backendOptions: { value: BackendMode; label: string }[];
+	backendId: 'browser' | 'macos-app' | 'windows-app';
+	backendOptions: { value: BackendMode; label: string; available?: boolean }[];
 	library?: { songs: number; albums: number; playlists: number; fetchedAt: number };
 	failures: { at: number; scope: string; message: string }[];
 	cache?: { lyrics: number; tracks: number; covers: number; bytes: number };
@@ -832,10 +922,15 @@ function fetchCatalogTraitsInBackground(catalogId: string): void {
 	if (!source?.songAudioTraits || !cache || inFlightTraits.has(catalogId)) {
 		return;
 	}
+	const retryAfter = failedTraitsUntil.get(catalogId) ?? 0;
+	if (retryAfter > Date.now()) {
+		return;
+	}
 	inFlightTraits.add(catalogId);
 	void source
 		.songAudioTraits(catalogId)
 		.then((traits) => {
+			failedTraitsUntil.delete(catalogId);
 			cache?.audioTraits.set(catalogId, traits);
 			if (lastState && lastState.catalogId === catalogId) {
 				lastState = normalizeNowPlayingMetadata(lastState);
@@ -849,10 +944,51 @@ function fetchCatalogTraitsInBackground(catalogId: string): void {
 				});
 			}
 		})
-		.catch(() => undefined)
+		.catch(() => {
+			failedTraitsUntil.set(catalogId, Date.now() + 10 * 60_000);
+		})
 		.finally(() => {
 			inFlightTraits.delete(catalogId);
 		});
+}
+
+function normalizeMatchText(value: string | undefined): string {
+	return (value ?? '').trim().toLowerCase().normalize('NFKC');
+}
+
+function enrichClientTrack(track: Track): Track {
+	const title = normalizeMatchText(track.title);
+	if (!title) {
+		return track;
+	}
+	const artist = normalizeMatchText(track.artist);
+	const album = normalizeMatchText(track.album);
+	const songs = library?.songs ?? [];
+	let match = artist
+		? songs.find(
+				(s) =>
+					normalizeMatchText(s.title) === title &&
+					(normalizeMatchText(s.artist) === artist || normalizeMatchText(s.primaryArtist) === artist),
+			)
+		: undefined;
+	if (!match && album) {
+		match = songs.find(
+			(s) => normalizeMatchText(s.title) === title && normalizeMatchText(s.album) === album,
+		);
+	}
+	if (!match && !artist) {
+		match = songs.find((s) => normalizeMatchText(s.title) === title);
+	}
+	if (!match) {
+		return track;
+	}
+	return {
+		...match,
+		artworkUrl: match.artworkUrl ?? track.artworkUrl,
+		album: match.album || track.album,
+		artist: match.artist || track.artist,
+		durationMs: match.durationMs > 0 ? match.durationMs : track.durationMs,
+	};
 }
 
 function normalizeNowPlayingMetadata(state: NowPlaying | undefined): NowPlaying | undefined {
@@ -868,18 +1004,70 @@ function normalizeNowPlayingMetadata(state: NowPlaying | undefined): NowPlaying 
 				catalogTraits: traits,
 				catalogTier: catalogTierFromTraits(traits),
 			};
-		} else {
+		} else if (audioQuality.webCapped !== false) {
 			fetchCatalogTraitsInBackground(state.catalogId);
 		}
+	}
+	const qualityChanged = audioQuality !== state.audioQuality;
+	if (state.trackId.startsWith('win:')) {
+		// Unmanaged client tracks must keep their `win:` trackId so queue.currentIndex
+		// is never hijacked; only enrich metadata on exact title + artist/album match.
+		if (!state.title) {
+			return qualityChanged ? { ...state, audioQuality } : state;
+		}
+		const title = normalizeMatchText(state.title);
+		const artist = normalizeMatchText(state.artist);
+		const album = normalizeMatchText(state.album);
+		const song = library?.songs.find((s) => {
+			if (normalizeMatchText(s.title) !== title) {
+				return false;
+			}
+			const artistMatches =
+				!!artist &&
+				(normalizeMatchText(s.artist) === artist || normalizeMatchText(s.primaryArtist) === artist);
+			const albumMatches = !!album && normalizeMatchText(s.album) === album;
+			return artistMatches || albumMatches;
+		});
+		if (!song) {
+			return qualityChanged ? { ...state, audioQuality } : state;
+		}
+		return {
+			...state,
+			title: song.title || state.title,
+			artist: song.artist || state.artist,
+			album: song.album || state.album,
+			artworkUrl: state.artworkUrl || song.artworkUrl,
+			audioQuality,
+		};
 	}
 	// Prefer our metadata-language-normalized library / queue entry over MusicKit's
 	// storefront-localized katakana attributes so status bar, tooltip, and player
 	// match the user's chosen metadataLanguage consistently.
-	const match =
+	let match =
 		library?.songs.find((s) => s.id === state.trackId) ??
 		queue.items.find((s) => s.id === state.trackId);
+	if (!match && state.title) {
+		const norm = (value: string | undefined) => (value ?? '').trim().toLowerCase().normalize('NFKC');
+		const title = norm(state.title);
+		const artist = norm(state.artist);
+		const album = norm(state.album);
+		match =
+			library?.songs.find(
+				(s) =>
+					norm(s.title) === title &&
+					(!artist || norm(s.artist) === artist || norm(s.primaryArtist) === artist),
+			) ??
+			(album
+				? library?.songs.find((s) => norm(s.title) === title && norm(s.album) === album)
+				: undefined) ??
+			queue.items.find(
+				(q) =>
+					norm(q.title) === title &&
+					(!artist || norm(q.artist) === artist || (album && norm(q.album) === album)),
+			);
+	}
 	if (!match) {
-		return audioQuality !== state.audioQuality ? { ...state, audioQuality } : state;
+		return qualityChanged ? { ...state, audioQuality } : state;
 	}
 	return {
 		...state,
@@ -920,13 +1108,15 @@ function schedulePlayingWatchdog(): void {
 	if (lastState.paused && !transient) {
 		return;
 	}
-	const elapsed = Date.now() - lastStateAt;
-	const estPos = (lastState.positionMs || 0) + (lastState.paused ? 0 : Math.max(0, elapsed));
+	const loading = !!lastState.loading;
+	const elapsed = loading ? 0 : Date.now() - lastStateAt;
+	const estPos = (lastState.positionMs || 0) + (lastState.paused || loading ? 0 : Math.max(0, elapsed));
 	const remaining = lastState.durationMs > 0 ? lastState.durationMs - estPos : Infinity;
-	// macOS Music.app pushes state changes in <20ms via NSDistributedNotificationCenter,
-	// so steady polling only needs a gentle 8s drift check instead of spawning osascript every 2s.
-	const steadyMs = runtime?.id === 'macos-app' ? 8000 : 2000;
-	const delay = transient || remaining <= 4000 ? 600 : steadyMs;
+	// Native backends push state changes in real time (macOS via
+	// NSDistributedNotificationCenter, Windows via bridge NDJSON events), so steady
+	// polling only needs a gentle drift check instead of querying the backend every 2s.
+	const steadyMs = runtime?.id === 'macos-app' || runtime?.id === 'windows-app' ? 5000 : 2000;
+	const delay = loading || transient || remaining <= 4000 ? 600 : steadyMs;
 
 	playingWatchdog = setTimeout(() => {
 		playingWatchdog = undefined;
@@ -944,11 +1134,18 @@ function schedulePlayingWatchdog(): void {
 
 function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: number): void {
 	const prevTrackId = lastState?.trackId;
-	const state = normalizeNowPlayingMetadata(rawState);
+	const normalized = normalizeNowPlayingMetadata(rawState);
+	const state = normalized && !normalized.loading ? { ...normalized, loading: false } : normalized;
 
 	// Ignore stale push frames for the previous track during a user-initiated skip.
+	// On windows-app, WindowsMusicBackend already suppresses bridge events while `navigating > 0`,
+	// so any non-loading state pushed after navigation settles is authoritative and must not be dropped.
 	if (optimisticTarget) {
-		if (Date.now() > optimisticTarget.until || state?.trackId === optimisticTarget.trackId) {
+		if (
+			Date.now() > optimisticTarget.until ||
+			state?.trackId === optimisticTarget.trackId ||
+			(runtime?.id === 'windows-app' && !!state && !state.loading)
+		) {
 			optimisticTarget = undefined;
 		} else if (state?.trackId && state.trackId !== optimisticTarget.trackId) {
 			return;
@@ -957,12 +1154,22 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 
 	// If MusicKit finished its current window (`PlaybackStates.completed === 10`)
 	// while PlayQueue still has more songs, seamlessly continue into the next window.
+	// On windows-app the shared daemon handles auto-advance atomically for all windows.
 	if (
+		runtime?.id !== 'windows-app' &&
 		mkPlaybackState === 10 &&
 		!autoRedirecting &&
 		queue.length > 0 &&
 		(queue.currentIndex + 1 < queue.length || queue.repeatMode === 'all')
 	) {
+		const reloaded = reloadSharedQueueIfNewerFromDisk();
+		if (!isPlaybackOwner() || (reloaded && Date.now() - lastQueueFileUpdatedAt < 3000)) {
+			if (reloaded) {
+				backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+				pushQueue();
+			}
+			return;
+		}
 		const nextIdx = queue.advance();
 		if (nextIdx >= 0 && backend) {
 			autoRedirecting = true;
@@ -986,12 +1193,21 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 	// the old upcoming order. The moment MusicKit auto-advances to another track,
 	// redirect playback immediately to our reordered PlayQueue's true next track!
 	if (
+		runtime?.id !== 'windows-app' &&
 		queueResyncPending &&
 		!autoRedirecting &&
 		state?.trackId &&
 		prevTrackId &&
 		state.trackId !== prevTrackId
 	) {
+		const reloaded = reloadSharedQueueIfNewerFromDisk();
+		if (!isPlaybackOwner() || (reloaded && Date.now() - lastQueueFileUpdatedAt < 3000)) {
+			if (reloaded) {
+				backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+				pushQueue();
+			}
+			return;
+		}
 		const expectedNext = queue.items[queue.currentIndex + 1];
 		if (expectedNext && state.trackId !== expectedNext.id) {
 			const nextIdx = queue.advance();
@@ -1040,14 +1256,18 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 	lastStateAt = Date.now();
 	lastMkState = mkPlaybackState;
 	if (state?.trackId) {
-		const reloaded = reloadSharedQueueIfNewer(state.trackId);
+		const reloaded = reloadSharedQueueIfNewerFromDisk();
 		if (reloaded) {
 			backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
+			pushQueue();
 		} else {
 			const idx = queue.indexOf(state.trackId);
-			if (idx >= 0 && idx !== queue.currentIndex) {
+			const allowed = runtime?.id === 'windows-app' ? state.index === idx : true;
+			if (idx >= 0 && idx !== queue.currentIndex && allowed) {
 				queue.jump(idx);
-				persistQueueSnapshot();
+				if (isPlaybackOwner()) {
+					persistQueueSnapshot();
+				}
 				backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
 				pushQueue();
 			}
@@ -1066,7 +1286,10 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 }
 
 function emitOptimisticTrack(track: Track, index: number): void {
-	optimisticTarget = { trackId: track.id, until: Date.now() + 2800 };
+	// A Windows `music://` track switch needs 3-6s to activate the target row; keep
+	// stale poll frames from overwriting the optimistic track while it settles.
+	const optimisticMs = runtime?.id === 'windows-app' ? 8000 : 2800;
+	optimisticTarget = { trackId: track.id, until: Date.now() + optimisticMs };
 	const optimistic: NowPlaying = {
 		trackId: track.id,
 		title: track.title,
@@ -1079,6 +1302,7 @@ function emitOptimisticTrack(track: Track, index: number): void {
 		index,
 		queueLength: queue.length,
 		volume: lastState?.volume ?? 1,
+		loading: runtime?.id === 'windows-app',
 	};
 	lastState = optimistic;
 	lastStateAt = Date.now();
@@ -1099,12 +1323,19 @@ async function playContext(context: PlayContext, shuffled = false): Promise<void
 	if (!first) {
 		return;
 	}
+	claimPlaybackOwnership();
 	queueResyncPending = false;
 	persistQueueSnapshot();
 	emitOptimisticTrack(first, queue.currentIndex);
 	try {
-		await backend?.setQueue([...queue.items], queue.currentIndex);
-		void backend?.setRepeatMode(queue.repeatMode);
+		await backend?.setQueue([...queue.items], queue.currentIndex, {
+			shuffled: queue.isShuffled,
+			original: [...queue.originalItems()],
+			repeat: queue.repeatMode,
+		});
+		if (runtime?.id !== 'windows-app') {
+			void backend?.setRepeatMode(queue.repeatMode);
+		}
 		pushQueue();
 	} catch (e) {
 		optimisticTarget = undefined;
@@ -1127,6 +1358,7 @@ async function togglePlayPause(): Promise<void> {
 	if (!backend) {
 		return;
 	}
+	claimPlaybackOwnership();
 	const cur = lastState ?? (await backend.state());
 	// If backend is idle/stopped but PlayQueue already has a selected track, start playing that track
 	// instead of letting Music.app resume whatever unrelated song was last in its own library.
@@ -1134,8 +1366,14 @@ async function togglePlayPause(): Promise<void> {
 		const idx = Math.max(0, queue.currentIndex);
 		emitOptimisticTrack(queue.current, idx);
 		try {
-			await backend.setQueue([...queue.items], idx);
-			void backend.setRepeatMode(queue.repeatMode);
+			await backend.setQueue([...queue.items], idx, {
+				shuffled: queue.isShuffled,
+				original: [...queue.originalItems()],
+				repeat: queue.repeatMode,
+			});
+			if (runtime?.id !== 'windows-app') {
+				void backend.setRepeatMode(queue.repeatMode);
+			}
 		} catch (e) {
 			optimisticTarget = undefined;
 			report(e);
@@ -1173,30 +1411,42 @@ async function skip(delta: 1 | -1): Promise<void> {
 	if (!backend) {
 		return;
 	}
+	claimPlaybackOwnership();
+	const livePos = lastState?.trackId
+		? (lastState.positionMs || 0) +
+			(lastState.paused || lastState.loading ? 0 : Math.max(0, Date.now() - lastStateAt))
+		: 0;
 	// Standard Apple Music behavior: pressing Previous more than 3.5s into a track restarts it from 0:00.
-	if (delta === -1 && lastState?.trackId) {
-		const livePos =
-			(lastState.positionMs || 0) + (lastState.paused ? 0 : Math.max(0, Date.now() - lastStateAt));
-		if (livePos > 3500) {
-			lastState = { ...lastState, positionMs: 0 };
-			lastStateAt = Date.now();
-			void panel?.webview.postMessage({
-				type: 'state',
-				state: lastState,
-				queue: queue.items,
-				index: queue.currentIndex,
-				repeat: queue.repeatMode,
-				shuffled: queue.isShuffled,
-			});
-			await backend.seek(0).catch((e) => report(e));
-			return;
-		}
+	if (delta === -1 && lastState?.trackId && livePos > 3500) {
+		lastState = { ...lastState, positionMs: 0 };
+		lastStateAt = Date.now();
+		void panel?.webview.postMessage({
+			type: 'state',
+			state: lastState,
+			queue: queue.items,
+			index: queue.currentIndex,
+			repeat: queue.repeatMode,
+			shuffled: queue.isShuffled,
+		});
+		await backend.seek(0).catch((e) => report(e));
+		return;
 	}
 	const next = delta === 1 ? queue.advance() : queue.back();
 	if (next < 0) {
-		if (delta === -1 && lastState?.trackId) {
-			await backend.seek(0).catch((e) => report(e));
+		if (!lastState?.trackId) {
+			return;
 		}
+		if (delta === 1) {
+			if (backend.next) {
+				await backend.next().catch((e) => report(e));
+			}
+			return;
+		}
+		if (queue.length === 0 && backend.previous) {
+			await backend.previous().catch((e) => report(e));
+			return;
+		}
+		await backend.seek(0).catch((e) => report(e));
 		return;
 	}
 	const targetIdx = next;
@@ -1441,6 +1691,9 @@ function openPanel(context: vscode.ExtensionContext): void {
 		});
 		void refreshState();
 	}
+	if (runtime?.id === 'windows-app' && queue.length === 0) {
+		void backend?.syncClientQueue?.();
+	}
 }
 
 type InboundMessage =
@@ -1496,6 +1749,9 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			if (!message.hydrated) {
 				void panel.webview.postMessage(buildHydratePayload());
 			}
+			if (runtime?.id === 'windows-app' && queue.length === 0) {
+				void backend.syncClientQueue?.();
+			}
 			if ((session.wasAuthorized || !backend.capabilities.requiresSignIn) && !backend.isConnected) {
 				void silentResume();
 			} else if (session.wasAuthorized || !backend.capabilities.requiresSignIn) {
@@ -1523,7 +1779,9 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		}
 		case 'setBackend': {
 			const nextMode: BackendMode =
-				message.value === 'macos-app' || message.value === 'browser' ? message.value : 'auto';
+				message.value === 'macos-app' || message.value === 'windows-app' || message.value === 'browser'
+					? message.value
+					: 'auto';
 			await vscode.workspace
 				.getConfiguration('music')
 				.update('backend', nextMode, vscode.ConfigurationTarget.Global);
@@ -1585,20 +1843,40 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		case 'seek':
 			if (lastState) {
 				lastState = { ...lastState, positionMs: message.positionMs };
+				lastStateAt = Date.now();
+				schedulePlayingWatchdog();
+				void panel?.webview.postMessage({
+					type: 'state',
+					state: lastState,
+					queue: queue.items,
+					index: queue.currentIndex,
+					repeat: queue.repeatMode,
+					shuffled: queue.isShuffled,
+				});
 			}
 			await backend.seek(message.positionMs);
 			return;
 		case 'volume':
+			if (lastState) {
+				lastState = { ...lastState, volume: message.volume };
+			}
 			await backend.setVolume(message.volume);
 			return;
 		case 'repeat':
+			claimPlaybackOwnership();
 			queue.setRepeatMode(message.mode);
 			persistQueueSnapshot();
-			void backend.setRepeatMode(message.mode);
+			void backend.setRepeatMode(message.mode).catch((e) => report(e));
 			pushQueue();
 			return;
 		case 'shuffle':
+			if (backend.setShuffleMode) {
+				// Let the shared daemon perform the single canonical shuffle and broadcast to all windows.
+				void backend.setShuffleMode(message.enabled).catch((e) => report(e));
+				return;
+			}
 			if (queue.setShuffle(message.enabled)) {
+				claimPlaybackOwnership();
 				queueResyncPending = true;
 				backend.invalidateQueueWindow();
 				backend.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
@@ -1612,6 +1890,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		case 'jump': {
 			const index = queue.jump(message.index);
 			if (index >= 0) {
+				claimPlaybackOwnership();
 				const track = queue.items[index];
 				persistQueueSnapshot();
 				if (track) {
@@ -1693,7 +1972,7 @@ function buildHydratePayload() {
 		}
 	}
 	const liveState = lastState
-		? !lastState.paused && lastStateAt > 0
+		? !lastState.paused && !lastState.loading && lastStateAt > 0
 			? {
 					...lastState,
 					positionMs: Math.min(

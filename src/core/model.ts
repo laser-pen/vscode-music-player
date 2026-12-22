@@ -2,6 +2,8 @@
 export interface Track {
 	/** Library song id, e.g. `i.Qvzk267SPlaomYm`. */
 	id: string;
+	/** Catalog song id, e.g. `1817609514`. Needed for deep links into the native client. */
+	catalogId?: string;
 	title: string;
 	artist: string;
 	/** Primary artist derived by separating featured/collaborating artists (for artist grouping). */
@@ -111,6 +113,8 @@ export interface NowPlaying {
 	/** 0..1; another window may have changed it. */
 	volume: number;
 	audioQuality?: AudioQualityInfo;
+	/** True while switching/buffering a track before real playback begins. */
+	loading?: boolean;
 }
 
 export type RepeatMode = 'off' | 'one' | 'all';

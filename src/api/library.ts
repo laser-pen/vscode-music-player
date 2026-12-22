@@ -20,6 +20,7 @@ interface SongAttrs {
 	durationInMillis: number;
 	artwork?: { url: string };
 	trackNumber?: number;
+	playParams?: { catalogId?: string };
 }
 
 interface AlbumAttrs {
@@ -110,6 +111,7 @@ export class LibrarySource implements LibraryProvider {
 
 		const songs: Track[] = songPages.map((r) => ({
 			id: r.id,
+			catalogId: r.attributes.playParams?.catalogId ? String(r.attributes.playParams.catalogId) : undefined,
 			title: r.attributes.name,
 			artist: r.attributes.artistName,
 			album: r.attributes.albumName,
@@ -169,6 +171,7 @@ export class LibrarySource implements LibraryProvider {
 		const rows = await this.withAuth((dev, user) => paginate<SongAttrs>(path, dev, user, lang));
 		const tracks = rows.map((r) => ({
 			id: r.id,
+			catalogId: r.attributes.playParams?.catalogId ? String(r.attributes.playParams.catalogId) : undefined,
 			title: r.attributes.name,
 			artist: r.attributes.artistName,
 			album: r.attributes.albumName,
@@ -178,6 +181,95 @@ export class LibrarySource implements LibraryProvider {
 		}));
 		this.trackCache.set(key, tracks);
 		return tracks;
+	}
+
+	/**
+	 * Looks up artwork and basic metadata by title/artist in the catalog. Used for
+	 * tracks the Windows client plays from its own album queue, which may not be in
+	 * the user's library snapshot.
+	 */
+	async artworkForTrack(
+		title: string,
+		artist: string,
+	): Promise<{ artworkUrl?: string; album?: string; artist?: string } | undefined> {
+		const term = `${title} ${artist}`.trim();
+		if (!term) {
+			return undefined;
+		}
+		const searchRows = async (query: string, lang?: string): Promise<ApiResource<SongAttrs>[]> => {
+			if (!query) {
+				return [];
+			}
+			const base = `/v1/catalog/${this.tokens.storefrontId}/search?term=${encodeURIComponent(query)}&types=songs&limit=8`;
+			const path = lang ? withLanguage(base, lang) : base;
+			const body = await this.withAuth((dev, user) =>
+				apiGet<{ results?: { songs?: { data?: ApiResource<SongAttrs>[] } } }>(path, dev, user),
+			);
+			return body.results?.songs?.data ?? [];
+		};
+		let rows = await searchRows(term, this.language());
+		if (!rows.length) {
+			rows = await searchRows(term);
+		}
+		if (!rows.length && title.trim() && title.trim() !== term) {
+			rows = await searchRows(title.trim());
+		}
+		if (!rows.length) {
+			return undefined;
+		}
+		const norm = (value: string | undefined) => (value ?? '').trim().toLowerCase().normalize('NFKC');
+		const targetTitle = norm(title);
+		const targetArtist = norm(artist);
+		const score = (row: ApiResource<SongAttrs>): number => {
+			const name = norm(row.attributes.name);
+			const by = norm(row.attributes.artistName);
+			let value = 0;
+			if (name === targetTitle) {
+				value += 4;
+			} else if (name && (name.includes(targetTitle) || targetTitle.includes(name))) {
+				value += 2;
+			}
+			if (by && targetArtist && (by.includes(targetArtist) || targetArtist.includes(by))) {
+				value += 2;
+			}
+			return value;
+		};
+		let best = rows[0];
+		let bestScore = score(best);
+		for (const row of rows.slice(1)) {
+			const candidate = score(row);
+			if (candidate > bestScore) {
+				best = row;
+				bestScore = candidate;
+			}
+		}
+		const attrs = best.attributes;
+		return {
+			artworkUrl: artworkTemplate(attrs.artwork?.url),
+			album: attrs.albumName || undefined,
+			artist: attrs.artistName || undefined,
+		};
+	}
+
+	/**
+	 * Resolves library song ids to their catalog song ids. Used for tracks restored
+	 * from older caches that predate `Track.catalogId`.
+	 */
+	async catalogIdsOf(ids: string[]): Promise<Record<string, string>> {
+		const unique = [...new Set(ids.filter(Boolean))];
+		const out: Record<string, string> = {};
+		for (let i = 0; i < unique.length; i += 50) {
+			const chunk = unique.slice(i, i + 50);
+			const path = `/v1/me/library/songs?ids=${chunk.map(encodeURIComponent).join(',')}`;
+			const body = await this.withAuth((dev, user) => apiGet<Paged<SongAttrs>>(path, dev, user));
+			for (const row of body.data ?? []) {
+				const catalogId = row.attributes?.playParams?.catalogId;
+				if (catalogId) {
+					out[row.id] = String(catalogId);
+				}
+			}
+		}
+		return out;
 	}
 
 	/** Queries catalog `audioTraits` (`hi-res-lossless`, `lossless`, `atmos`, `lossy-stereo`). */
