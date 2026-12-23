@@ -71,6 +71,11 @@ let navCollapsed = !!savedState.navCollapsed;
 let pendingScrollTop = typeof savedState.scrollTop === 'number' && savedState.scrollTop > 0 ? savedState.scrollTop : null;
 let viewStateSendTimer = null;
 
+const SETTINGS_TAB_VALUES = ['general', 'appearance', 'radio', 'advanced'];
+let settingsTab = SETTINGS_TAB_VALUES.includes(savedState.settingsTab) ? savedState.settingsTab : 'general';
+let radioDirty = false;
+let radioLlmDetailsOpen = false;
+
 /** Desktop-app capabilities (all false in browser/web mode). */
 function canManageLibrary() {
 	return !!(settings && settings.capabilities && settings.capabilities.libraryManage);
@@ -247,6 +252,7 @@ function collectViewState() {
 		searchQuery,
 		searchFilter,
 		recentSearches,
+		settingsTab: SETTINGS_TAB_VALUES.includes(settingsTab) ? settingsTab : 'general',
 	};
 }
 
@@ -347,6 +353,9 @@ function restoreViewState(s, opts = {}) {
 	if (typeof s.navCollapsed === 'boolean') {
 		navCollapsed = s.navCollapsed;
 		applyNavCollapsed();
+	}
+	if (SETTINGS_TAB_VALUES.includes(s.settingsTab)) {
+		settingsTab = s.settingsTab;
 	}
 	if (typeof s.searchQuery === 'string') {
 		searchQuery = s.searchQuery;
@@ -578,11 +587,12 @@ window.addEventListener('message', (event) => {
 		applyNowStyle();
 		const viewChanged = previousView !== effectiveAlbumView();
 		const capsChanged = prevCanSearch !== canSearchCatalog() || prevCanForYou !== canShowForYou();
-		const radioSettingsEditing = page === 'settings' && !detail && isEditingRadioSettings();
+		const radioSettingsProtected =
+			page === 'settings' && !detail && settingsTab === 'radio' && (radioDirty || isEditingRadioSettings());
 		if (
 			page !== previousPage ||
 			detail !== previousDetail ||
-			(page === 'settings' && !radioSettingsEditing) ||
+			(page === 'settings' && !radioSettingsProtected) ||
 			(capsChanged && (page === 'search' || page === 'forYou')) ||
 			(backendChanged && (page === 'search' || page === 'forYou')) ||
 			(viewChanged && page === 'albums' && !detail)
@@ -6387,6 +6397,9 @@ function renderForYou() {
 }
 
 function render() {
+	if (page !== 'settings') {
+		radioDirty = false;
+	}
 	updateForYouRefreshButton();
 	// Always clean up 3D Cover Flow / Record Shelf when leaving albums or entering detail
 	if (detail || page !== 'albums' || !is3dAlbumView()) {
@@ -6817,146 +6830,1240 @@ function libraryHint(counts) {
 
 function renderSettings() {
 	const authorized = !!auth && auth.authorized;
-	const counts = settings && settings.library;
 	const wrapper = document.createElement('div');
-	wrapper.className = 'settings';
+	wrapper.className = 'settings-shell';
+	wrapper.dataset.settingsTab = settingsTab;
 
-	const row = (label, hint, valueHtml, buttons, select = null) => {
-		const element = document.createElement('div');
-		element.className = 'setting-row';
-		element.innerHTML = `<div class="setting-label">${escapeHtml(label)}${
-			hint ? `<span class="hint">${escapeHtml(hint)}</span>` : ''
-		}</div><div class="setting-value">${valueHtml}</div>`;
-		if (select) {
-			const control = document.createElement('select');
-			control.className = 'am-select setting-select';
-			for (const opt of select.options) {
-				const o = document.createElement('option');
-				o.value = opt.value;
-				o.textContent = opt.label;
-				if (opt.disabled) {
-					o.disabled = true;
-				}
-				control.appendChild(o);
-			}
-			control.value = select.value;
-			control.addEventListener('change', () => select.onChange(control.value));
-			element.appendChild(control);
+	const makeButton = (text, opts = {}) => {
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className =
+			'settings-btn' + (opts.primary ? ' is-primary' : '') + (opts.danger ? ' is-danger' : '');
+		btn.textContent = text;
+		if (opts.title) {
+			btn.title = opts.title;
 		}
-		for (const button of buttons ?? []) {
-			const control = document.createElement('button');
-			control.textContent = button.text;
-			if (button.danger) {
-				control.className = 'danger';
-			}
-			control.addEventListener('click', button.onClick);
-			element.appendChild(control);
+		if (opts.onClick) {
+			btn.addEventListener('click', opts.onClick);
 		}
-		wrapper.appendChild(element);
+		return btn;
 	};
 
-	row(
-		'账号',
-		authorized ? '已登录，可播放资料库' : '未登录',
-		authorized ? '已登录' : '未登录',
-		authorized
-			? [{ text: '退出登录', danger: true, onClick: () => send({ type: 'signOut' }) }]
-			: [{ text: '登录', onClick: () => send({ type: 'signIn' }) }],
-	);
-
-	row('资料库', counts ? libraryHint(counts) : '尚未加载，建议刷新一次', '', [
-		{ text: '刷新', onClick: () => send({ type: 'refresh' }) },
-	]);
-
-	const backendOpts =
-		Array.isArray(settings?.backendOptions) && settings.backendOptions.length
-			? settings.backendOptions.map((opt) => ({ ...opt, disabled: opt.available === false }))
-			: [{ value: 'auto', label: '自动' }];
-	const engineHint =
-		settings?.backendId === 'macos-app'
-			? '当前：macOS 原生 Music.app（支持无损音质，免网页登录）'
-			: settings?.backendId === 'windows-app'
-				? '当前：Apple Music Windows 客户端（后台静默播放，不弹出桌面窗口）'
-				: `当前：${settings?.origin ?? '网页引擎'}（跨平台无 App 模式）`;
-	if (backendOpts.length > 1) {
-		row('播放引擎', engineHint, '', [], {
-			value: settings?.backendMode || 'auto',
-			options: backendOpts,
-			onChange: (value) => send({ type: 'setBackend', value }),
+	const makeSwitch = (id, checked, ariaLabel, onChange) => {
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.id = id;
+		btn.className = 'am-switch';
+		btn.setAttribute('role', 'switch');
+		btn.setAttribute('aria-label', ariaLabel || '');
+		if (checked) {
+			btn.classList.add('is-on');
+		}
+		btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+		btn.addEventListener('click', () => {
+			const next = !btn.classList.contains('is-on');
+			btn.classList.toggle('is-on', next);
+			btn.setAttribute('aria-checked', next ? 'true' : 'false');
+			if (onChange) {
+				onChange(next);
+			}
 		});
+		return btn;
+	};
+
+	const makeSelect = (id, options, value, onChange, className = 'am-select settings-select') => {
+		const control = document.createElement('select');
+		if (id) {
+			control.id = id;
+		}
+		control.className = className;
+		for (const opt of options) {
+			const o = document.createElement('option');
+			o.value = opt.value;
+			o.textContent = opt.label;
+			if (opt.disabled) {
+				o.disabled = true;
+			}
+			control.appendChild(o);
+		}
+		control.value = options.some((o) => o.value === value) ? value : options[0] ? options[0].value : '';
+		if (onChange) {
+			control.addEventListener('change', () => onChange(control.value));
+		}
+		return control;
+	};
+
+	const makeGroup = (title, metaText) => {
+		const root = document.createElement('section');
+		root.className = 'settings-group';
+		const head = document.createElement('div');
+		head.className = 'settings-group-head';
+		const titleEl = document.createElement('h2');
+		titleEl.className = 'settings-group-title';
+		titleEl.textContent = title;
+		head.appendChild(titleEl);
+		if (metaText) {
+			const meta = document.createElement('span');
+			meta.className = 'settings-group-meta';
+			meta.textContent = metaText;
+			head.appendChild(meta);
+		}
+		const card = document.createElement('div');
+		card.className = 'settings-card';
+		root.append(head, card);
+		return { root, card };
+	};
+
+	const makeItem = ({
+		label,
+		hint,
+		control,
+		valueText,
+		badge,
+		stacked,
+		hintClass,
+	}) => {
+		const item = document.createElement('div');
+		item.className = 'settings-item' + (stacked ? ' is-stacked' : '');
+		const main = document.createElement('div');
+		main.className = 'settings-item-main';
+		const labelEl = document.createElement('div');
+		labelEl.className = 'settings-item-label';
+		labelEl.textContent = label;
+		main.appendChild(labelEl);
+		if (hint) {
+			const hintEl = document.createElement('div');
+			hintEl.className = 'settings-item-hint' + (hintClass ? ` ${hintClass}` : '');
+			if (typeof hint === 'string') {
+				hintEl.textContent = hint;
+			} else {
+				hintEl.appendChild(hint);
+			}
+			main.appendChild(hintEl);
+		}
+		item.appendChild(main);
+		const ctrl = document.createElement('div');
+		ctrl.className = 'settings-item-ctrl';
+		if (valueText != null && valueText !== '') {
+			const valueEl = document.createElement('span');
+			valueEl.className = 'settings-item-value';
+			valueEl.textContent = String(valueText);
+			ctrl.appendChild(valueEl);
+		}
+		if (badge) {
+			ctrl.appendChild(badge);
+		}
+		if (control) {
+			ctrl.appendChild(control);
+		}
+		item.appendChild(ctrl);
+		return item;
+	};
+
+	const makeStylePicker = (options, current, onPick) => {
+		const picker = document.createElement('div');
+		picker.className = 'style-picker';
+		const cards = [];
+		const activate = (value) => {
+			for (const card of cards) {
+				card.classList.toggle('is-active', card.dataset.styleValue === value);
+				card.setAttribute('aria-pressed', card.dataset.styleValue === value ? 'true' : 'false');
+			}
+		};
+		for (const opt of options) {
+			const card = document.createElement('button');
+			card.type = 'button';
+			card.className = 'style-card';
+			card.dataset.styleValue = opt.value;
+			const active = opt.value === current;
+			card.classList.toggle('is-active', active);
+			card.setAttribute('aria-pressed', active ? 'true' : 'false');
+			const preview = document.createElement('div');
+			preview.className = 'style-card-preview';
+			preview.innerHTML = opt.svg;
+			const title = document.createElement('div');
+			title.className = 'style-card-title';
+			title.textContent = opt.title;
+			const caption = document.createElement('div');
+			caption.className = 'style-card-caption';
+			caption.textContent = opt.caption;
+			card.append(preview, title, caption);
+			card.addEventListener('click', () => {
+				activate(opt.value);
+				onPick(opt.value);
+			});
+			cards.push(card);
+			picker.appendChild(card);
+		}
+		return picker;
+	};
+
+	const tabDefs = [
+		{ id: 'general', label: '常规与播放' },
+		{ id: 'appearance', label: '外观' },
+		{ id: 'radio', label: 'AI 电台' },
+		{ id: 'advanced', label: '高级与诊断' },
+	];
+
+	const tabBar = document.createElement('div');
+	tabBar.className = 'settings-tabs';
+	tabBar.setAttribute('role', 'tablist');
+	tabBar.setAttribute('aria-label', '设置分类');
+	for (const def of tabDefs) {
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className = 'settings-tab';
+		btn.setAttribute('role', 'tab');
+		btn.dataset.settingsTab = def.id;
+		const active = settingsTab === def.id;
+		btn.classList.toggle('is-active', active);
+		btn.setAttribute('aria-selected', active ? 'true' : 'false');
+		btn.tabIndex = active ? 0 : -1;
+		const label = document.createElement('span');
+		label.className = 'settings-tab-label';
+		label.textContent = def.label;
+		btn.appendChild(label);
+		if (def.id === 'radio') {
+			const dot = document.createElement('span');
+			dot.className = 'settings-tab-dot';
+			dot.hidden = !(radioState && radioState.enabled);
+			if (radioState && radioState.phase && radioState.phase !== 'idle') {
+				dot.classList.add('is-live');
+			}
+			btn.appendChild(dot);
+		}
+		if (def.id === 'advanced') {
+			const failures = (settings && settings.failures) || [];
+			if (failures.length > 0) {
+				const badge = document.createElement('span');
+				badge.className = 'settings-tab-badge';
+				badge.textContent = String(failures.length);
+				btn.appendChild(badge);
+			}
+		}
+		btn.addEventListener('click', () => {
+			if (settingsTab === def.id) {
+				return;
+			}
+			settingsTab = def.id;
+			radioDirty = false;
+			saveUiState(true);
+			scroller().scrollTop = 0;
+			renderSettings();
+		});
+		tabBar.appendChild(btn);
+	}
+	tabBar.addEventListener('keydown', (event) => {
+		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+			return;
+		}
+		const tabs = [...tabBar.querySelectorAll('.settings-tab')];
+		const index = tabs.indexOf(document.activeElement);
+		if (index < 0) {
+			return;
+		}
+		const delta = event.key === 'ArrowRight' ? 1 : -1;
+		const next = tabs[(index + delta + tabs.length) % tabs.length];
+		if (next) {
+			event.preventDefault();
+			next.focus();
+			next.click();
+		}
+	});
+	wrapper.appendChild(tabBar);
+
+	const panel = document.createElement('div');
+	panel.className = 'settings-panel';
+	panel.dataset.settingsPanel = settingsTab;
+	wrapper.appendChild(panel);
+
+	const renderGeneralTab = (host) => {
+		const accountGroup = makeGroup('账号与资料库');
+		const accountPills = document.createElement('span');
+		accountPills.className = 'settings-pill-row';
+		const statusPill = document.createElement('span');
+		statusPill.className = 'settings-pill' + (authorized ? ' is-ok' : '');
+		statusPill.textContent = authorized ? '已登录' : '未登录';
+		accountPills.appendChild(statusPill);
+		const storefront = settings && settings.storefront ? String(settings.storefront).toUpperCase() : '';
+		if (authorized && storefront) {
+			const sfPill = document.createElement('span');
+			sfPill.className = 'settings-mono-pill';
+			sfPill.textContent = storefront;
+			accountPills.appendChild(sfPill);
+		}
+		const loginBtn = authorized
+			? makeButton('退出登录', { danger: true, onClick: () => send({ type: 'signOut' }) })
+			: makeButton('登录', { primary: true, onClick: () => send({ type: 'signIn' }) });
+		accountGroup.card.appendChild(
+			makeItem({
+				label: 'Apple Music 账号',
+				hint: authorized
+					? `已登录，可播放资料库${storefront ? ` · 商店地区 ${storefront}` : ''}`
+					: '登录后可同步资料库并播放歌曲',
+				badge: accountPills,
+				control: loginBtn,
+			}),
+		);
+
+		const counts = settings && settings.library;
+		let libHint = '尚未加载，建议刷新一次';
+		let libHintClass = '';
+		let libBadge = null;
+		if (counts) {
+			const age = Date.now() - (counts.fetchedAt || 0);
+			const stale = age > STALE_MS;
+			libHint = `歌曲 ${counts.songs} · 专辑 ${counts.albums} · 歌单 ${counts.playlists} · 更新于 ${describeAge(age)}`;
+			if (stale) {
+				libHint += ' · 已超过一天，建议刷新';
+				libHintClass = 'is-warn';
+				libBadge = document.createElement('span');
+				libBadge.className = 'settings-pill is-warn';
+				libBadge.textContent = '需刷新';
+			}
+		}
+		accountGroup.card.appendChild(
+			makeItem({
+				label: '资料库同步',
+				hint: libHint,
+				hintClass: libHintClass,
+				badge: libBadge,
+				control: makeButton('刷新资料库', { onClick: () => send({ type: 'refresh' }) }),
+			}),
+		);
+		host.appendChild(accountGroup.root);
+
+		const playGroup = makeGroup('播放与语言');
+		const backendOpts =
+			Array.isArray(settings?.backendOptions) && settings.backendOptions.length
+				? settings.backendOptions.map((opt) => ({ ...opt, disabled: opt.available === false }))
+				: [{ value: 'auto', label: '自动' }];
+		const engineHint =
+			settings?.backendId === 'macos-app'
+				? '当前：macOS 原生 Music.app（支持无损音质，免网页登录）'
+				: settings?.backendId === 'windows-app'
+					? '当前：Apple Music Windows 静默客户端（后台静默播放，不弹出桌面窗口）'
+					: `当前：${settings?.origin ?? '网页引擎'}（跨平台无 App 模式）`;
+		if (backendOpts.length > 1) {
+			playGroup.card.appendChild(
+				makeItem({
+					label: '播放引擎',
+					hint: engineHint,
+					control: makeSelect('settings-backend-select', backendOpts, settings?.backendMode || 'auto', (value) =>
+						send({ type: 'setBackend', value }),
+					),
+				}),
+			);
+		} else {
+			const originPill = document.createElement('span');
+			originPill.className = 'settings-mono-pill';
+			originPill.textContent = settings?.origin ?? '';
+			playGroup.card.appendChild(
+				makeItem({ label: '播放引擎', hint: engineHint, control: originPill }),
+			);
+		}
+
+		const localStorefront = document.createElement('span');
+		localStorefront.className = 'settings-mono-pill';
+		localStorefront.textContent = String(settings?.storefront ?? '').toUpperCase();
+		playGroup.card.appendChild(
+			makeItem({
+				label: '商店地区',
+				hint: '必须与账号一致，否则仅能试听',
+				control: localStorefront,
+			}),
+		);
+
+		const isEnMeta = !settings || settings.metadataLanguage !== 'storefront';
+		playGroup.card.appendChild(
+			makeItem({
+				label: '元数据语言',
+				hint: '歌名、艺人、专辑的显示语言（歌词始终保持原语言）',
+				control: makeSelect(
+					'settings-metadata-language',
+					[
+						{ value: 'en-US', label: '英文 (en-US)' },
+						{ value: 'storefront', label: '跟随地区' },
+					],
+					isEnMeta ? 'en-US' : 'storefront',
+					(value) => send({ type: 'setMetadataLanguage', value }),
+				),
+			}),
+		);
+		host.appendChild(playGroup.root);
+	};
+
+	const renderAppearanceTab = (host) => {
+		const SVG = {
+			grid: '<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="8" y="5" width="22" height="17" rx="5" fill="currentColor" opacity=".62"/><rect x="34" y="5" width="22" height="17" rx="5" fill="currentColor" opacity=".3"/><rect x="8" y="26" width="22" height="13" rx="5" fill="currentColor" opacity=".3"/><rect x="34" y="26" width="22" height="13" rx="5" fill="currentColor" opacity=".62"/></svg>',
+			coverflow:
+				'<svg viewBox="0 0 64 44" aria-hidden="true"><g fill="currentColor"><path d="M7 12l14-5 5 29-14 5z" opacity=".28"/><rect x="28" y="7" width="14" height="29" rx="2" opacity=".68"/><path d="M46 7l11 5-4 29-11-5z" opacity=".28"/></g></svg>',
+			shelf: '<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="7" y="9" width="21" height="25" rx="3" fill="currentColor" opacity=".38"/><circle cx="42" cy="21" r="13" fill="currentColor" opacity=".58"/><circle cx="42" cy="21" r="4" fill="var(--am-bg)"/><rect x="6" y="36" width="52" height="3" rx="1.5" fill="currentColor" opacity=".28"/></svg>',
+			tape: '<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="7" y="8" width="50" height="29" rx="6" fill="currentColor" opacity=".26"/><rect x="14" y="14" width="36" height="14" rx="3" fill="currentColor" opacity=".52"/><circle cx="23" cy="21" r="4" fill="var(--am-bg)"/><circle cx="41" cy="21" r="4" fill="var(--am-bg)"/><rect x="18" y="31" width="28" height="3" rx="1.5" fill="currentColor" opacity=".4"/></svg>',
+			cover:
+				'<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="19" y="4" width="26" height="26" rx="7" fill="currentColor" opacity=".58"/><rect x="23" y="33" width="18" height="4" rx="2" fill="currentColor" opacity=".28"/><rect x="27" y="39" width="10" height="3" rx="1.5" fill="currentColor" opacity=".18"/></svg>',
+			cd: '<svg viewBox="0 0 64 44" aria-hidden="true"><circle cx="32" cy="22" r="16" fill="currentColor" opacity=".46"/><circle cx="32" cy="22" r="7" fill="currentColor" opacity=".28"/><circle cx="32" cy="22" r="2.4" fill="var(--am-bg)"/></svg>',
+		};
+
+		const albumGroup = makeGroup('专辑页视图');
+		const albumBlock = document.createElement('div');
+		albumBlock.className = 'settings-block';
+		const albumTitle = document.createElement('div');
+		albumTitle.className = 'settings-block-title';
+		albumTitle.textContent = '专辑视图';
+		const albumHint = document.createElement('div');
+		albumHint.className = 'settings-item-hint';
+		albumHint.textContent = '网格、Cover Flow 3D、实体唱片或磁带';
+		const albumPicker = makeStylePicker(
+			[
+				{ value: 'grid', title: '网格', caption: '简洁 2×2 封面网格', svg: SVG.grid },
+				{ value: 'coverflow', title: 'Cover Flow', caption: '经典 3D 倾斜浏览', svg: SVG.coverflow },
+				{ value: 'shelf', title: '实体唱片', caption: '唱片架与黑胶封面', svg: SVG.shelf },
+				{ value: 'tape', title: '磁带', caption: '复古卡带封面', svg: SVG.tape },
+			],
+			effectiveAlbumView(),
+			(value) => {
+				albumViewOverride = value;
+				saveUiState(true);
+				send({ type: 'setAlbumView', value });
+			},
+		);
+		albumBlock.append(albumTitle, albumHint, albumPicker);
+		albumGroup.card.appendChild(albumBlock);
+		host.appendChild(albumGroup.root);
+
+		const nowGroup = makeGroup('全屏播放界面');
+		const nowBlock = document.createElement('div');
+		nowBlock.className = 'settings-block';
+		const nowTitle = document.createElement('div');
+		nowTitle.className = 'settings-block-title';
+		nowTitle.textContent = '播放界面样式';
+		const nowHint = document.createElement('div');
+		nowHint.className = 'settings-item-hint';
+		nowHint.textContent = '全屏正在播放页的封面展示方式';
+		const nowPicker = makeStylePicker(
+			[
+				{ value: 'cover', title: '经典封面', caption: '圆角封面与微光背景', svg: SVG.cover },
+				{ value: 'cd', title: 'CD 旋转', caption: '黑胶唱盘旋转动画', svg: SVG.cd },
+				{ value: 'tape', title: '磁带', caption: '复古卡带播放界面', svg: SVG.tape },
+			],
+			effectiveNowStyle(),
+			(value) => {
+				nowStyleOverride = value;
+				applyNowStyle();
+				saveUiState(true);
+				send({ type: 'setNowPlayingStyle', value });
+			},
+		);
+		nowBlock.append(nowTitle, nowHint, nowPicker);
+		nowGroup.card.appendChild(nowBlock);
+		host.appendChild(nowGroup.root);
+
+		const integrationGroup = makeGroup('工作区集成');
+		const statusSwitch = makeSwitch(
+			'settings-statusbar-switch',
+			settings?.showStatusBar !== false,
+			'底部状态栏曲目',
+			(next) => {
+				if (settings) {
+					settings.showStatusBar = next;
+				}
+				send({ type: 'setStatusBar', value: next });
+				showToast(next ? '已在状态栏显示当前曲目' : '已隐藏状态栏曲目');
+			},
+		);
+		integrationGroup.card.appendChild(
+			makeItem({
+				label: '底部状态栏曲目',
+				hint: '在 VS Code 右下角状态栏显示当前播放曲目与播报状态',
+				control: statusSwitch,
+			}),
+		);
+		host.appendChild(integrationGroup.root);
+	};
+
+	const renderRadioTab = (host) => {
+		const cfg = (settings && settings.radio) || {};
+		let dirtyBar = null;
+
+		function collectDirtyTextPatch() {
+			const patch = {
+				ttsProvider: ttsProviderSelect.value,
+				ttsRegion: ttsRegionInput.value.trim(),
+				ttsStyle: ttsStyleSelect.value,
+				stationName: stationInput.value.trim(),
+				hostName: hostInput.value.trim(),
+				city: cityInput.value.trim(),
+				llmBaseUrl: llmBaseUrlInput.value.trim(),
+				llmModel: llmModelInput.value.trim(),
+				ttsBaseUrl: ttsBaseUrlInput.value.trim(),
+				ttsModel: ttsModelInput.value.trim(),
+				ttsVoice: ttsVoiceInput.value.trim(),
+			};
+			const llmKey = llmKeyInput.value.trim();
+			const ttsKey = ttsKeyInput.value.trim();
+			if (llmKey) {
+				patch.llmApiKey = llmKey;
+			}
+			if (ttsKey) {
+				patch.ttsApiKey = ttsKey;
+			}
+			return patch;
+		}
+
+		function buildFullRadioPatch() {
+			return {
+				enabled: enabledSwitch.classList.contains('is-on'),
+				transitionStyle: transitionSelect.value === 'ducking' ? 'ducking' : 'serial',
+				includeNews: newsSwitch.classList.contains('is-on'),
+				ttsSpeed: Number(speedInput.value) || 1,
+				voiceVolume: Number(voiceVolumeInput.value) || 1,
+				...collectDirtyTextPatch(),
+			};
+		}
+
+		function updateDirtyBar() {
+			if (!dirtyBar) {
+				return;
+			}
+			dirtyBar.hidden = !radioDirty;
+			dirtyBar.classList.toggle('is-visible', !!radioDirty);
+		}
+
+		function markDirty() {
+			radioDirty = true;
+			updateDirtyBar();
+		}
+
+		function revertRadioChanges() {
+			radioDirty = false;
+			renderSettings();
+		}
+
+		function applyLocalRadioPatch(patch) {
+			if (settings && settings.radio) {
+				const r = settings.radio;
+				for (const key of [
+					'enabled',
+					'transitionStyle',
+					'includeNews',
+					'stationName',
+					'hostName',
+					'city',
+					'llmBaseUrl',
+					'llmModel',
+					'ttsProvider',
+					'ttsRegion',
+					'ttsStyle',
+					'ttsBaseUrl',
+					'ttsModel',
+					'ttsVoice',
+					'ttsSpeed',
+					'voiceVolume',
+				]) {
+					if (patch[key] !== undefined) {
+						r[key] = patch[key];
+					}
+				}
+				if (patch.ttsApiKey) {
+					r.hasTtsApiKey = true;
+				}
+				if (patch.llmApiKey) {
+					r.hasLlmApiKey = true;
+				}
+			}
+			llmKeyInput.value = '';
+			ttsKeyInput.value = '';
+		}
+
+		function saveRadioChanges() {
+			if (document.activeElement && typeof document.activeElement.blur === 'function') {
+				document.activeElement.blur();
+			}
+			const patch = buildFullRadioPatch();
+			send({ type: 'setRadioConfig', patch });
+			radioDirty = false;
+			updateDirtyBar();
+			applyLocalRadioPatch(patch);
+			radioState = { ...(radioState || { phase: 'idle' }), enabled: patch.enabled };
+			syncRadioUi();
+			showToast('AI 电台设置已保存');
+		}
+
+		const makeRadioInput = (id, placeholder, value, type = 'text') => {
+			const control = document.createElement('input');
+			control.id = id;
+			control.className = 'radio-input';
+			control.type = type;
+			control.placeholder = placeholder || '';
+			control.value = value == null ? '' : String(value);
+			control.autocomplete = 'off';
+			control.spellcheck = false;
+			return control;
+		};
+
+		const makeField = (labelText, control, extraClass = '') => {
+			const wrap = document.createElement('label');
+			wrap.className = 'radio-field' + (extraClass ? ` ${extraClass}` : '');
+			const lbl = document.createElement('span');
+			lbl.className = 'radio-field-label';
+			lbl.textContent = labelText;
+			wrap.appendChild(lbl);
+			wrap.appendChild(control);
+			return wrap;
+		};
+
+		const bindDirtyInput = (input) => {
+			input.addEventListener('input', markDirty);
+			input.addEventListener('keydown', (event) => {
+				if (event.key === 'Enter') {
+					event.preventDefault();
+					saveRadioChanges();
+				}
+			});
+		};
+
+		// Hero card controls
+		const hero = document.createElement('section');
+		hero.className = 'radio-hero-card';
+		const heroIcon = document.createElement('div');
+		heroIcon.className = 'radio-hero-icon';
+		heroIcon.innerHTML = svgUse('ic-radio');
+		const heroMain = document.createElement('div');
+		heroMain.className = 'radio-hero-main';
+		const heroTitle = document.createElement('div');
+		heroTitle.className = 'radio-hero-title';
+		heroTitle.textContent = 'AI 电台主播';
+		const heroSub = document.createElement('div');
+		heroSub.className = 'radio-hero-sub';
+		heroSub.textContent = 'Apple Music 1 风格 · 每日开播、时段问候、歌单导听与曲目简介';
+		const heroStatus = document.createElement('span');
+		heroStatus.id = 'radio-hero-status';
+		heroStatus.className = 'settings-pill';
+		const initialStatus = radioStatusDescriptor(radioState);
+		heroStatus.textContent = initialStatus.label;
+		heroStatus.classList.toggle('is-ok', initialStatus.enabled && !initialStatus.live);
+		heroStatus.classList.toggle('is-live', initialStatus.live);
+		const heroMeta = document.createElement('div');
+		heroMeta.className = 'radio-hero-meta';
+		heroMeta.append(heroSub, heroStatus);
+		heroMain.append(heroTitle, heroMeta);
+
+		const heroActions = document.createElement('div');
+		heroActions.className = 'radio-hero-actions';
+		const testBtn = document.createElement('button');
+		testBtn.id = 'radio-test-btn';
+		testBtn.type = 'button';
+		testBtn.className = 'radio-secondary-btn';
+		testBtn.textContent = '试听主播播报';
+		const enabledSwitch = makeSwitch('radio-cfg-enabled', !!cfg.enabled, 'AI 电台总开关', (enabled) => {
+			radioState = { ...(radioState || { phase: 'idle' }), enabled };
+			if (settings && settings.radio) {
+				settings.radio.enabled = enabled;
+			}
+			syncRadioUi();
+			send({ type: 'setRadioConfig', patch: { enabled } });
+			showToast(enabled ? 'AI 电台已开启' : 'AI 电台已关闭');
+		});
+		heroActions.append(testBtn, enabledSwitch);
+		hero.append(heroIcon, heroMain, heroActions);
+		host.appendChild(hero);
+
+		// Group 1: 播报与节目
+		const programGroup = makeGroup('播报与节目', '开播行为与电台身份');
+		const transitionSelect = makeSelect(
+			'radio-cfg-transition',
+			[
+				{ value: 'serial', label: '串行播报 + 淡出淡入' },
+				{ value: 'ducking', label: '电台压低垫乐 (Ducking)' },
+			],
+			cfg.transitionStyle === 'ducking' ? 'ducking' : 'serial',
+			(value) => {
+				const style = value === 'ducking' ? 'ducking' : 'serial';
+				if (settings && settings.radio) {
+					settings.radio.transitionStyle = style;
+				}
+				send({ type: 'setRadioConfig', patch: { transitionStyle: style } });
+				showToast('过渡风格已更新');
+			},
+			'am-select radio-input',
+		);
+		programGroup.card.appendChild(
+			makeItem({
+				label: '淡入淡出过渡风格',
+				hint: '决定播报时背景音乐如何让位',
+				control: transitionSelect,
+			}),
+		);
+		const newsSwitch = makeSwitch(
+			'radio-cfg-news',
+			cfg.includeNews !== false,
+			'每日首次播报新闻简报',
+			(next) => {
+				if (settings && settings.radio) {
+					settings.radio.includeNews = next;
+				}
+				send({ type: 'setRadioConfig', patch: { includeNews: next } });
+				showToast(next ? '已开启每日新闻简报' : '已关闭每日新闻简报');
+			},
+		);
+		programGroup.card.appendChild(
+			makeItem({
+				label: '每日首次播报新闻简报',
+				hint: '每日首次开播时自动播报当日热点新闻摘要',
+				control: newsSwitch,
+			}),
+		);
+
+		const stationInput = makeRadioInput('radio-cfg-station', 'Code FM 音乐电台', cfg.stationName);
+		const hostInput = makeRadioInput('radio-cfg-host', '林溪', cfg.hostName);
+		const cityInput = makeRadioInput('radio-cfg-city', '留空自动定位', cfg.city);
+		bindDirtyInput(stationInput);
+		bindDirtyInput(hostInput);
+		bindDirtyInput(cityInput);
+		const formRow = document.createElement('div');
+		formRow.className = 'settings-form-row';
+		formRow.append(
+			makeField('电台名称', stationInput),
+			makeField('主播昵称', hostInput),
+			makeField('天气城市', cityInput),
+		);
+		programGroup.card.appendChild(formRow);
+		host.appendChild(programGroup.root);
+
+		// Group 2: 主播语音 TTS
+		const initialProvider = RADIO_TTS_PROVIDER_VALUES.includes(cfg.ttsProvider) ? cfg.ttsProvider : 'edge';
+		const ttsProviderSelect = makeSelect(
+			'radio-cfg-tts-provider',
+			[
+				{ value: 'edge', label: 'Edge TTS（免费 · 400+ 音色 · 推荐）' },
+				{ value: 'azure', label: 'Azure TTS（每月 50 万字符免费 · 支持情感）' },
+				{ value: 'google', label: 'Google Cloud TTS（每月 100 万字符免费）' },
+				{ value: 'openai', label: 'OpenAI 兼容 API（SiliconFlow / OpenAI / Kokoro）' },
+				{ value: 'system', label: '系统本地语音（Windows 瑶瑶 / macOS）' },
+			],
+			initialProvider,
+			null,
+			'am-select radio-input',
+		);
+		const ttsProviderNote = document.createElement('div');
+		ttsProviderNote.id = 'radio-tts-provider-note';
+		ttsProviderNote.className = 'radio-provider-note';
+
+		const ttsVoicePresetSelect = makeSelect(
+			'radio-cfg-tts-voice-preset',
+			[{ value: '', label: '默认' }],
+			'',
+			null,
+			'am-select radio-input',
+		);
+		const ttsVoicePresetField = makeField('音色预设', ttsVoicePresetSelect);
+		const ttsVoiceInput = makeRadioInput('radio-cfg-tts-voice', '留空自动', cfg.ttsVoice);
+		const ttsVoiceField = makeField('Voice ID', ttsVoiceInput);
+		const ttsBaseUrlInput = makeRadioInput(
+			'radio-cfg-tts-base-url',
+			'https://api.siliconflow.cn/v1',
+			cfg.ttsBaseUrl,
+		);
+		const ttsBaseUrlField = makeField('Base URL', ttsBaseUrlInput);
+		const ttsModelInput = makeRadioInput('radio-cfg-tts-model', 'tts-1', cfg.ttsModel);
+		const ttsModelField = makeField('Model', ttsModelInput);
+		const ttsRegionInput = makeRadioInput(
+			'radio-cfg-tts-region',
+			'eastasia / eastus / japaneast',
+			cfg.ttsRegion || 'eastasia',
+		);
+		const ttsRegionField = makeField('Azure 区域 (Region)', ttsRegionInput);
+		const ttsStyleSelect = makeSelect(
+			'radio-cfg-tts-style',
+			[
+				{ value: '', label: '默认自然' },
+				{ value: 'chat', label: '聊天对话' },
+				{ value: 'newscast', label: '新闻播报' },
+				{ value: 'cheerful', label: '轻快愉悦' },
+				{ value: 'gentle', label: '温柔舒缓' },
+				{ value: 'calm', label: '沉稳冷静' },
+				{ value: 'affectionate', label: '亲切温暖' },
+			],
+			cfg.ttsStyle || '',
+			null,
+			'am-select radio-input',
+		);
+		const ttsStyleField = makeField('情感风格', ttsStyleSelect);
+		const ttsKeyInput = makeRadioInput(
+			'radio-cfg-tts-key',
+			cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '留空复用大模型 Key / 用系统语音',
+			'',
+			'password',
+		);
+		const ttsKeyField = makeField('API Key', ttsKeyInput);
+		const ttsKeyLabel = ttsKeyField.querySelector('.radio-field-label');
+		const ttsBaseUrlLabel = ttsBaseUrlField.querySelector('.radio-field-label');
+		bindDirtyInput(ttsVoiceInput);
+		bindDirtyInput(ttsBaseUrlInput);
+		bindDirtyInput(ttsModelInput);
+		bindDirtyInput(ttsRegionInput);
+		bindDirtyInput(ttsKeyInput);
+
+		const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
+		const speedWrap = document.createElement('div');
+		speedWrap.className = 'radio-range-row';
+		const speedInput = document.createElement('input');
+		speedInput.id = 'radio-cfg-tts-speed';
+		speedInput.className = 'radio-range';
+		speedInput.type = 'range';
+		speedInput.min = '0.85';
+		speedInput.max = '1.25';
+		speedInput.step = '0.05';
+		speedInput.value = String(speed);
+		speedInput.setAttribute('aria-label', '主播语速');
+		const speedValue = document.createElement('span');
+		speedValue.className = 'radio-range-value';
+		const formatSpeed = (v) => `${Number(v).toFixed(2)}x`;
+		speedValue.textContent = formatSpeed(speed);
+		speedInput.addEventListener('input', () => {
+			speedValue.textContent = formatSpeed(speedInput.value);
+		});
+		speedInput.addEventListener('change', () => {
+			const value = Number(speedInput.value) || 1;
+			speedValue.textContent = formatSpeed(value);
+			if (settings && settings.radio) {
+				settings.radio.ttsSpeed = value;
+			}
+			send({ type: 'setRadioConfig', patch: { ttsSpeed: value } });
+			showToast(`语速已设为 ${formatSpeed(value)}`);
+		});
+		speedWrap.append(speedInput, speedValue);
+		const speedField = makeField('语速', speedWrap);
+
+		const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
+		const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0.2, rawVolume)) : 1;
+		const volumeWrap = document.createElement('div');
+		volumeWrap.className = 'radio-range-row';
+		const voiceVolumeInput = document.createElement('input');
+		voiceVolumeInput.id = 'radio-cfg-voice-volume';
+		voiceVolumeInput.className = 'radio-range';
+		voiceVolumeInput.type = 'range';
+		voiceVolumeInput.min = '0.2';
+		voiceVolumeInput.max = '1';
+		voiceVolumeInput.step = '0.05';
+		voiceVolumeInput.value = String(voiceVolume);
+		voiceVolumeInput.setAttribute('aria-label', '主播音量');
+		const voiceVolumeValue = document.createElement('span');
+		voiceVolumeValue.className = 'radio-range-value';
+		const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;
+		voiceVolumeValue.textContent = formatVolume(voiceVolume);
+		voiceVolumeInput.addEventListener('input', () => {
+			voiceVolumeValue.textContent = formatVolume(voiceVolumeInput.value);
+		});
+		voiceVolumeInput.addEventListener('change', () => {
+			const value = Number(voiceVolumeInput.value) || 1;
+			voiceVolumeValue.textContent = formatVolume(value);
+			if (settings && settings.radio) {
+				settings.radio.voiceVolume = value;
+			}
+			send({ type: 'setRadioConfig', patch: { voiceVolume: value } });
+			showToast(`主播音量已设为 ${formatVolume(value)}`);
+		});
+		volumeWrap.append(voiceVolumeInput, voiceVolumeValue);
+		const volumeField = makeField('主播音量', volumeWrap);
+
+		let activeProvider = initialProvider;
+		const providerFields = {
+			baseUrl: ttsBaseUrlField,
+			model: ttsModelField,
+			region: ttsRegionField,
+			style: ttsStyleField,
+			key: ttsKeyField,
+			voicePreset: ttsVoicePresetField,
+			voice: ttsVoiceField,
+		};
+		const providerVisibility = {
+			edge: { baseUrl: false, model: false, region: false, style: false, key: false },
+			azure: { baseUrl: true, model: false, region: true, style: true, key: true },
+			google: { baseUrl: true, model: false, region: false, style: false, key: true },
+			openai: { baseUrl: true, model: true, region: false, style: false, key: true },
+			system: { baseUrl: false, model: false, region: false, style: false, key: false },
+		};
+		const setFieldVisible = (wrap, visible) => {
+			if (!wrap) {
+				return;
+			}
+			wrap.hidden = !visible;
+			wrap.classList.toggle('hidden', !visible);
+		};
+		const providerPresets = (provider) => RADIO_VOICE_PRESETS[provider] || RADIO_VOICE_PRESETS.edge;
+		const defaultVoiceForProvider = (provider) => {
+			const presets = providerPresets(provider);
+			return presets.length ? presets[0].value : '';
+		};
+		const rebuildVoicePresetOptions = (provider) => {
+			if (ttsVoicePresetSelect.dataset.provider === provider) {
+				return;
+			}
+			const fragment = document.createDocumentFragment();
+			for (const option of providerPresets(provider)) {
+				const opt = document.createElement('option');
+				opt.value = option.value;
+				opt.textContent = option.label;
+				fragment.appendChild(opt);
+			}
+			ttsVoicePresetSelect.replaceChildren(fragment);
+			ttsVoicePresetSelect.dataset.provider = provider;
+		};
+		const syncVoicePresetSelection = (provider, voiceValue) => {
+			rebuildVoicePresetOptions(provider);
+			const current = voiceValue == null ? '' : String(voiceValue).trim();
+			const matched = providerPresets(provider).some((opt) => opt.value === current);
+			ttsVoicePresetSelect.value = matched ? current : '__custom__';
+		};
+		const applyProviderUi = (provider, switchVoice) => {
+			const nextProvider = RADIO_TTS_PROVIDER_VALUES.includes(provider) ? provider : 'edge';
+			const previousProvider = activeProvider;
+			if (switchVoice && previousProvider !== nextProvider) {
+				const currentVoice = ttsVoiceInput.value.trim();
+				const previousPresets = providerPresets(previousProvider).map((opt) => opt.value);
+				const nextPresets = providerPresets(nextProvider).map((opt) => opt.value);
+				if (
+					!currentVoice ||
+					(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice))
+				) {
+					ttsVoiceInput.value = defaultVoiceForProvider(nextProvider);
+				}
+			}
+			activeProvider = nextProvider;
+			ttsProviderNote.textContent = RADIO_TTS_PROVIDER_NOTES[nextProvider] || RADIO_TTS_PROVIDER_NOTES.edge;
+			const visible = providerVisibility[nextProvider] || providerVisibility.edge;
+			for (const [key, wrap] of Object.entries(providerFields)) {
+				setFieldVisible(wrap, visible[key] !== false);
+			}
+			const savedKeyPlaceholder = cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '';
+			if (nextProvider === 'azure') {
+				if (ttsBaseUrlLabel) {
+					ttsBaseUrlLabel.textContent = '自定义 Endpoint（可选）';
+				}
+				ttsBaseUrlInput.placeholder = '留空使用区域默认 Endpoint，也可填自定义地址';
+				if (ttsKeyLabel) {
+					ttsKeyLabel.textContent = 'Azure Subscription Key';
+				}
+				ttsKeyInput.placeholder = savedKeyPlaceholder || 'Azure 门户获取的 Subscription Key';
+				ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
+			} else if (nextProvider === 'google') {
+				if (ttsBaseUrlLabel) {
+					ttsBaseUrlLabel.textContent = '自定义代理 / Endpoint（可选）';
+				}
+				ttsBaseUrlInput.placeholder = '留空直连 googleapis，或填海外反代 URL';
+				if (ttsKeyLabel) {
+					ttsKeyLabel.textContent = 'Google Cloud API Key';
+				}
+				ttsKeyInput.placeholder = savedKeyPlaceholder || 'Google Cloud Text-to-Speech API Key';
+				ttsVoiceInput.placeholder = 'cmn-CN-Wavenet-A 等，或自定义 ID';
+			} else if (nextProvider === 'openai') {
+				if (ttsBaseUrlLabel) {
+					ttsBaseUrlLabel.textContent = 'Base URL';
+				}
+				ttsBaseUrlInput.placeholder = 'https://api.siliconflow.cn/v1';
+				if (ttsKeyLabel) {
+					ttsKeyLabel.textContent = 'API Key';
+				}
+				ttsKeyInput.placeholder = savedKeyPlaceholder || '留空复用大模型 Key';
+				ttsVoiceInput.placeholder = 'alloy / nova / 自定义音色名';
+			} else if (nextProvider === 'system') {
+				ttsVoiceInput.placeholder = '留空自动选择最佳中文系统音色';
+			} else {
+				ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
+			}
+			syncVoicePresetSelection(nextProvider, ttsVoiceInput.value);
+		};
+		if (!ttsVoiceInput.value.trim()) {
+			ttsVoiceInput.value = defaultVoiceForProvider(initialProvider);
+		}
+		applyProviderUi(initialProvider, false);
+
+		ttsProviderSelect.addEventListener('change', () => {
+			applyProviderUi(ttsProviderSelect.value, true);
+			if (settings && settings.radio) {
+				settings.radio.ttsProvider = ttsProviderSelect.value;
+			}
+			send({
+				type: 'setRadioConfig',
+				patch: { ttsProvider: ttsProviderSelect.value, ttsVoice: ttsVoiceInput.value.trim() },
+			});
+			syncSettingsLiveUi();
+			showToast('已切换语音引擎');
+		});
+		ttsVoicePresetSelect.addEventListener('change', () => {
+			const preset = ttsVoicePresetSelect.value;
+			if (preset === '__custom__') {
+				ttsVoiceInput.focus();
+				return;
+			}
+			ttsVoiceInput.value = preset;
+			if (settings && settings.radio) {
+				settings.radio.ttsVoice = preset;
+			}
+			send({ type: 'setRadioConfig', patch: { ttsVoice: preset } });
+			showToast('音色已更新');
+		});
+		ttsVoiceInput.addEventListener('input', () => {
+			syncVoicePresetSelection(activeProvider, ttsVoiceInput.value);
+		});
+		ttsStyleSelect.addEventListener('change', () => {
+			if (settings && settings.radio) {
+				settings.radio.ttsStyle = ttsStyleSelect.value;
+			}
+			send({ type: 'setRadioConfig', patch: { ttsStyle: ttsStyleSelect.value } });
+			showToast('情感风格已更新');
+		});
+
+		const ttsGroup = makeGroup('主播语音 TTS');
+		ttsGroup.card.appendChild(
+			makeItem({
+				label: '语音引擎',
+				hint: '选择主播播报的声音来源，切换后立即生效',
+				control: ttsProviderSelect,
+			}),
+		);
+		ttsGroup.card.appendChild(ttsProviderNote);
+		const ttsGrid = document.createElement('div');
+		ttsGrid.className = 'radio-form-grid';
+		ttsGrid.append(
+			ttsVoicePresetField,
+			ttsVoiceField,
+			ttsRegionField,
+			ttsStyleField,
+			ttsBaseUrlField,
+			ttsModelField,
+			ttsKeyField,
+			speedField,
+			volumeField,
+		);
+		if (cfg.hasTtsApiKey) {
+			const clearTtsBtn = makeButton('清空语音 Key', {
+				danger: true,
+				onClick: () => {
+					send({ type: 'setRadioConfig', patch: { ttsApiKey: '' } });
+					if (settings && settings.radio) {
+						settings.radio.hasTtsApiKey = false;
+					}
+					clearTtsBtn.hidden = true;
+					ttsKeyInput.placeholder = '留空复用大模型 Key / 用系统语音';
+					showToast('已清空语音 API Key');
+				},
+			});
+			clearTtsBtn.classList.add('settings-inline-btn');
+			ttsKeyField.appendChild(clearTtsBtn);
+		}
+		ttsGroup.card.appendChild(ttsGrid);
+		host.appendChild(ttsGroup.root);
+
+		// Group 3: collapsible LLM API card
+		const llmDetails = document.createElement('details');
+		llmDetails.className = 'settings-collapsible';
+		llmDetails.open = !!(radioLlmDetailsOpen || cfg.hasLlmApiKey || cfg.llmBaseUrl);
+		llmDetails.addEventListener('toggle', () => {
+			radioLlmDetailsOpen = llmDetails.open;
+		});
+		const llmSummary = document.createElement('summary');
+		llmSummary.className = 'settings-collapsible-summary';
+		const llmSummaryMain = document.createElement('span');
+		llmSummaryMain.className = 'settings-collapsible-main';
+		const llmSummaryTitle = document.createElement('span');
+		llmSummaryTitle.className = 'settings-collapsible-title';
+		llmSummaryTitle.textContent = '大模型文案 API（可选）';
+		const llmSummaryDesc = document.createElement('span');
+		llmSummaryDesc.className = 'settings-collapsible-desc';
+		llmSummaryDesc.textContent = '自定义 OpenAI 兼容接口生成更自然的个性化电台脚本';
+		llmSummaryMain.append(llmSummaryTitle, llmSummaryDesc);
+		const llmStatusPill = document.createElement('span');
+		if (cfg.hasLlmApiKey) {
+			llmStatusPill.className = 'settings-pill is-ok';
+			llmStatusPill.textContent = `已配置 · ${cfg.llmModel || 'LLM'}`;
+		} else {
+			llmStatusPill.className = 'settings-pill';
+			llmStatusPill.textContent = '使用内置模板';
+		}
+		const llmChevron = document.createElement('span');
+		llmChevron.className = 'settings-collapsible-chevron';
+		llmChevron.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+		llmSummary.append(llmSummaryMain, llmStatusPill, llmChevron);
+		llmDetails.appendChild(llmSummary);
+
+		const llmBody = document.createElement('div');
+		llmBody.className = 'settings-collapsible-body';
+		const llmBaseUrlInput = makeRadioInput(
+			'radio-cfg-llm-base-url',
+			'https://api.deepseek.com/v1',
+			cfg.llmBaseUrl,
+		);
+		const llmModelInput = makeRadioInput('radio-cfg-llm-model', 'deepseek-chat', cfg.llmModel);
+		const llmKeyInput = makeRadioInput(
+			'radio-cfg-llm-key',
+			cfg.hasLlmApiKey ? '已配置（留空保持不变）' : '留空使用内置电台模板文案',
+			'',
+			'password',
+		);
+		bindDirtyInput(llmBaseUrlInput);
+		bindDirtyInput(llmModelInput);
+		bindDirtyInput(llmKeyInput);
+		const llmGrid = document.createElement('div');
+		llmGrid.className = 'radio-form-grid';
+		llmGrid.append(
+			makeField('Base URL', llmBaseUrlInput),
+			makeField('Model', llmModelInput),
+			makeField('API Key', llmKeyInput),
+		);
+		llmBody.appendChild(llmGrid);
+		const llmFoot = document.createElement('div');
+		llmFoot.className = 'settings-collapsible-foot';
+		const llmNote = document.createElement('span');
+		llmNote.className = 'settings-inline-note';
+		llmNote.textContent = 'API Key 仅保存在本机设置中，留空不会覆盖已保存的 Key';
+		llmFoot.appendChild(llmNote);
+		if (cfg.hasLlmApiKey) {
+			const clearLlmBtn = makeButton('清空大模型 Key', {
+				danger: true,
+				onClick: () => {
+					send({ type: 'setRadioConfig', patch: { llmApiKey: '' } });
+					if (settings && settings.radio) {
+						settings.radio.hasLlmApiKey = false;
+					}
+					clearLlmBtn.hidden = true;
+					llmStatusPill.className = 'settings-pill';
+					llmStatusPill.textContent = '使用内置模板';
+					showToast('已清空大模型 API Key');
+				},
+			});
+			clearLlmBtn.classList.add('settings-inline-btn');
+			llmFoot.appendChild(clearLlmBtn);
+		}
+		llmBody.appendChild(llmFoot);
+		llmDetails.appendChild(llmBody);
+		host.appendChild(llmDetails);
+
+		// Test broadcast atomically saves any pending unsaved text/key patch before speaking
+		testBtn.addEventListener('click', () => {
+			testBtn.blur();
+			const patch = collectDirtyTextPatch();
+			if (radioDirty) {
+				radioDirty = false;
+				updateDirtyBar();
+				applyLocalRadioPatch(patch);
+				send({ type: 'testRadioBroadcast', patch });
+				showToast('已保存并开始试听主播播报');
+			} else {
+				send({ type: 'testRadioBroadcast' });
+			}
+		});
+
+		// Floating Liquid Glass unsaved bar
+		dirtyBar = document.createElement('div');
+		dirtyBar.className = 'settings-dirty-bar';
+		dirtyBar.hidden = !radioDirty;
+		const dirtyDot = document.createElement('span');
+		dirtyDot.className = 'settings-dirty-dot';
+		const dirtyText = document.createElement('span');
+		dirtyText.className = 'settings-dirty-text';
+		dirtyText.textContent = '有未保存的文本或密钥改动';
+		const discardBtn = document.createElement('button');
+		discardBtn.type = 'button';
+		discardBtn.className = 'settings-dirty-discard';
+		discardBtn.textContent = '放弃';
+		discardBtn.addEventListener('click', revertRadioChanges);
+		const saveBtn = document.createElement('button');
+		saveBtn.id = 'radio-save-btn';
+		saveBtn.type = 'button';
+		saveBtn.className = 'radio-primary-btn settings-dirty-save';
+		saveBtn.textContent = '保存更改';
+		saveBtn.addEventListener('click', () => {
+			saveBtn.blur();
+			saveRadioChanges();
+		});
+		dirtyBar.append(dirtyDot, dirtyText, discardBtn, saveBtn);
+		host.appendChild(dirtyBar);
+		updateDirtyBar();
+	};
+
+	const renderAdvancedTab = (host) => {
+		const cache = settings && settings.cache;
+		const cacheGroup = makeGroup('存储与缓存');
+		const cacheBlock = document.createElement('div');
+		cacheBlock.className = 'settings-block';
+		const cacheRow = document.createElement('div');
+		cacheRow.className = 'settings-block-row';
+		if (cache) {
+			const metrics = document.createElement('div');
+			metrics.className = 'settings-metrics';
+			for (const [label, value] of [
+				['歌词', cache.lyrics],
+				['曲目表', cache.tracks],
+				['封面', cache.covers],
+			]) {
+				const chip = document.createElement('span');
+				chip.className = 'settings-metric-chip';
+				const l = document.createElement('span');
+				l.textContent = label;
+				const v = document.createElement('strong');
+				v.textContent = String(value ?? 0);
+				chip.append(l, v);
+				metrics.appendChild(chip);
+			}
+			const sizePill = document.createElement('span');
+			sizePill.className = 'settings-mono-pill';
+			sizePill.textContent = `${Math.round((cache.bytes || 0) / 1024)} KB`;
+			cacheRow.append(metrics, sizePill);
+		} else {
+			const none = document.createElement('div');
+			none.className = 'settings-item-hint';
+			none.textContent = '缓存尚未初始化';
+			cacheRow.appendChild(none);
+		}
+		cacheRow.appendChild(makeButton('清空缓存', { danger: true, onClick: () => send({ type: 'clearCache' }) }));
+		cacheBlock.appendChild(cacheRow);
+		cacheGroup.card.appendChild(cacheBlock);
+		host.appendChild(cacheGroup.root);
+
+		const failures = (settings && settings.failures) || [];
+		const diagGroup = makeGroup('诊断与开发');
+		const diagPill = document.createElement('span');
+		diagPill.className = 'settings-pill ' + (failures.length ? 'is-danger' : 'is-ok');
+		diagPill.textContent = failures.length ? `${failures.length} 条错误` : '正常 · 0 条错误';
+		const lastFailure = failures.length ? failures[failures.length - 1] : null;
+		diagGroup.card.appendChild(
+			makeItem({
+				label: '运行诊断',
+				hint: lastFailure
+					? `最近一次失败：${lastFailure.scope} · ${lastFailure.message}`
+					: '暂无记录的错误',
+				badge: diagPill,
+				control: makeButton('打开诊断日志', { onClick: () => send({ type: 'showDiagnostics' }) }),
+			}),
+		);
+
+		const portPill = document.createElement('span');
+		portPill.className = 'settings-mono-pill';
+		portPill.textContent = String(settings?.debugPort ?? '');
+		diagGroup.card.appendChild(
+			makeItem({
+				label: '内部调试端口',
+				hint: '浏览器引擎内部通信端口，修改后需重载窗口',
+				badge: portPill,
+				control: makeButton('打开 VS Code 设置', { onClick: () => send({ type: 'openSettings' }) }),
+			}),
+		);
+		host.appendChild(diagGroup.root);
+	};
+
+	if (settingsTab === 'appearance') {
+		renderAppearanceTab(panel);
+	} else if (settingsTab === 'radio') {
+		renderRadioTab(panel);
+	} else if (settingsTab === 'advanced') {
+		renderAdvancedTab(panel);
 	} else {
-		row('播放引擎', engineHint, escapeHtml(settings?.origin ?? ''), []);
+		renderGeneralTab(panel);
 	}
-	row('地区', '必须与账号一致，否则仅能试听', escapeHtml(settings?.storefront ?? ''), []);
-	const isEnMeta = !settings || settings.metadataLanguage !== 'storefront';
-	row('元数据语言', '歌名、艺人、专辑的显示语言（歌词始终保持原语言）', '', [], {
-		value: isEnMeta ? 'en-US' : 'storefront',
-		options: [
-			{ value: 'en-US', label: '英文 (en-US)' },
-			{ value: 'storefront', label: '跟随地区' },
-		],
-		onChange: (value) => send({ type: 'setMetadataLanguage', value }),
-	});
-	row('状态栏', '在右下角显示当前曲目', '', [], {
-		value: settings?.showStatusBar === false ? 'hide' : 'show',
-		options: [
-			{ value: 'show', label: '显示' },
-			{ value: 'hide', label: '隐藏' },
-		],
-		onChange: (value) => send({ type: 'setStatusBar', value: value === 'show' }),
-	});
-	row('专辑视图', '网格、Cover Flow 3D、实体唱片或磁带', '', [], {
-		value: effectiveAlbumView(),
-		options: [
-			{ value: 'grid', label: '网格' },
-			{ value: 'coverflow', label: 'Cover Flow' },
-			{ value: 'shelf', label: '实体唱片' },
-			{ value: 'tape', label: '磁带' },
-		],
-		onChange: (value) => {
-			albumViewOverride = value;
-			saveUiState(true);
-			send({ type: 'setAlbumView', value });
-		},
-	});
-	row('播放界面样式', '全屏正在播放页的封面展示方式', '', [], {
-		value: effectiveNowStyle(),
-		options: [
-			{ value: 'cover', label: '经典封面' },
-			{ value: 'cd', label: 'CD 旋转' },
-			{ value: 'tape', label: '磁带' },
-		],
-		onChange: (value) => {
-			nowStyleOverride = value;
-			applyNowStyle();
-			saveUiState(true);
-			send({ type: 'setNowPlayingStyle', value });
-		},
-	});
-
-	const counts2 = settings && settings.cache;
-	if (counts2) {
-		const kb = Math.round(counts2.bytes / 1024);
-		row('本地缓存', `歌词 ${counts2.lyrics} · 曲目表 ${counts2.tracks} · 封面 ${counts2.covers}`, `${kb} KB`, [
-			{ text: '清空', onClick: () => send({ type: 'clearCache' }) },
-		]);
-	}
-
-	const failures = settings && settings.failures ? settings.failures : [];
-	row(
-		'诊断',
-		failures.length
-			? `最近一次失败：${failures[failures.length - 1].scope} · ${failures[failures.length - 1].message}`
-			: '暂无记录的错误',
-		failures.length ? `${failures.length} 条` : '0 条',
-		[{ text: '打开日志', onClick: () => send({ type: 'showDiagnostics' }) }],
-	);
-
-	row('调试端口', '内部使用，修改后需重载窗口', String(settings?.debugPort ?? ''), [
-		{ text: '打开设置', onClick: () => send({ type: 'openSettings' }) },
-	]);
-
-	wrapper.appendChild(buildRadioSettingsSection());
 
 	content.replaceChildren(wrapper);
 }
@@ -7013,445 +8120,6 @@ const RADIO_VOICE_PRESETS = {
 	],
 };
 
-function buildRadioSettingsSection() {
-	const cfg = (settings && settings.radio) || {};
-	const card = document.createElement('section');
-	card.className = 'radio-settings-card';
-
-	const head = document.createElement('div');
-	head.className = 'radio-settings-head';
-	head.innerHTML =
-		'<span class="radio-settings-title"><svg class="radio-settings-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-radio"/></svg>AI 电台主播</span>' +
-		'<span class="radio-settings-sub">Apple Music 1 风格 AI 电台：每日开播、时段问候、歌单导听与曲目简介，支持全部播放引擎</span>';
-	card.appendChild(head);
-
-	const group = (title) => {
-		const elGroup = document.createElement('div');
-		elGroup.className = 'radio-settings-group';
-		const groupTitle = document.createElement('div');
-		groupTitle.className = 'radio-settings-group-title';
-		groupTitle.textContent = title;
-		elGroup.appendChild(groupTitle);
-		const grid = document.createElement('div');
-		grid.className = 'radio-form-grid';
-		elGroup.appendChild(grid);
-		card.appendChild(elGroup);
-		return grid;
-	};
-
-	const field = (grid, label, control) => {
-		const wrap = document.createElement('label');
-		wrap.className = 'radio-field';
-		const lbl = document.createElement('span');
-		lbl.className = 'radio-field-label';
-		lbl.textContent = label;
-		wrap.appendChild(lbl);
-		wrap.appendChild(control);
-		grid.appendChild(wrap);
-		return wrap;
-	};
-
-	const input = (id, placeholder, value, type = 'text') => {
-		const control = document.createElement('input');
-		control.id = id;
-		control.className = 'radio-input';
-		control.type = type;
-		control.placeholder = placeholder || '';
-		control.value = value == null ? '' : String(value);
-		control.autocomplete = 'off';
-		control.spellcheck = false;
-		return control;
-	};
-
-	const select = (id, options, value) => {
-		const control = document.createElement('select');
-		control.id = id;
-		control.className = 'am-select radio-input';
-		for (const option of options) {
-			const opt = document.createElement('option');
-			opt.value = option.value;
-			opt.textContent = option.label;
-			control.appendChild(opt);
-		}
-		control.value = options.some((o) => o.value === value) ? value : options[0].value;
-		return control;
-	};
-
-	const grid1 = group('开播与试听');
-	const enabledSelect = select(
-		'radio-cfg-enabled',
-		[
-			{ value: 'on', label: '开启' },
-			{ value: 'off', label: '关闭' },
-		],
-		cfg.enabled ? 'on' : 'off',
-	);
-	field(grid1, 'AI 电台模式', enabledSelect);
-	const testWrap = document.createElement('div');
-	testWrap.className = 'radio-field';
-	const testLabel = document.createElement('span');
-	testLabel.className = 'radio-field-label';
-	testLabel.textContent = '试听';
-	const testBtn = document.createElement('button');
-	testBtn.id = 'radio-test-btn';
-	testBtn.type = 'button';
-	testBtn.className = 'radio-secondary-btn';
-	testBtn.textContent = '试听主播播报';
-	testBtn.addEventListener('click', () => send({ type: 'testRadioBroadcast' }));
-	testWrap.appendChild(testLabel);
-	testWrap.appendChild(testBtn);
-	grid1.appendChild(testWrap);
-	const transitionSelect = select(
-		'radio-cfg-transition',
-		[
-			{ value: 'serial', label: '串行播报 + 淡出淡入' },
-			{ value: 'ducking', label: '电台压低垫乐 (Ducking)' },
-		],
-		cfg.transitionStyle === 'ducking' ? 'ducking' : 'serial',
-	);
-	field(grid1, '淡入淡出过渡风格', transitionSelect);
-
-	const grid2 = group('电台与主播');
-	const stationInput = input('radio-cfg-station', 'Code FM 音乐电台', cfg.stationName);
-	const hostInput = input('radio-cfg-host', '林溪', cfg.hostName);
-	const cityInput = input('radio-cfg-city', '天气城市（留空自动定位）', cfg.city);
-	const newsSelect = select(
-		'radio-cfg-news',
-		[
-			{ value: 'true', label: '开启' },
-			{ value: 'false', label: '关闭' },
-		],
-		cfg.includeNews === false ? 'false' : 'true',
-	);
-	field(grid2, '电台名称', stationInput);
-	field(grid2, '主播昵称', hostInput);
-	field(grid2, '天气城市（留空自动定位）', cityInput);
-	field(grid2, '每日首次播报新闻简报', newsSelect);
-
-	const grid3 = group('大模型 API（可选）');
-	const llmBaseUrlInput = input('radio-cfg-llm-base-url', 'https://api.deepseek.com/v1', cfg.llmBaseUrl);
-	const llmModelInput = input('radio-cfg-llm-model', 'deepseek-chat', cfg.llmModel);
-	const llmKeyInput = input(
-		'radio-cfg-llm-key',
-		cfg.hasLlmApiKey ? '已配置（留空保持不变）' : '留空使用内置电台模板文案',
-		'',
-		'password',
-	);
-	field(grid3, 'Base URL', llmBaseUrlInput);
-	field(grid3, 'Model', llmModelInput);
-	field(grid3, 'API Key', llmKeyInput);
-
-	const grid4 = group('主播语音 TTS');
-	const group4 = grid4.parentElement;
-	const ttsProviderNote = document.createElement('div');
-	ttsProviderNote.id = 'radio-tts-provider-note';
-	ttsProviderNote.className = 'radio-provider-note';
-	if (group4) {
-		group4.insertBefore(ttsProviderNote, grid4);
-	}
-	const initialProvider = RADIO_TTS_PROVIDER_VALUES.includes(cfg.ttsProvider) ? cfg.ttsProvider : 'edge';
-	const ttsProviderSelect = select(
-		'radio-cfg-tts-provider',
-		[
-			{ value: 'edge', label: 'Edge TTS（免费 · 400+ 音色 · 推荐）' },
-			{ value: 'azure', label: 'Azure TTS（每月 50 万字符免费 · 支持情感）' },
-			{ value: 'google', label: 'Google Cloud TTS（每月 100 万字符免费）' },
-			{ value: 'openai', label: 'OpenAI 兼容 API（SiliconFlow / OpenAI / Kokoro）' },
-			{ value: 'system', label: '系统本地语音（Windows 瑶瑶 / macOS）' },
-		],
-		initialProvider,
-	);
-	field(grid4, '语音引擎', ttsProviderSelect);
-	const ttsVoicePresetSelect = document.createElement('select');
-	ttsVoicePresetSelect.id = 'radio-cfg-tts-voice-preset';
-	ttsVoicePresetSelect.className = 'am-select radio-input';
-	const ttsVoicePresetField = field(grid4, '音色预设', ttsVoicePresetSelect);
-	const ttsVoiceInput = input('radio-cfg-tts-voice', '留空自动', cfg.ttsVoice);
-	const ttsVoiceField = field(grid4, 'Voice ID', ttsVoiceInput);
-	const ttsBaseUrlInput = input(
-		'radio-cfg-tts-base-url',
-		'https://api.siliconflow.cn/v1',
-		cfg.ttsBaseUrl,
-	);
-	const ttsBaseUrlField = field(grid4, 'Base URL', ttsBaseUrlInput);
-	const ttsModelInput = input('radio-cfg-tts-model', 'tts-1', cfg.ttsModel);
-	const ttsModelField = field(grid4, 'Model', ttsModelInput);
-	const ttsRegionInput = input(
-		'radio-cfg-tts-region',
-		'eastasia / eastus / japaneast',
-		cfg.ttsRegion || 'eastasia',
-	);
-	const ttsRegionField = field(grid4, 'Azure 区域 (Region)', ttsRegionInput);
-	const ttsStyleSelect = select(
-		'radio-cfg-tts-style',
-		[
-			{ value: '', label: '默认自然' },
-			{ value: 'chat', label: '聊天对话' },
-			{ value: 'newscast', label: '新闻播报' },
-			{ value: 'cheerful', label: '轻快愉悦' },
-			{ value: 'gentle', label: '温柔舒缓' },
-			{ value: 'calm', label: '沉稳冷静' },
-			{ value: 'affectionate', label: '亲切温暖' },
-		],
-		cfg.ttsStyle || '',
-	);
-	const ttsStyleField = field(grid4, '情感风格', ttsStyleSelect);
-	const ttsKeyInput = input(
-		'radio-cfg-tts-key',
-		cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '留空复用大模型 Key / 用系统语音',
-		'',
-		'password',
-	);
-	const ttsKeyField = field(grid4, 'API Key', ttsKeyInput);
-	const ttsKeyLabel = ttsKeyField.querySelector('.radio-field-label');
-	const ttsBaseUrlLabel = ttsBaseUrlField.querySelector('.radio-field-label');
-	const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
-	const speedWrap = document.createElement('div');
-	speedWrap.className = 'radio-range-row';
-	const speedInput = document.createElement('input');
-	speedInput.id = 'radio-cfg-tts-speed';
-	speedInput.className = 'radio-range';
-	speedInput.type = 'range';
-	speedInput.min = '0.85';
-	speedInput.max = '1.25';
-	speedInput.step = '0.05';
-	speedInput.value = String(speed);
-	speedInput.setAttribute('aria-label', '主播语速');
-	const speedValue = document.createElement('span');
-	speedValue.className = 'radio-range-value';
-	const formatSpeed = (v) => `${Number(v).toFixed(2)}x`;
-	speedValue.textContent = formatSpeed(speed);
-	speedInput.addEventListener('input', () => {
-		speedValue.textContent = formatSpeed(speedInput.value);
-	});
-	speedWrap.appendChild(speedInput);
-	speedWrap.appendChild(speedValue);
-	const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
-	const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0.2, rawVolume)) : 1;
-	const volumeWrap = document.createElement('div');
-	volumeWrap.className = 'radio-range-row';
-	const voiceVolumeInput = document.createElement('input');
-	voiceVolumeInput.id = 'radio-cfg-voice-volume';
-	voiceVolumeInput.className = 'radio-range';
-	voiceVolumeInput.type = 'range';
-	voiceVolumeInput.min = '0.2';
-	voiceVolumeInput.max = '1';
-	voiceVolumeInput.step = '0.05';
-	voiceVolumeInput.value = String(voiceVolume);
-	voiceVolumeInput.setAttribute('aria-label', '主播音量');
-	const voiceVolumeValue = document.createElement('span');
-	voiceVolumeValue.className = 'radio-range-value';
-	const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;
-	voiceVolumeValue.textContent = formatVolume(voiceVolume);
-	voiceVolumeInput.addEventListener('input', () => {
-		voiceVolumeValue.textContent = formatVolume(voiceVolumeInput.value);
-	});
-	volumeWrap.appendChild(voiceVolumeInput);
-	volumeWrap.appendChild(voiceVolumeValue);
-	field(grid4, '语速', speedWrap);
-	field(grid4, '主播音量', volumeWrap);
-
-	let activeProvider = initialProvider;
-	const providerFields = {
-		baseUrl: ttsBaseUrlField,
-		model: ttsModelField,
-		region: ttsRegionField,
-		style: ttsStyleField,
-		key: ttsKeyField,
-		voicePreset: ttsVoicePresetField,
-		voice: ttsVoiceField,
-	};
-	const providerVisibility = {
-		edge: { baseUrl: false, model: false, region: false, style: false, key: false },
-		azure: { baseUrl: true, model: false, region: true, style: true, key: true },
-		google: { baseUrl: true, model: false, region: false, style: false, key: true },
-		openai: { baseUrl: true, model: true, region: false, style: false, key: true },
-		system: { baseUrl: false, model: false, region: false, style: false, key: false },
-	};
-	const setFieldVisible = (wrap, visible) => {
-		if (!wrap) {
-			return;
-		}
-		wrap.hidden = !visible;
-		wrap.classList.toggle('hidden', !visible);
-	};
-	const providerPresets = (provider) => RADIO_VOICE_PRESETS[provider] || RADIO_VOICE_PRESETS.edge;
-	const defaultVoiceForProvider = (provider) => {
-		const presets = providerPresets(provider);
-		return presets.length ? presets[0].value : '';
-	};
-	const rebuildVoicePresetOptions = (provider) => {
-		if (ttsVoicePresetSelect.dataset.provider === provider) {
-			return;
-		}
-		const fragment = document.createDocumentFragment();
-		for (const option of providerPresets(provider)) {
-			const opt = document.createElement('option');
-			opt.value = option.value;
-			opt.textContent = option.label;
-			fragment.appendChild(opt);
-		}
-		ttsVoicePresetSelect.replaceChildren(fragment);
-		ttsVoicePresetSelect.dataset.provider = provider;
-	};
-	const syncVoicePresetSelection = (provider, voiceValue) => {
-		rebuildVoicePresetOptions(provider);
-		const current = voiceValue == null ? '' : String(voiceValue).trim();
-		const matched = providerPresets(provider).some((opt) => opt.value === current);
-		ttsVoicePresetSelect.value = matched ? current : '__custom__';
-	};
-	const applyProviderUi = (provider, switchVoice) => {
-		const nextProvider = RADIO_TTS_PROVIDER_VALUES.includes(provider) ? provider : 'edge';
-		const previousProvider = activeProvider;
-		if (switchVoice && previousProvider !== nextProvider) {
-			const currentVoice = ttsVoiceInput.value.trim();
-			const previousPresets = providerPresets(previousProvider).map((opt) => opt.value);
-			const nextPresets = providerPresets(nextProvider).map((opt) => opt.value);
-			if (
-				!currentVoice ||
-				(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice))
-			) {
-				ttsVoiceInput.value = defaultVoiceForProvider(nextProvider);
-			}
-		}
-		activeProvider = nextProvider;
-		ttsProviderNote.textContent = RADIO_TTS_PROVIDER_NOTES[nextProvider] || RADIO_TTS_PROVIDER_NOTES.edge;
-		const visible = providerVisibility[nextProvider] || providerVisibility.edge;
-		for (const [key, wrap] of Object.entries(providerFields)) {
-			setFieldVisible(wrap, visible[key] !== false);
-		}
-		const savedKeyPlaceholder = cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '';
-		if (nextProvider === 'azure') {
-			if (ttsBaseUrlLabel) {
-				ttsBaseUrlLabel.textContent = '自定义 Endpoint（可选）';
-			}
-			ttsBaseUrlInput.placeholder = '留空使用区域默认 Endpoint，也可填自定义地址';
-			if (ttsKeyLabel) {
-				ttsKeyLabel.textContent = 'Azure Subscription Key';
-			}
-			ttsKeyInput.placeholder = savedKeyPlaceholder || 'Azure 门户获取的 Subscription Key';
-			ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
-		} else if (nextProvider === 'google') {
-			if (ttsBaseUrlLabel) {
-				ttsBaseUrlLabel.textContent = '自定义代理 / Endpoint（可选）';
-			}
-			ttsBaseUrlInput.placeholder = '留空直连 googleapis，或填海外反代 URL';
-			if (ttsKeyLabel) {
-				ttsKeyLabel.textContent = 'Google Cloud API Key';
-			}
-			ttsKeyInput.placeholder = savedKeyPlaceholder || 'Google Cloud Text-to-Speech API Key';
-			ttsVoiceInput.placeholder = 'cmn-CN-Wavenet-A 等，或自定义 ID';
-		} else if (nextProvider === 'openai') {
-			if (ttsBaseUrlLabel) {
-				ttsBaseUrlLabel.textContent = 'Base URL';
-			}
-			ttsBaseUrlInput.placeholder = 'https://api.siliconflow.cn/v1';
-			if (ttsKeyLabel) {
-				ttsKeyLabel.textContent = 'API Key';
-			}
-			ttsKeyInput.placeholder = savedKeyPlaceholder || '留空复用大模型 Key';
-			ttsVoiceInput.placeholder = 'alloy / nova / 自定义音色名';
-		} else if (nextProvider === 'system') {
-			ttsVoiceInput.placeholder = '留空自动选择最佳中文系统音色';
-		} else {
-			ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
-		}
-		syncVoicePresetSelection(nextProvider, ttsVoiceInput.value);
-	};
-	if (!ttsVoiceInput.value.trim()) {
-		ttsVoiceInput.value = defaultVoiceForProvider(initialProvider);
-	}
-	applyProviderUi(initialProvider, false);
-	ttsProviderSelect.addEventListener('change', () => {
-		applyProviderUi(ttsProviderSelect.value, true);
-	});
-	ttsVoicePresetSelect.addEventListener('change', () => {
-		const preset = ttsVoicePresetSelect.value;
-		if (preset === '__custom__') {
-			ttsVoiceInput.focus();
-			return;
-		}
-		ttsVoiceInput.value = preset;
-	});
-	ttsVoiceInput.addEventListener('input', () => {
-		syncVoicePresetSelection(activeProvider, ttsVoiceInput.value);
-	});
-
-	const actions = document.createElement('div');
-	actions.className = 'radio-settings-actions';
-	const saveBtn = document.createElement('button');
-	saveBtn.id = 'radio-save-btn';
-	saveBtn.type = 'button';
-	saveBtn.className = 'radio-primary-btn';
-	saveBtn.textContent = '保存 AI 电台设置';
-	saveBtn.addEventListener('click', () => {
-		saveBtn.blur();
-		const patch = {
-			enabled: enabledSelect.value === 'on',
-			transitionStyle: transitionSelect.value === 'ducking' ? 'ducking' : 'serial',
-			stationName: stationInput.value.trim(),
-			hostName: hostInput.value.trim(),
-			city: cityInput.value.trim(),
-			includeNews: newsSelect.value === 'true',
-			llmBaseUrl: llmBaseUrlInput.value.trim(),
-			llmModel: llmModelInput.value.trim(),
-			ttsProvider: ttsProviderSelect.value,
-			ttsRegion: ttsRegionInput.value.trim(),
-			ttsStyle: ttsStyleSelect.value,
-			ttsBaseUrl: ttsBaseUrlInput.value.trim(),
-			ttsModel: ttsModelInput.value.trim(),
-			ttsVoice: ttsVoiceInput.value.trim(),
-			ttsSpeed: Number(speedInput.value) || 1,
-			voiceVolume: Number(voiceVolumeInput.value) || 1,
-		};
-		const llmKey = llmKeyInput.value.trim();
-		const ttsKey = ttsKeyInput.value.trim();
-		if (llmKey) {
-			patch.llmApiKey = llmKey;
-		}
-		if (ttsKey) {
-			patch.ttsApiKey = ttsKey;
-		}
-		send({ type: 'setRadioConfig', patch });
-		radioState = { ...(radioState || { phase: 'idle' }), enabled: patch.enabled };
-		syncRadioUi();
-		showToast('AI 电台设置已保存');
-	});
-	actions.appendChild(saveBtn);
-	if (cfg.hasLlmApiKey || cfg.hasTtsApiKey) {
-		const clearBtn = document.createElement('button');
-		clearBtn.id = 'radio-clear-keys-btn';
-		clearBtn.type = 'button';
-		clearBtn.className = 'radio-secondary-btn is-danger';
-		clearBtn.textContent = '清空 Key';
-		clearBtn.title = '清除已保存的大模型 / 语音 API Key，改回内置模板文案与系统语音';
-		clearBtn.addEventListener('click', () => {
-			clearBtn.blur();
-			const patch = {};
-			if (cfg.hasLlmApiKey) {
-				patch.llmApiKey = '';
-			}
-			if (cfg.hasTtsApiKey) {
-				patch.ttsApiKey = '';
-			}
-			if (!Object.keys(patch).length) {
-				patch.llmApiKey = '';
-				patch.ttsApiKey = '';
-			}
-			send({ type: 'setRadioConfig', patch });
-			showToast('已清空 API Key');
-		});
-		actions.appendChild(clearBtn);
-	}
-	const hint = document.createElement('span');
-	hint.className = 'radio-settings-hint';
-	hint.textContent = '提示：API Key 仅保存在本机设置中，留空不会覆盖已保存的 Key。';
-	actions.appendChild(hint);
-	card.appendChild(actions);
-
-	return card;
-}
-
 function renderQueue() {
 	el('count').textContent = queue.length ? `${queue.length} 首` : '';
 	scroller().onscroll = null;
@@ -7507,11 +8175,79 @@ function isEditingRadioSettings() {
 	if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
 		return false;
 	}
-	return !!active.closest('.radio-settings-card');
+	return !!active.closest('[data-settings-panel="radio"]');
+}
+
+function radioProviderShortName() {
+	const provider =
+		(settings && settings.radio && settings.radio.ttsProvider) ||
+		(radioState && radioState.provider) ||
+		'edge';
+	return (
+		{
+			edge: 'Edge',
+			azure: 'Azure',
+			google: 'Google',
+			openai: 'OpenAI',
+			system: '系统语音',
+		}[provider] || 'Edge'
+	);
+}
+
+function radioStatusDescriptor(status) {
+	const source = status || { enabled: false, phase: 'idle' };
+	const enabled = !!source.enabled;
+	const phase = source.phase || 'idle';
+	const live = phase === 'speaking' || phase === 'preparing' || phase === 'fading';
+	let label = '已关闭';
+	if (enabled) {
+		label = live ? '播报中 · ON AIR' : `已开启 · ${radioProviderShortName()}`;
+	}
+	return { enabled, live, label };
+}
+
+function syncSettingsLiveUi() {
+	if (page !== 'settings' || detail) {
+		return;
+	}
+	const status = radioStatusDescriptor(radioState);
+	const dot = document.querySelector('.settings-tab-dot');
+	if (dot) {
+		const phase = (radioState && radioState.phase) || 'idle';
+		dot.hidden = !status.enabled;
+		dot.classList.toggle('is-live', phase !== 'idle');
+	}
+	const heroStatus = el('radio-hero-status');
+	if (heroStatus) {
+		heroStatus.textContent = status.label;
+		heroStatus.classList.toggle('is-ok', status.enabled && !status.live);
+		heroStatus.classList.toggle('is-live', status.live);
+	}
+	const master = el('radio-cfg-enabled');
+	if (master) {
+		master.classList.toggle('is-on', status.enabled);
+		master.setAttribute('aria-checked', status.enabled ? 'true' : 'false');
+	}
+	const advancedTab = document.querySelector('.settings-tab[data-settings-tab="advanced"]');
+	if (advancedTab) {
+		const failures = (settings && settings.failures) || [];
+		let badge = advancedTab.querySelector('.settings-tab-badge');
+		if (failures.length > 0) {
+			if (!badge) {
+				badge = document.createElement('span');
+				badge.className = 'settings-tab-badge';
+				advancedTab.appendChild(badge);
+			}
+			badge.textContent = String(failures.length);
+		} else if (badge) {
+			badge.remove();
+		}
+	}
 }
 
 function syncRadioUi() {
 	const status = radioState || { enabled: false, phase: 'idle' };
+	syncSettingsLiveUi();
 	const enabled = !!status.enabled;
 	const phase = status.phase || 'idle';
 	const live = phase === 'speaking' || phase === 'preparing' || phase === 'fading';

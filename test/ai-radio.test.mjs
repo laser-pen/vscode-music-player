@@ -1785,6 +1785,508 @@ describe('Cross-provider voice normalization and TTS settings contract', () => {
 	});
 });
 
+describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI', () => {
+	function readSource(...parts) {
+		return fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+	}
+
+	function sliceBetween(source, startMarker, endMarker, fromIndex = 0) {
+		const start = source.indexOf(startMarker, fromIndex);
+		assert.notEqual(start, -1, `missing marker: ${startMarker}`);
+		const end = source.indexOf(endMarker, start + startMarker.length);
+		assert.notEqual(end, -1, `missing end marker: ${endMarker}`);
+		return source.slice(start, end);
+	}
+
+	it('src/extension.ts extracts applyRadioConfigPatch and awaits message.patch before testBroadcast()', () => {
+		const source = readSource('src', 'extension.ts');
+		assert.match(
+			source,
+			/^async function applyRadioConfigPatch\(patch: RadioConfigPatch\): Promise<void> \{/m,
+			'extension.ts must expose a top-level async applyRadioConfigPatch helper',
+		);
+
+		const patchFn = sliceBetween(
+			source,
+			'async function applyRadioConfigPatch(patch: RadioConfigPatch)',
+			'\nasync function handleMessage',
+		);
+		assert.match(
+			patchFn,
+			/for \(const \[key, value\] of updates\) \{\s*await config\.update\(key, value, vscode\.ConfigurationTarget\.Global\);\s*\}/,
+			'applyRadioConfigPatch must await every config.update write',
+		);
+		assert.match(patchFn, /if \(patch\.enabled === false\) \{\s*await radioController\?\.cancelCurrent\(true\);/);
+		assert.match(patchFn, /void pushAuth\(\);\s*postRadioState\(\);/);
+
+		for (const key of [
+			'enabled',
+			'transitionStyle',
+			'stationName',
+			'hostName',
+			'city',
+			'includeNews',
+			'llmBaseUrl',
+			'llmModel',
+			'ttsProvider',
+			'ttsRegion',
+			'ttsStyle',
+			'ttsBaseUrl',
+			'ttsModel',
+			'ttsVoice',
+			'ttsSpeed',
+			'voiceVolume',
+		]) {
+			assert.match(patchFn, new RegExp(`patch\\.${key}\\b`), `applyRadioConfigPatch must read patch.${key}`);
+		}
+		for (const configKey of [
+			'radio.enabled',
+			'radio.transitionStyle',
+			'radio.stationName',
+			'radio.hostName',
+			'radio.city',
+			'radio.includeNews',
+			'radio.llmBaseUrl',
+			'radio.llmModel',
+			'radio.ttsProvider',
+			'radio.ttsRegion',
+			'radio.ttsStyle',
+			'radio.ttsBaseUrl',
+			'radio.ttsModel',
+			'radio.ttsVoice',
+			'radio.ttsSpeed',
+			'radio.voiceVolume',
+			'radio.llmApiKey',
+			'radio.ttsApiKey',
+		]) {
+			assert.ok(patchFn.includes(`'${configKey}'`), `applyRadioConfigPatch must update '${configKey}'`);
+		}
+		assert.match(patchFn, /const llmKeyUpdate = secretUpdate\(\s*'radio\.llmApiKey',/);
+		assert.match(patchFn, /const ttsKeyUpdate = secretUpdate\(\s*'radio\.ttsApiKey',/);
+		assert.match(patchFn, /if \(clearPatch\.clearLlmApiKey\) \{\s*updates\.push\(\['radio\.llmApiKey', ''\]\);/);
+		assert.match(patchFn, /if \(clearPatch\.clearTtsApiKey\) \{\s*updates\.push\(\['radio\.ttsApiKey', ''\]\);/);
+
+		const testCase = sliceBetween(source, "case 'testRadioBroadcast':", "case 'setRadioConfig':");
+		assert.match(
+			testCase,
+			/if \(message\.patch && Object\.keys\(message\.patch\)\.length > 0\) \{\s*await applyRadioConfigPatch\(message\.patch\);\s*\}/,
+			'testRadioBroadcast must await applyRadioConfigPatch(message.patch) when a patch is present',
+		);
+		const savePatchAt = testCase.indexOf('await applyRadioConfigPatch(message.patch);');
+		const testBroadcastAt = testCase.indexOf('radioController?.testBroadcast()');
+		assert.ok(savePatchAt >= 0, 'testRadioBroadcast must save message.patch');
+		assert.ok(testBroadcastAt > savePatchAt, 'testBroadcast() must run only after message.patch is saved');
+		assert.match(
+			testCase,
+			/void radioController\?\.testBroadcast\(\)\.catch\(\(e\) => report\(e\)\);/,
+			'testBroadcast() should start after the awaited save with error reporting',
+		);
+		assert.ok(
+			!/testBroadcast\(\)[\s\S]*await applyRadioConfigPatch/.test(testCase),
+			'testBroadcast() must not start before applyRadioConfigPatch resolves',
+		);
+
+		const setConfigCase = sliceBetween(source, "case 'setRadioConfig':", "case 'toggle':");
+		assert.match(setConfigCase, /await applyRadioConfigPatch\(message\.patch \?\? \{\}\);/);
+	});
+
+	it('media/view/main.js parses and exposes all four persisted settings tabs with grouped controls', () => {
+		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
+		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
+		assert.equal(check.status, 0, check.stderr || check.stdout);
+
+		const source = fs.readFileSync(mainJsPath, 'utf8');
+		assert.match(source, /const SETTINGS_TAB_VALUES = \['general', 'appearance', 'radio', 'advanced'\];/);
+		assert.match(
+			source,
+			/let settingsTab = SETTINGS_TAB_VALUES\.includes\(savedState\.settingsTab\) \? savedState\.settingsTab : 'general';/,
+		);
+		assert.match(source, /let radioDirty = false;/);
+
+		const tabDefs = sliceBetween(source, 'const tabDefs = [', '];');
+		for (const id of ['general', 'appearance', 'radio', 'advanced']) {
+			assert.match(tabDefs, new RegExp(`\\{ id: '${id}', label: '[^']+' \\}`), `missing settings tab ${id}`);
+		}
+		assert.match(source, /tabBar\.className = 'settings-tabs';/);
+		assert.match(source, /btn\.className = 'settings-tab';/);
+		assert.match(source, /btn\.dataset\.settingsTab = def\.id;/);
+		assert.match(source, /btn\.setAttribute\('role', 'tab'\);/);
+
+		const tabClick = sliceBetween(
+			source,
+			"btn.addEventListener('click', () => {\n\t\t\tif (settingsTab === def.id) {",
+			'tabBar.appendChild(btn);',
+		);
+		const setTabAt = tabClick.indexOf('settingsTab = def.id;');
+		const resetDirtyAt = tabClick.indexOf('radioDirty = false;');
+		const saveTabAt = tabClick.indexOf('saveUiState(true);');
+		const rerenderAt = tabClick.indexOf('renderSettings();');
+		assert.ok(setTabAt >= 0 && resetDirtyAt >= 0 && saveTabAt >= 0 && rerenderAt >= 0);
+		assert.ok(setTabAt < saveTabAt && saveTabAt < rerenderAt, 'tab state must persist before rerendering');
+		assert.ok(resetDirtyAt < saveTabAt, 'switching tabs must clear pending radio dirty state');
+
+		const collectState = sliceBetween(source, 'function collectViewState()', 'function saveUiState');
+		assert.match(
+			collectState,
+			/settingsTab: SETTINGS_TAB_VALUES\.includes\(settingsTab\) \? settingsTab : 'general',/,
+			'collectViewState must persist the active settings tab',
+		);
+		assert.match(
+			source,
+			/if \(SETTINGS_TAB_VALUES\.includes\(s\.settingsTab\)\) \{\s*settingsTab = s\.settingsTab;\s*\}/,
+			'restored webview state must restore settingsTab',
+		);
+		assert.match(source, /wrapper\.className = 'settings-shell';/);
+		assert.match(source, /wrapper\.dataset\.settingsTab = settingsTab;/);
+		assert.match(source, /card\.className = 'settings-card';/);
+		assert.match(source, /panel\.dataset\.settingsPanel = settingsTab;/);
+		assert.match(
+			source,
+			/if \(settingsTab === 'appearance'\) \{\s*renderAppearanceTab\(panel\);\s*\} else if \(settingsTab === 'radio'\) \{\s*renderRadioTab\(panel\);\s*\} else if \(settingsTab === 'advanced'\) \{\s*renderAdvancedTab\(panel\);\s*\} else \{\s*renderGeneralTab\(panel\);\s*\}/,
+		);
+		for (const renderer of ['renderGeneralTab', 'renderAppearanceTab', 'renderRadioTab', 'renderAdvancedTab']) {
+			assert.match(source, new RegExp(`const ${renderer} = \\(host\\) => \\{`), `missing ${renderer}`);
+		}
+
+		const switchFactory = sliceBetween(source, 'const makeSwitch =', 'const makeSelect =');
+		assert.match(switchFactory, /btn\.className = 'am-switch';/);
+		assert.match(switchFactory, /btn\.setAttribute\('role', 'switch'\);/);
+		assert.match(switchFactory, /btn\.setAttribute\('aria-checked', checked \? 'true' : 'false'\);/);
+		assert.match(switchFactory, /btn\.classList\.toggle\('is-on', next\);/);
+		const switchCalls = source.match(/makeSwitch\(/g) || [];
+		assert.ok(switchCalls.length >= 3, 'settings page should render switch toggles via makeSwitch');
+		for (const id of ['radio-cfg-enabled', 'radio-cfg-news', 'settings-statusbar-switch']) {
+			assert.ok(source.includes(`'${id}'`), `missing switch #${id}`);
+		}
+
+		const stylePickerFactory = sliceBetween(source, 'const makeStylePicker =', 'const tabDefs = [');
+		assert.match(stylePickerFactory, /picker\.className = 'style-picker';/);
+		assert.match(stylePickerFactory, /card\.className = 'style-card';/);
+		assert.match(stylePickerFactory, /card\.dataset\.styleValue = opt\.value;/);
+		assert.match(stylePickerFactory, /card\.classList\.toggle\('is-active', active\);/);
+		assert.match(stylePickerFactory, /card\.setAttribute\('aria-pressed', active \? 'true' : 'false'\);/);
+		assert.match(stylePickerFactory, /preview\.innerHTML = opt\.svg;/);
+		assert.match(stylePickerFactory, /onPick\(opt\.value\);/);
+		assert.match(source, /const nowPicker = makeStylePicker\(/);
+		for (const style of ['cover', 'cd', 'tape']) {
+			assert.match(source, new RegExp(`\\{ value: '${style}', title: '[^']+', caption: '[^']+', svg: SVG\\.${style} \\}`));
+		}
+	});
+
+	it('media/view/main.js instant-saves switches, dropdowns, and sliders', () => {
+		const source = readSource('media', 'view', 'main.js');
+
+		const enabledBlock = sliceBetween(
+			source,
+			"const enabledSwitch = makeSwitch('radio-cfg-enabled'",
+			'heroActions.append(testBtn, enabledSwitch);',
+		);
+		assert.match(enabledBlock, /send\(\{ type: 'setRadioConfig', patch: \{ enabled \} \}\);/);
+
+		const transitionBlock = sliceBetween(source, 'const transitionSelect = makeSelect(', 'programGroup.card.appendChild(');
+		assert.match(transitionBlock, /send\(\{ type: 'setRadioConfig', patch: \{ transitionStyle: style \} \}\);/);
+
+		const newsBlock = sliceBetween(source, 'const newsSwitch = makeSwitch(', 'programGroup.card.appendChild(');
+		assert.match(newsBlock, /send\(\{ type: 'setRadioConfig', patch: \{ includeNews: next \} \}\);/);
+
+		const providerChange = sliceBetween(
+			source,
+			"ttsProviderSelect.addEventListener('change'",
+			"ttsVoicePresetSelect.addEventListener('change'",
+		);
+		assert.match(providerChange, /applyProviderUi\(ttsProviderSelect\.value, true\);/);
+		assert.match(
+			providerChange,
+			/send\(\{\s*type: 'setRadioConfig',\s*patch: \{ ttsProvider: ttsProviderSelect\.value, ttsVoice: ttsVoiceInput\.value\.trim\(\) \},?\s*\}\);/,
+		);
+
+		const presetChange = sliceBetween(
+			source,
+			"ttsVoicePresetSelect.addEventListener('change'",
+			"ttsVoiceInput.addEventListener('input'",
+		);
+		assert.match(presetChange, /if \(preset === '__custom__'\) \{\s*ttsVoiceInput\.focus\(\);\s*return;\s*\}/);
+		assert.match(presetChange, /send\(\{ type: 'setRadioConfig', patch: \{ ttsVoice: preset \} \}\);/);
+
+		const styleChange = sliceBetween(
+			source,
+			"ttsStyleSelect.addEventListener('change'",
+			'const ttsGroup = makeGroup(',
+		);
+		assert.match(styleChange, /send\(\{ type: 'setRadioConfig', patch: \{ ttsStyle: ttsStyleSelect\.value \} \}\);/);
+
+		const speedBlock = sliceBetween(
+			source,
+			"speedInput.addEventListener('input'",
+			'speedWrap.append(speedInput, speedValue);',
+		);
+		assert.match(speedBlock, /speedInput\.addEventListener\('change', \(\) => \{/);
+		assert.match(speedBlock, /const value = Number\(speedInput\.value\) \|\| 1;/);
+		assert.match(speedBlock, /send\(\{ type: 'setRadioConfig', patch: \{ ttsSpeed: value \} \}\);/);
+
+		const volumeBlock = sliceBetween(
+			source,
+			"voiceVolumeInput.addEventListener('input'",
+			'volumeWrap.append(voiceVolumeInput, voiceVolumeValue);',
+		);
+		assert.match(volumeBlock, /voiceVolumeInput\.addEventListener\('change', \(\) => \{/);
+		assert.match(volumeBlock, /send\(\{ type: 'setRadioConfig', patch: \{ voiceVolume: value \} \}\);/);
+
+		const statusBlock = sliceBetween(source, 'const statusSwitch = makeSwitch(', 'integrationGroup.card.appendChild(');
+		assert.match(statusBlock, /send\(\{ type: 'setStatusBar', value: next \}\);/);
+	});
+
+	it('media/view/main.js tracks radioDirty, floating dirty bar, and sends patch with testRadioBroadcast only when dirty', () => {
+		const source = readSource('media', 'view', 'main.js');
+
+		assert.match(source, /function updateDirtyBar\(\) \{\s*if \(!dirtyBar\) \{\s*return;\s*\}\s*dirtyBar\.hidden = !radioDirty;\s*dirtyBar\.classList\.toggle\('is-visible', !!radioDirty\);\s*\}/);
+		assert.match(source, /function markDirty\(\) \{\s*radioDirty = true;\s*updateDirtyBar\(\);\s*\}/);
+		assert.match(source, /function revertRadioChanges\(\) \{\s*radioDirty = false;\s*renderSettings\(\);\s*\}/);
+		assert.match(source, /if \(page !== 'settings'\) \{\s*radioDirty = false;\s*\}/);
+		assert.match(
+			source,
+			/const radioSettingsProtected =\s*page === 'settings' && !detail && settingsTab === 'radio' && \(radioDirty \|\| isEditingRadioSettings\(\)\);/,
+		);
+
+		const bindDirty = sliceBetween(source, 'const bindDirtyInput = (input) => {', '// Hero card controls');
+		assert.match(bindDirty, /input\.addEventListener\('input', markDirty\);/);
+		assert.match(bindDirty, /input\.addEventListener\('keydown', \(event\) => \{\s*if \(event\.key === 'Enter'\) \{\s*event\.preventDefault\(\);\s*saveRadioChanges\(\);/);
+
+		const collectPatch = sliceBetween(source, 'function collectDirtyTextPatch()', 'function buildFullRadioPatch()');
+		for (const field of [
+			'ttsProvider: ttsProviderSelect.value',
+			'ttsRegion: ttsRegionInput.value.trim()',
+			'ttsStyle: ttsStyleSelect.value',
+			'stationName: stationInput.value.trim()',
+			'hostName: hostInput.value.trim()',
+			'city: cityInput.value.trim()',
+			'llmBaseUrl: llmBaseUrlInput.value.trim()',
+			'llmModel: llmModelInput.value.trim()',
+			'ttsBaseUrl: ttsBaseUrlInput.value.trim()',
+			'ttsModel: ttsModelInput.value.trim()',
+			'ttsVoice: ttsVoiceInput.value.trim()',
+		]) {
+			assert.ok(collectPatch.includes(field), `collectDirtyTextPatch missing ${field}`);
+		}
+		assert.match(collectPatch, /if \(llmKey\) \{\s*patch\.llmApiKey = llmKey;\s*\}/);
+		assert.match(collectPatch, /if \(ttsKey\) \{\s*patch\.ttsApiKey = ttsKey;\s*\}/);
+
+		const buildPatch = sliceBetween(source, 'function buildFullRadioPatch()', 'function updateDirtyBar()');
+		assert.match(buildPatch, /enabled: enabledSwitch\.classList\.contains\('is-on'\),/);
+		assert.match(buildPatch, /transitionStyle: transitionSelect\.value === 'ducking' \? 'ducking' : 'serial',/);
+		assert.match(buildPatch, /includeNews: newsSwitch\.classList\.contains\('is-on'\),/);
+		assert.match(buildPatch, /ttsSpeed: Number\(speedInput\.value\) \|\| 1,/);
+		assert.match(buildPatch, /voiceVolume: Number\(voiceVolumeInput\.value\) \|\| 1,/);
+		assert.match(buildPatch, /\.\.\.collectDirtyTextPatch\(\),/);
+
+		const saveBlock = sliceBetween(source, 'function saveRadioChanges()', 'const makeRadioInput');
+		assert.match(saveBlock, /const patch = buildFullRadioPatch\(\);/);
+		assert.match(saveBlock, /send\(\{ type: 'setRadioConfig', patch \}\);/);
+		assert.match(saveBlock, /radioDirty = false;\s*updateDirtyBar\(\);/);
+		assert.match(saveBlock, /applyLocalRadioPatch\(patch\);/);
+
+		const dirtyBarBlock = sliceBetween(source, "dirtyBar = document.createElement('div');", 'host.appendChild(dirtyBar);');
+		assert.match(dirtyBarBlock, /dirtyBar\.className = 'settings-dirty-bar';/);
+		assert.match(dirtyBarBlock, /dirtyBar\.hidden = !radioDirty;/);
+		assert.match(dirtyBarBlock, /dirtyText\.textContent = '有未保存的文本或密钥改动';/);
+		assert.match(dirtyBarBlock, /discardBtn\.addEventListener\('click', revertRadioChanges\);/);
+		assert.match(dirtyBarBlock, /saveBtn\.id = 'radio-save-btn';/);
+		assert.match(dirtyBarBlock, /saveBtn\.addEventListener\('click', \(\) => \{\s*saveBtn\.blur\(\);\s*saveRadioChanges\(\);/);
+
+		const testBlock = sliceBetween(source, "testBtn.addEventListener('click'", '// Floating Liquid Glass unsaved bar');
+		assert.match(testBlock, /testBtn\.blur\(\);/);
+		assert.match(testBlock, /const patch = collectDirtyTextPatch\(\);/);
+		assert.match(
+			testBlock,
+			/if \(radioDirty\) \{\s*radioDirty = false;\s*updateDirtyBar\(\);\s*applyLocalRadioPatch\(patch\);\s*send\(\{ type: 'testRadioBroadcast', patch \}\);\s*showToast\('已保存并开始试听主播播报'\);\s*\} else \{\s*send\(\{ type: 'testRadioBroadcast' \}\);\s*\}/,
+		);
+		assert.ok(
+			!testBlock.includes("type: 'setRadioConfig'"),
+			'test broadcast must save the pending patch atomically through testRadioBroadcast, not setRadioConfig',
+		);
+	});
+
+	it('media/view/main.js preserves TTS provider, region, style IDs, presets, and provider notes', () => {
+		const source = readSource('media', 'view', 'main.js');
+
+		assert.match(source, /const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'openai', 'system'\];/);
+		for (const id of [
+			'radio-cfg-tts-provider',
+			'radio-cfg-tts-voice-preset',
+			'radio-cfg-tts-voice',
+			'radio-cfg-tts-base-url',
+			'radio-cfg-tts-model',
+			'radio-cfg-tts-region',
+			'radio-cfg-tts-style',
+			'radio-cfg-tts-key',
+			'radio-cfg-tts-speed',
+			'radio-cfg-voice-volume',
+		]) {
+			assert.ok(source.includes(`'${id}'`), `missing TTS control #${id}`);
+		}
+
+		const notesBlock = sliceBetween(source, 'const RADIO_TTS_PROVIDER_NOTES = {', '\n};');
+		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
+			assert.match(notesBlock, new RegExp(`\\t${provider}: '[^']+'`), `missing provider note for ${provider}`);
+		}
+
+		assert.match(
+			source,
+			/makeRadioInput\(\s*'radio-cfg-tts-region',\s*'eastasia \/ eastus \/ japaneast',\s*cfg\.ttsRegion \|\| 'eastasia',?\s*\)/,
+		);
+		assert.match(source, /makeField\('Azure 区域 \(Region\)', ttsRegionInput\)/);
+
+		const styleBlock = sliceBetween(source, 'const ttsStyleSelect = makeSelect(', 'const ttsStyleField');
+		for (const style of ['', 'chat', 'newscast', 'cheerful', 'gentle', 'calm', 'affectionate']) {
+			assert.match(
+				styleBlock,
+				new RegExp(`\\{ value: '${style}', label: '[^']+' \\}`),
+				`missing TTS style option ${style || '(default)'}`,
+			);
+		}
+
+		const providerSelectBlock = sliceBetween(source, 'const ttsProviderSelect = makeSelect(', 'const ttsProviderNote');
+		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
+			assert.match(
+				providerSelectBlock,
+				new RegExp(`\\{ value: '${provider}', label: '[^']+' \\}`),
+				`missing TTS provider option ${provider}`,
+			);
+		}
+
+		const visibilityBlock = sliceBetween(source, 'const providerVisibility = {', 'const setFieldVisible');
+		assert.match(visibilityBlock, /edge: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
+		assert.match(visibilityBlock, /azure: \{ baseUrl: true, model: false, region: true, style: true, key: true \}/);
+		assert.match(visibilityBlock, /google: \{ baseUrl: true, model: false, region: false, style: false, key: true \}/);
+		assert.match(visibilityBlock, /openai: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
+		assert.match(visibilityBlock, /system: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
+
+		const microsoftPresets = sliceBetween(
+			source,
+			'const RADIO_MICROSOFT_VOICE_PRESETS = [',
+			'\n];',
+		);
+		for (const voice of [
+			'zh-CN-XiaoxiaoNeural',
+			'zh-CN-YunxiNeural',
+			'zh-CN-YunyangNeural',
+			'zh-CN-XiaoyiNeural',
+			'zh-CN-YunjianNeural',
+			'zh-CN-liaoning-XiaobeiNeural',
+			'zh-TW-HsiaoChenNeural',
+			'zh-HK-HiuGaaiNeural',
+			'en-US-EmmaMultilingualNeural',
+			'__custom__',
+		]) {
+			assert.ok(microsoftPresets.includes(`'${voice}'`), `missing Microsoft voice preset ${voice}`);
+		}
+
+		const voicePresets = sliceBetween(source, 'const RADIO_VOICE_PRESETS = {', '\n};');
+		assert.match(voicePresets, /\tedge: RADIO_MICROSOFT_VOICE_PRESETS,/);
+		assert.match(voicePresets, /\tazure: RADIO_MICROSOFT_VOICE_PRESETS,/);
+		for (const provider of ['google', 'openai', 'system']) {
+			assert.match(voicePresets, new RegExp(`\\t${provider}: \\[`), `missing ${provider} voice presets`);
+		}
+		for (const voice of [
+			'cmn-CN-Wavenet-A',
+			'cmn-CN-Wavenet-B',
+			'cmn-CN-Wavenet-C',
+			'cmn-CN-Wavenet-D',
+			'cmn-CN-Standard-A',
+			'cmn-TW-Wavenet-A',
+			'yue-HK-Standard-A',
+			'cmn-CN-Chirp3-HD-Aoede',
+			'alloy',
+			'nova',
+			'shimmer',
+			'echo',
+			'onyx',
+			'Microsoft Yaoyao',
+			'Microsoft Kangkang',
+			'Microsoft Huihui',
+			'Tingting',
+			'__custom__',
+		]) {
+			assert.ok(voicePresets.includes(`'${voice}'`), `missing voice preset ${voice}`);
+		}
+	});
+
+	it('media/view/style.css has balanced braces, defines refactored settings selectors, and light-theme rules', () => {
+		const css = readSource('media', 'view', 'style.css');
+
+		let cleaned = '';
+		let quote = null;
+		for (let i = 0; i < css.length; i += 1) {
+			const ch = css[i];
+			if (quote) {
+				if (ch === '\\') {
+					i += 1;
+				} else if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '/' && css[i + 1] === '*') {
+				const end = css.indexOf('*/', i + 2);
+				i = end === -1 ? css.length : end + 1;
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				continue;
+			}
+			cleaned += ch;
+		}
+
+		let depth = 0;
+		for (const ch of cleaned) {
+			if (ch === '{') {
+				depth += 1;
+			} else if (ch === '}') {
+				depth -= 1;
+				assert.ok(depth >= 0, 'style.css has an unmatched closing brace');
+			}
+		}
+		assert.equal(depth, 0, 'style.css braces must be balanced');
+		assert.ok(cleaned.includes('{') && cleaned.includes('}'), 'style.css should contain rule blocks');
+
+		for (const selector of [
+			'.settings-shell',
+			'.settings-tabs',
+			'.settings-tab',
+			'.settings-tab.is-active',
+			'.settings-card',
+			'.am-switch',
+			'.am-switch.is-on',
+			'.style-picker',
+			'.style-card',
+			'.style-card.is-active',
+			'.radio-hero-card',
+			'.settings-dirty-bar',
+		]) {
+			const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			assert.match(css, new RegExp(`${escaped}\\s*\\{`), `missing CSS rule for ${selector}`);
+		}
+
+		for (const selector of [
+			'.settings-tabs',
+			'.settings-card',
+			'.radio-hero-card',
+			'.am-switch.is-on',
+			'.settings-dirty-bar',
+		]) {
+			const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			assert.match(
+				css,
+				new RegExp(`body\\.vscode-light\\s+${escaped}\\s*[,{]`),
+				`missing light-theme CSS rule for ${selector}`,
+			);
+		}
+		assert.match(css, /body\.vscode-light \.settings-pill\.is-ok/);
+		assert.match(css, /body\.vscode-light \.settings-pill\.is-danger/);
+	});
+});
+
 describe('Windows PowerShell and webview sanity', () => {
 	it('parses bridge/windows-radio-audio.ps1 with Windows PowerShell 5.1 AST with zero errors', (t) => {
 		const scriptPath = path.join(ROOT, 'bridge', 'windows-radio-audio.ps1');

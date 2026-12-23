@@ -1363,73 +1363,6 @@ button.primary:active {
 	color: var(--am-fg-muted);
 }
 
-/* ---------- settings ---------- */
-
-.settings {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	width: 100%;
-}
-
-.setting-row {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) 240px 128px;
-	align-items: center;
-	column-gap: 16px;
-	padding: 13px 4px;
-	border-bottom: 1px solid var(--am-hairline);
-}
-
-.setting-label {
-	min-width: 0;
-	font-weight: 500;
-}
-
-.setting-label .hint {
-	display: block;
-	font-size: 12px;
-	font-weight: 400;
-	color: var(--am-fg-muted);
-	margin-top: 3px;
-	white-space: pre-line;
-}
-
-.setting-value {
-	color: var(--am-fg-muted);
-	font-size: 12px;
-	white-space: nowrap;
-	justify-self: end;
-	text-align: right;
-}
-
-.setting-row button {
-	justify-self: end;
-	background: var(--am-surface);
-	color: var(--am-fg);
-	border: 1px solid var(--am-hairline);
-	border-radius: 999px;
-	padding: 5px 14px;
-	cursor: pointer;
-	font-size: 12px;
-	font-weight: 500;
-	white-space: nowrap;
-	transition: background 120ms ease;
-}
-
-.setting-row button:hover {
-	background: var(--am-surface-hover);
-}
-
-.setting-row button.danger {
-	color: #ff453a;
-}
-
-.setting-row .setting-select {
-	justify-self: end;
-	min-width: 128px;
-}
-
 /* ---------- detail pages (Screenshots 5 & 6) ---------- */
 
 .detail {
@@ -6822,62 +6755,6 @@ body.vscode-light .radio-onair-pill {
 
 /* AI Radio settings card */
 
-.radio-settings-card {
-	margin-top: 22px;
-	padding: 18px 20px 20px;
-	border-radius: 16px;
-	border: 1px solid var(--am-hairline);
-	background: linear-gradient(180deg, var(--am-surface) 0%, transparent 100%);
-	display: flex;
-	flex-direction: column;
-	gap: 16px;
-}
-
-.radio-settings-head {
-	display: flex;
-	flex-direction: column;
-	gap: 4px;
-}
-
-.radio-settings-title {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	font-size: 14px;
-	font-weight: 700;
-	letter-spacing: -0.01em;
-	color: var(--am-fg);
-}
-
-.radio-settings-icon {
-	width: 17px;
-	height: 17px;
-	color: var(--am-accent);
-	flex: none;
-}
-
-.radio-settings-sub {
-	font-size: 11.5px;
-	line-height: 1.45;
-	color: var(--am-fg-muted);
-}
-
-.radio-settings-group {
-	display: flex;
-	flex-direction: column;
-	gap: 10px;
-	padding-top: 14px;
-	border-top: 1px solid var(--am-hairline);
-}
-
-.radio-settings-group-title {
-	font-size: 10.5px;
-	font-weight: 700;
-	letter-spacing: 0.08em;
-	text-transform: uppercase;
-	color: var(--am-fg-muted);
-}
-
 .radio-form-grid {
 	display: grid;
 	grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -6973,14 +6850,6 @@ select.radio-input.am-select {
 	flex: none;
 }
 
-.radio-settings-actions {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	flex-wrap: wrap;
-	padding-top: 4px;
-}
-
 .radio-primary-btn,
 .radio-secondary-btn {
 	border-radius: 999px;
@@ -7023,8 +6892,903 @@ body.vscode-light .radio-secondary-btn.is-danger {
 	color: #d70015;
 }
 
-.radio-settings-hint {
+/* ---------- settings (Apple Music / macOS System Settings) ---------- */
+
+.settings-shell {
+	width: 100%;
+	max-width: 780px;
+	margin: 0 auto;
+	padding-bottom: 28px;
+	display: flex;
+	flex-direction: column;
+	gap: 18px;
+}
+
+.settings-tabs {
+	position: sticky;
+	top: 0;
+	z-index: 10;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 6px;
+	margin: 0 -6px;
+	border-radius: 14px;
+	background: color-mix(in srgb, var(--am-bg) 78%, transparent);
+	-webkit-backdrop-filter: blur(18px) saturate(160%);
+	backdrop-filter: blur(18px) saturate(160%);
+	border: 1px solid var(--am-hairline);
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.settings-tabs::-webkit-scrollbar {
+	display: none;
+}
+
+.settings-tab {
+	position: relative;
+	flex: 1 1 0;
+	min-width: max-content;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	padding: 8px 14px;
+	border: 1px solid transparent;
+	border-radius: 10px;
+	background: transparent;
+	color: var(--am-fg-muted);
+	font-family: inherit;
+	font-size: 12.5px;
+	font-weight: 600;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.settings-tab:hover {
+	color: var(--am-fg);
+	background: var(--am-surface);
+}
+
+.settings-tab.is-active {
+	color: var(--am-fg);
+	background: color-mix(in srgb, var(--am-fg) 12%, transparent);
+	border-color: var(--am-hairline);
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 1px 0 color-mix(in srgb, var(--am-fg) 10%, transparent);
+}
+
+.settings-tab:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 65%, transparent);
+	outline-offset: 2px;
+}
+
+.settings-tab-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--am-accent);
+	box-shadow: 0 0 0 2px color-mix(in srgb, var(--am-accent) 18%, transparent);
+	flex: none;
+}
+
+.settings-tab-dot.is-live {
+	animation: settingsPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes settingsPulse {
+	0%,
+	100% {
+		opacity: 1;
+		transform: scale(1);
+	}
+	50% {
+		opacity: 0.45;
+		transform: scale(0.82);
+	}
+}
+
+.settings-tab-badge {
+	min-width: 17px;
+	height: 17px;
+	padding: 0 5px;
+	border-radius: 999px;
+	background: #ff453a;
+	color: #ffffff;
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 17px;
+	text-align: center;
+	flex: none;
+}
+
+.settings-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 18px;
+}
+
+.settings-group {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.settings-group-head {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 0 10px;
+}
+
+.settings-group-title {
+	margin: 0;
+	font-size: 12px;
+	font-weight: 700;
+	letter-spacing: 0.02em;
+	color: var(--am-fg-muted);
+}
+
+.settings-group-meta {
+	font-size: 11px;
+	color: var(--am-fg-muted);
+	opacity: 0.8;
+	white-space: nowrap;
+}
+
+.settings-card {
+	border-radius: 14px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
+	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.08);
+	overflow: hidden;
+}
+
+.settings-item {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	padding: 13px 16px;
+	min-width: 0;
+}
+
+.settings-item + .settings-item::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	left: 16px;
+	right: 16px;
+	height: 1px;
+	background: var(--am-hairline);
+	opacity: 0.65;
+}
+
+.settings-item-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.settings-item-label {
+	font-size: 13px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+	color: var(--am-fg);
+}
+
+.settings-item-hint {
+	font-size: 11.5px;
+	line-height: 1.45;
+	color: var(--am-fg-muted);
+	white-space: pre-line;
+}
+
+.settings-item-hint.is-warn {
+	color: #d98f00;
+}
+
+.settings-item-ctrl {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 8px;
+	flex-wrap: wrap;
+	flex-shrink: 0;
+	max-width: 62%;
+}
+
+.settings-item-value {
+	font-size: 12px;
+	color: var(--am-fg-muted);
+}
+
+.settings-item-ctrl .am-select,
+.settings-select {
+	min-width: 170px;
+	max-width: 320px;
+}
+
+.settings-item-ctrl .am-select.radio-input {
+	width: auto;
+	min-width: 220px;
+	min-height: 32px;
+	max-width: 320px;
+}
+
+.settings-pill-row {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.settings-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 3px 9px;
+	border-radius: 999px;
+	border: 1px solid var(--am-hairline);
+	background: var(--am-surface);
+	color: var(--am-fg-muted);
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+
+.settings-pill.is-ok {
+	color: #1f9d55;
+	background: color-mix(in srgb, #30d158 14%, transparent);
+	border-color: color-mix(in srgb, #30d158 32%, transparent);
+}
+
+.settings-pill.is-warn {
+	color: #c47a00;
+	background: color-mix(in srgb, #ff9f0a 15%, transparent);
+	border-color: color-mix(in srgb, #ff9f0a 35%, transparent);
+}
+
+.settings-pill.is-danger {
+	color: #ff453a;
+	background: color-mix(in srgb, #ff453a 14%, transparent);
+	border-color: color-mix(in srgb, #ff453a 34%, transparent);
+}
+
+.settings-pill.is-live {
+	color: #ffffff;
+	background: var(--am-accent);
+	border-color: transparent;
+	animation: settingsLivePulse 1.6s ease-in-out infinite;
+}
+
+@keyframes settingsLivePulse {
+	0%,
+	100% {
+		box-shadow: 0 0 0 0 color-mix(in srgb, var(--am-accent) 45%, transparent);
+	}
+	60% {
+		box-shadow: 0 0 0 6px color-mix(in srgb, var(--am-accent) 0%, transparent);
+	}
+}
+
+.settings-mono-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 7px;
+	border: 1px solid var(--am-hairline);
+	background: var(--am-surface);
+	font-family: "SF Mono", var(--vscode-editor-font-family, ui-monospace, monospace);
+	font-size: 11.5px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	color: var(--am-fg);
+	text-transform: uppercase;
+}
+
+.settings-btn,
+.settings-dirty-discard {
+	border: 1px solid var(--am-hairline);
+	background: var(--am-surface);
+	color: var(--am-fg);
+	border-radius: 999px;
+	padding: 5px 13px;
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background 140ms ease, border-color 140ms ease, transform 100ms ease, opacity 140ms ease;
+}
+
+.settings-btn:hover,
+.settings-dirty-discard:hover {
+	background: var(--am-surface-hover);
+}
+
+.settings-btn:active,
+.settings-dirty-discard:active {
+	transform: scale(0.97);
+}
+
+.settings-btn:focus-visible,
+.settings-dirty-discard:focus-visible,
+.style-card:focus-visible,
+.radio-secondary-btn:focus-visible,
+.radio-primary-btn:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 65%, transparent);
+	outline-offset: 2px;
+}
+
+.settings-btn.is-primary {
+	background: var(--am-accent);
+	border-color: transparent;
+	color: #ffffff;
+}
+
+.settings-btn.is-primary:hover {
+	background: var(--am-accent-hover);
+}
+
+.settings-btn.is-danger {
+	color: #ff453a;
+}
+
+.settings-btn.settings-inline-btn {
+	padding: 3px 8px;
+	border-color: transparent;
+	background: transparent;
+	font-size: 11px;
+	color: #ff453a;
+}
+
+.settings-btn.settings-inline-btn:hover {
+	background: color-mix(in srgb, #ff453a 12%, transparent);
+}
+
+.radio-field .settings-inline-btn {
+	align-self: flex-start;
+}
+
+/* macOS capsule toggle */
+
+.am-switch {
+	position: relative;
+	width: 38px;
+	height: 22px;
+	padding: 0;
+	flex: none;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--am-fg) 18%, transparent);
+	background: color-mix(in srgb, var(--am-fg) 20%, transparent);
+	cursor: pointer;
+	transition: background 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.am-switch::after {
+	content: "";
+	position: absolute;
+	top: 50%;
+	left: 2px;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	background: #ffffff;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+	transform: translateY(-50%);
+	transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.am-switch.is-on {
+	background: #30d158;
+	border-color: transparent;
+}
+
+.am-switch.is-on::after {
+	transform: translate(16px, -50%);
+}
+
+.am-switch:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 60%, transparent);
+	outline-offset: 2px;
+}
+
+/* style picker */
+
+.settings-block {
+	padding: 14px 16px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.settings-block-title {
+	font-size: 13px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+}
+
+.settings-block-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.settings-metrics {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+	margin-right: auto;
+}
+
+.settings-metric-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 3px 9px;
+	border-radius: 999px;
+	background: var(--am-surface);
+	border: 1px solid var(--am-hairline);
+	font-size: 11.5px;
+	color: var(--am-fg-muted);
+}
+
+.settings-metric-chip strong {
+	color: var(--am-fg);
+	font-weight: 700;
+}
+
+.style-picker {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+	gap: 10px;
+}
+
+.style-card {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 4px;
+	min-width: 0;
+	padding: 12px;
+	border-radius: 12px;
+	border: 1.5px solid var(--am-hairline);
+	background: var(--am-surface);
+	color: var(--am-fg);
+	cursor: pointer;
+	text-align: left;
+	font-family: inherit;
+	transition: border-color 160ms ease, background 160ms ease, transform 120ms ease, box-shadow 160ms ease;
+}
+
+.style-card:hover {
+	background: var(--am-surface-hover);
+	transform: translateY(-1px);
+}
+
+.style-card.is-active {
+	border-color: var(--am-accent);
+	background: color-mix(in srgb, var(--am-accent) 8%, var(--am-surface));
+	box-shadow: 0 0 0 3px var(--am-accent-soft);
+}
+
+.style-card-preview {
+	width: 100%;
+	height: 54px;
+	margin-bottom: 4px;
+	border-radius: 9px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: color-mix(in srgb, var(--am-fg) 5%, transparent);
+	color: var(--am-fg);
+	overflow: hidden;
+}
+
+.style-card-preview svg {
+	width: 100%;
+	height: 100%;
+	max-width: 108px;
+	display: block;
+}
+
+.style-card-title {
+	font-size: 12.5px;
+	font-weight: 700;
+	letter-spacing: -0.01em;
+}
+
+.style-card.is-active .style-card-title {
+	color: var(--am-accent);
+}
+
+.style-card-caption {
+	font-size: 10.5px;
+	line-height: 1.35;
+	color: var(--am-fg-muted);
+}
+
+/* settings form controls */
+
+.settings-form-row {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 12px;
+	padding: 14px 16px;
+	border-top: 1px solid var(--am-hairline);
+}
+
+.settings-card > .radio-form-grid {
+	padding: 4px 16px 16px;
+}
+
+.settings-card .radio-provider-note {
+	margin: 0 16px 12px;
+}
+
+.radio-hero-card {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	padding: 18px;
+	border-radius: 16px;
+	border: 1px solid var(--am-hairline);
+	background:
+		radial-gradient(120% 160% at 0% 0%, color-mix(in srgb, var(--am-accent) 12%, transparent), transparent 55%),
+		color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+	position: relative;
+	overflow: hidden;
+}
+
+.radio-hero-icon {
+	width: 46px;
+	height: 46px;
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 13px;
+	background: color-mix(in srgb, var(--am-accent) 14%, transparent);
+	border: 1px solid color-mix(in srgb, var(--am-accent) 26%, transparent);
+	color: var(--am-accent);
+}
+
+.radio-hero-icon svg {
+	width: 23px;
+	height: 23px;
+}
+
+.radio-hero-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.radio-hero-title {
+	font-size: 15px;
+	font-weight: 700;
+	letter-spacing: -0.015em;
+}
+
+.radio-hero-sub {
+	font-size: 11.5px;
+	line-height: 1.45;
+	color: var(--am-fg-muted);
+}
+
+.radio-hero-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.radio-hero-actions {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 10px;
+	flex: none;
+	flex-wrap: wrap;
+}
+
+/* collapsible LLM card */
+
+.settings-collapsible {
+	border-radius: 14px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
+	overflow: hidden;
+}
+
+.settings-collapsible-summary {
+	list-style: none;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 13px 16px;
+	cursor: pointer;
+	user-select: none;
+}
+
+.settings-collapsible-summary::-webkit-details-marker {
+	display: none;
+}
+
+.settings-collapsible-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.settings-collapsible-title {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--am-fg);
+}
+
+.settings-collapsible-desc {
+	font-size: 11.5px;
+	line-height: 1.4;
+	color: var(--am-fg-muted);
+}
+
+.settings-collapsible-chevron {
+	display: flex;
+	width: 18px;
+	height: 18px;
+	flex: none;
+	color: var(--am-fg-muted);
+	transition: transform 180ms ease;
+}
+
+.settings-collapsible-chevron svg {
+	width: 100%;
+	height: 100%;
+}
+
+.settings-collapsible[open] .settings-collapsible-chevron {
+	transform: rotate(180deg);
+}
+
+.settings-collapsible-body {
+	padding: 14px 16px 16px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	border-top: 1px solid var(--am-hairline);
+}
+
+.settings-collapsible-body .radio-form-grid {
+	padding: 0;
+}
+
+.settings-collapsible-foot {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.settings-inline-note {
 	font-size: 11px;
 	line-height: 1.4;
 	color: var(--am-fg-muted);
+}
+
+/* Liquid Glass unsaved bar */
+
+.settings-dirty-bar {
+	position: fixed;
+	left: calc(50% + 115px);
+	bottom: 84px;
+	transform: translate(-50%, 12px);
+	z-index: 50;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	max-width: min(92vw, 520px);
+	padding: 8px 10px 8px 16px;
+	border-radius: 999px;
+	background:
+		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 52%, var(--glass-sheen-bot) 100%),
+		color-mix(in srgb, var(--glass-base) 72%, transparent);
+	-webkit-backdrop-filter: blur(26px) saturate(190%);
+	backdrop-filter: blur(26px) saturate(190%);
+	border: 1px solid var(--glass-border);
+	box-shadow: var(--glass-shadow), inset 0 1px 0.5px var(--glass-specular);
+	color: var(--glass-fg);
+	font-size: 12px;
+	font-weight: 600;
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 200ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-dirty-bar.is-visible {
+	opacity: 1;
+	pointer-events: auto;
+	transform: translate(-50%, 0);
+}
+
+.app.nav-collapsed .settings-dirty-bar,
+body.is-now-open .settings-dirty-bar {
+	left: 50%;
+}
+
+.settings-dirty-dot {
+	width: 7px;
+	height: 7px;
+	flex: none;
+	border-radius: 50%;
+	background: #ff9f0a;
+	box-shadow: 0 0 0 3px color-mix(in srgb, #ff9f0a 20%, transparent);
+	animation: settingsPulse 1.4s ease-in-out infinite;
+}
+
+.settings-dirty-text {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.settings-dirty-discard {
+	padding: 5px 12px;
+	font-size: 11.5px;
+	background: color-mix(in srgb, var(--am-fg) 8%, transparent);
+	border-color: color-mix(in srgb, var(--am-fg) 18%, transparent);
+	color: var(--glass-fg);
+}
+
+.settings-dirty-save {
+	padding: 6px 14px;
+	font-size: 11.5px;
+}
+
+/* Light VS Code theme adjustments */
+
+body.vscode-light .settings-tabs {
+	background: color-mix(in srgb, var(--am-bg) 82%, transparent);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06);
+}
+
+body.vscode-light .settings-card,
+body.vscode-light .settings-collapsible {
+	background: color-mix(in srgb, var(--am-fg) 3%, var(--am-bg));
+}
+
+body.vscode-light .radio-hero-card {
+	background:
+		radial-gradient(120% 160% at 0% 0%, color-mix(in srgb, var(--am-accent) 9%, transparent), transparent 55%),
+		color-mix(in srgb, var(--am-fg) 3%, var(--am-bg));
+}
+
+body.vscode-light .settings-pill.is-ok {
+	color: #15803d;
+}
+
+body.vscode-light .settings-pill.is-danger,
+body.vscode-light .settings-btn.is-danger,
+body.vscode-light .settings-btn.settings-inline-btn {
+	color: #d70015;
+}
+
+body.vscode-light .settings-item-hint.is-warn {
+	color: #9a6400;
+}
+
+body.vscode-light .am-switch.is-on {
+	background: #34c759;
+}
+
+body.vscode-light .settings-dirty-bar {
+	-webkit-backdrop-filter: blur(24px) saturate(195%) brightness(1.03);
+	backdrop-filter: blur(24px) saturate(195%) brightness(1.03);
+}
+
+/* Responsive: narrow VS Code split panes */
+
+@media (max-width: 640px) {
+	.settings-shell {
+		gap: 14px;
+	}
+
+	.settings-tabs {
+		padding: 5px;
+		gap: 2px;
+	}
+
+	.settings-tab {
+		padding: 7px 10px;
+		font-size: 11.5px;
+	}
+
+	.settings-item {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 10px;
+		padding: 12px 14px;
+	}
+
+	.settings-item + .settings-item::before {
+		left: 14px;
+		right: 14px;
+	}
+
+	.settings-item-ctrl {
+		max-width: none;
+		justify-content: flex-start;
+	}
+
+	.settings-item-ctrl .am-select,
+	.settings-item-ctrl .am-select.radio-input,
+	.settings-select {
+		min-width: 0;
+		width: 100%;
+		max-width: none;
+	}
+
+	.settings-block {
+		padding: 12px 14px;
+	}
+
+	.settings-form-row {
+		grid-template-columns: 1fr;
+		padding: 12px 14px;
+	}
+
+	.style-picker {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+
+	.radio-hero-card {
+		flex-wrap: wrap;
+		align-items: flex-start;
+		padding: 14px;
+	}
+
+	.radio-hero-actions {
+		width: 100%;
+		justify-content: flex-start;
+	}
+
+	.settings-card > .radio-form-grid {
+		grid-template-columns: 1fr;
+		padding: 4px 14px 14px;
+	}
+
+	.settings-card .radio-provider-note {
+		margin: 0 14px 10px;
+	}
+
+	.settings-collapsible-body {
+		padding: 12px 14px 14px;
+	}
+
+	.settings-dirty-bar {
+		left: 50% !important;
+		bottom: 78px;
+		max-width: calc(100vw - 24px);
+		padding: 8px 10px 8px 12px;
+		gap: 8px;
+	}
+
+	.settings-dirty-text {
+		font-size: 11px;
+	}
 }

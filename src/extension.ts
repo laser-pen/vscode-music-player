@@ -2284,6 +2284,29 @@ function openPanel(context: vscode.ExtensionContext): void {
 	}
 }
 
+type RadioConfigPatch = {
+	enabled?: boolean;
+	transitionStyle?: 'serial' | 'ducking';
+	stationName?: string;
+	hostName?: string;
+	city?: string;
+	includeNews?: boolean;
+	llmBaseUrl?: string;
+	llmApiKey?: string;
+	llmModel?: string;
+	ttsProvider?: RadioTtsProvider;
+	ttsRegion?: string;
+	ttsStyle?: string;
+	ttsBaseUrl?: string;
+	ttsApiKey?: string;
+	ttsModel?: string;
+	ttsVoice?: string;
+	ttsSpeed?: number;
+	voiceVolume?: number;
+	clearLlmApiKey?: boolean;
+	clearTtsApiKey?: boolean;
+};
+
 type InboundMessage =
 	| { type: 'ready'; hydrated?: boolean }
 	| { type: 'refresh' }
@@ -2342,30 +2365,125 @@ type InboundMessage =
 	  }
 	| { type: 'toggleRadio'; enabled?: boolean }
 	| { type: 'skipRadioSpeech' }
-	| { type: 'testRadioBroadcast' }
+	| { type: 'testRadioBroadcast'; patch?: RadioConfigPatch }
 	| {
 			type: 'setRadioConfig';
-			patch: {
-				enabled?: boolean;
-				transitionStyle?: 'serial' | 'ducking';
-				stationName?: string;
-				hostName?: string;
-				city?: string;
-				includeNews?: boolean;
-				llmBaseUrl?: string;
-				llmApiKey?: string;
-				llmModel?: string;
-				ttsProvider?: RadioTtsProvider;
-				ttsRegion?: string;
-				ttsStyle?: string;
-				ttsBaseUrl?: string;
-				ttsApiKey?: string;
-				ttsModel?: string;
-				ttsVoice?: string;
-				ttsSpeed?: number;
-				voiceVolume?: number;
-			};
+			patch: RadioConfigPatch;
 	  };
+
+async function applyRadioConfigPatch(patch: RadioConfigPatch): Promise<void> {
+	const config = vscode.workspace.getConfiguration('music');
+	const updates: Array<[string, unknown]> = [];
+	if (typeof patch.enabled === 'boolean') {
+		updates.push(['radio.enabled', patch.enabled]);
+	}
+	if (patch.transitionStyle === 'serial' || patch.transitionStyle === 'ducking') {
+		updates.push(['radio.transitionStyle', patch.transitionStyle]);
+	}
+	if (typeof patch.stationName === 'string') {
+		updates.push(['radio.stationName', patch.stationName]);
+	}
+	if (typeof patch.hostName === 'string') {
+		updates.push(['radio.hostName', patch.hostName]);
+	}
+	if (typeof patch.city === 'string') {
+		updates.push(['radio.city', patch.city]);
+	}
+	if (typeof patch.includeNews === 'boolean') {
+		updates.push(['radio.includeNews', patch.includeNews]);
+	}
+	if (typeof patch.llmBaseUrl === 'string') {
+		updates.push(['radio.llmBaseUrl', patch.llmBaseUrl]);
+	}
+	if (typeof patch.llmModel === 'string') {
+		updates.push(['radio.llmModel', patch.llmModel]);
+	}
+	if (
+		patch.ttsProvider === 'edge' ||
+		patch.ttsProvider === 'azure' ||
+		patch.ttsProvider === 'google' ||
+		patch.ttsProvider === 'openai' ||
+		patch.ttsProvider === 'system'
+	) {
+		updates.push(['radio.ttsProvider', patch.ttsProvider]);
+	}
+	if (typeof patch.ttsRegion === 'string') {
+		updates.push(['radio.ttsRegion', patch.ttsRegion]);
+	}
+	if (typeof patch.ttsStyle === 'string') {
+		updates.push(['radio.ttsStyle', patch.ttsStyle]);
+	}
+	if (typeof patch.ttsBaseUrl === 'string') {
+		updates.push(['radio.ttsBaseUrl', patch.ttsBaseUrl]);
+	}
+	if (typeof patch.ttsModel === 'string') {
+		updates.push(['radio.ttsModel', patch.ttsModel]);
+	}
+	if (typeof patch.ttsVoice === 'string') {
+		updates.push(['radio.ttsVoice', patch.ttsVoice]);
+	}
+	if (typeof patch.ttsSpeed === 'number' && Number.isFinite(patch.ttsSpeed)) {
+		updates.push(['radio.ttsSpeed', patch.ttsSpeed]);
+	}
+	if (typeof patch.voiceVolume === 'number' && Number.isFinite(patch.voiceVolume)) {
+		updates.push(['radio.voiceVolume', patch.voiceVolume]);
+	}
+	const secretUpdate = (
+		key: string,
+		value: unknown,
+	): [string, string] | undefined => {
+		if (value === undefined) {
+			return undefined;
+		}
+		if (value === null) {
+			return [key, ''];
+		}
+		if (typeof value !== 'string') {
+			return undefined;
+		}
+		if (value === '') {
+			return [key, ''];
+		}
+		const trimmed = value.trim();
+		if (!trimmed) {
+			// Whitespace-only input keeps the existing secret.
+			return undefined;
+		}
+		if (trimmed === '__CLEAR__' || trimmed === '__clear__') {
+			return [key, ''];
+		}
+		return [key, trimmed];
+	};
+	const llmKeyUpdate = secretUpdate(
+		'radio.llmApiKey',
+		(patch as { llmApiKey?: unknown }).llmApiKey,
+	);
+	if (llmKeyUpdate) {
+		updates.push(llmKeyUpdate);
+	}
+	const ttsKeyUpdate = secretUpdate(
+		'radio.ttsApiKey',
+		(patch as { ttsApiKey?: unknown }).ttsApiKey,
+	);
+	if (ttsKeyUpdate) {
+		updates.push(ttsKeyUpdate);
+	}
+	const clearPatch = patch as { clearLlmApiKey?: boolean; clearTtsApiKey?: boolean };
+	if (clearPatch.clearLlmApiKey) {
+		updates.push(['radio.llmApiKey', '']);
+	}
+	if (clearPatch.clearTtsApiKey) {
+		updates.push(['radio.ttsApiKey', '']);
+	}
+	for (const [key, value] of updates) {
+		await config.update(key, value, vscode.ConfigurationTarget.Global);
+	}
+	if (patch.enabled === false) {
+		await radioController?.cancelCurrent(true);
+	}
+	void pushAuth();
+	postRadioState();
+}
 
 async function handleMessage(message: InboundMessage, context: vscode.ExtensionContext): Promise<void> {
 	if (!backend || !panel) {
@@ -2491,123 +2609,14 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			radioController?.skipSpeech();
 			return;
 		case 'testRadioBroadcast':
+			if (message.patch && Object.keys(message.patch).length > 0) {
+				await applyRadioConfigPatch(message.patch);
+			}
 			void radioController?.testBroadcast().catch((e) => report(e));
 			return;
-		case 'setRadioConfig': {
-			const patch = message.patch ?? {};
-			const config = vscode.workspace.getConfiguration('music');
-			const updates: Array<[string, unknown]> = [];
-			if (typeof patch.enabled === 'boolean') {
-				updates.push(['radio.enabled', patch.enabled]);
-			}
-			if (patch.transitionStyle === 'serial' || patch.transitionStyle === 'ducking') {
-				updates.push(['radio.transitionStyle', patch.transitionStyle]);
-			}
-			if (typeof patch.stationName === 'string') {
-				updates.push(['radio.stationName', patch.stationName]);
-			}
-			if (typeof patch.hostName === 'string') {
-				updates.push(['radio.hostName', patch.hostName]);
-			}
-			if (typeof patch.city === 'string') {
-				updates.push(['radio.city', patch.city]);
-			}
-			if (typeof patch.includeNews === 'boolean') {
-				updates.push(['radio.includeNews', patch.includeNews]);
-			}
-			if (typeof patch.llmBaseUrl === 'string') {
-				updates.push(['radio.llmBaseUrl', patch.llmBaseUrl]);
-			}
-			if (typeof patch.llmModel === 'string') {
-				updates.push(['radio.llmModel', patch.llmModel]);
-			}
-			if (
-				patch.ttsProvider === 'edge' ||
-				patch.ttsProvider === 'azure' ||
-				patch.ttsProvider === 'google' ||
-				patch.ttsProvider === 'openai' ||
-				patch.ttsProvider === 'system'
-			) {
-				updates.push(['radio.ttsProvider', patch.ttsProvider]);
-			}
-			if (typeof patch.ttsRegion === 'string') {
-				updates.push(['radio.ttsRegion', patch.ttsRegion]);
-			}
-			if (typeof patch.ttsStyle === 'string') {
-				updates.push(['radio.ttsStyle', patch.ttsStyle]);
-			}
-			if (typeof patch.ttsBaseUrl === 'string') {
-				updates.push(['radio.ttsBaseUrl', patch.ttsBaseUrl]);
-			}
-			if (typeof patch.ttsModel === 'string') {
-				updates.push(['radio.ttsModel', patch.ttsModel]);
-			}
-			if (typeof patch.ttsVoice === 'string') {
-				updates.push(['radio.ttsVoice', patch.ttsVoice]);
-			}
-			if (typeof patch.ttsSpeed === 'number' && Number.isFinite(patch.ttsSpeed)) {
-				updates.push(['radio.ttsSpeed', patch.ttsSpeed]);
-			}
-			if (typeof patch.voiceVolume === 'number' && Number.isFinite(patch.voiceVolume)) {
-				updates.push(['radio.voiceVolume', patch.voiceVolume]);
-			}
-			const secretUpdate = (
-				key: string,
-				value: unknown,
-			): [string, string] | undefined => {
-				if (value === undefined) {
-					return undefined;
-				}
-				if (value === null) {
-					return [key, ''];
-				}
-				if (typeof value !== 'string') {
-					return undefined;
-				}
-				if (value === '') {
-					return [key, ''];
-				}
-				const trimmed = value.trim();
-				if (!trimmed) {
-					// Whitespace-only input keeps the existing secret.
-					return undefined;
-				}
-				if (trimmed === '__CLEAR__' || trimmed === '__clear__') {
-					return [key, ''];
-				}
-				return [key, trimmed];
-			};
-			const llmKeyUpdate = secretUpdate(
-				'radio.llmApiKey',
-				(patch as { llmApiKey?: unknown }).llmApiKey,
-			);
-			if (llmKeyUpdate) {
-				updates.push(llmKeyUpdate);
-			}
-			const ttsKeyUpdate = secretUpdate(
-				'radio.ttsApiKey',
-				(patch as { ttsApiKey?: unknown }).ttsApiKey,
-			);
-			if (ttsKeyUpdate) {
-				updates.push(ttsKeyUpdate);
-			}
-			const clearPatch = patch as { clearLlmApiKey?: boolean; clearTtsApiKey?: boolean };
-			if (clearPatch.clearLlmApiKey) {
-				updates.push(['radio.llmApiKey', '']);
-			}
-			if (clearPatch.clearTtsApiKey) {
-				updates.push(['radio.ttsApiKey', '']);
-			}
-			for (const [key, value] of updates) {
-				await config.update(key, value, vscode.ConfigurationTarget.Global);
-			}
-			if (patch.enabled === false) {
-				await radioController?.cancelCurrent(true);
-			}
-			void pushAuth();
-			postRadioState();
+		case 'setRadioConfig':
+			await applyRadioConfigPatch(message.patch ?? {});
 			return;
-		}
 		case 'toggle':
 			return togglePlayPause();
 		case 'next':
