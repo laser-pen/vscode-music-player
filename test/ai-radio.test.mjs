@@ -17,7 +17,12 @@ const {
 	resetBriefingCaches,
 } = require('../out/radio/briefing.js');
 const { buildFallbackScript, generateRadioScript } = require('../out/radio/script.js');
-const { RadioVoiceEngine, resolveVoiceForProvider } = require('../out/radio/tts.js');
+const {
+	RadioVoiceEngine,
+	resolveVoiceForProvider,
+	resolveDashScopeVoice,
+	normalizeDashScopeSpeechUrls,
+} = require('../out/radio/tts.js');
 const {
 	EDGE_SEC_MS_GEC_VERSION,
 	EDGE_TRUSTED_CLIENT_TOKEN,
@@ -1794,6 +1799,7 @@ describe('Cross-provider voice normalization and TTS settings contract', () => {
 			'edge',
 			'azure',
 			'google',
+			'dashscope',
 			'openai',
 			'system',
 		]);
@@ -1811,9 +1817,9 @@ describe('Cross-provider voice normalization and TTS settings contract', () => {
 		}
 		assert.match(
 			source,
-			/RADIO_TTS_PROVIDER_VALUES\s*=\s*\['edge',\s*'azure',\s*'google',\s*'openai',\s*'system'\]/,
+			/RADIO_TTS_PROVIDER_VALUES\s*=\s*\['edge',\s*'azure',\s*'google',\s*'dashscope',\s*'openai',\s*'system'\]/,
 		);
-		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
+		for (const provider of ['edge', 'azure', 'google', 'dashscope', 'openai', 'system']) {
 			assert.match(
 				source,
 				new RegExp(`\\{ value: '${provider}', label:`),
@@ -2038,7 +2044,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(providerChange, /applyProviderUi\(ttsProviderSelect\.value, true\);/);
 		assert.match(
 			providerChange,
-			/send\(\{\s*type: 'setRadioConfig',\s*patch: \{ ttsProvider: ttsProviderSelect\.value, ttsVoice: ttsVoiceInput\.value\.trim\(\) \},?\s*\}\);/,
+			/send\(\{\s*type: 'setRadioConfig',\s*patch: \{\s*ttsProvider: ttsProviderSelect\.value,\s*ttsVoice: nextVoice,\s*ttsModel: nextModel,?\s*\},?\s*\}\);/,
 		);
 
 		const voiceComboBlock = sliceBetween(
@@ -2153,7 +2159,10 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 	it('media/view/main.js preserves TTS provider, region, style IDs, presets, and provider notes', () => {
 		const source = readSource('media', 'view', 'main.js');
 
-		assert.match(source, /const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'openai', 'system'\];/);
+		assert.match(
+			source,
+			/const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'dashscope', 'openai', 'system'\];/,
+		);
 		for (const id of [
 			'radio-cfg-tts-provider',
 			'radio-cfg-tts-voice',
@@ -2176,8 +2185,12 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(source, /makeField\('音色 \(Voice ID\)', ttsVoiceCombo\.wrap\);/);
 
 		const notesBlock = sliceBetween(source, 'const RADIO_TTS_PROVIDER_NOTES = {', '\n};');
-		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
-			assert.match(notesBlock, new RegExp(`\\t${provider}: '[^']+'`), `missing provider note for ${provider}`);
+		for (const provider of ['edge', 'azure', 'google', 'dashscope', 'openai', 'system']) {
+			assert.match(
+				notesBlock,
+				new RegExp(`\\t${provider}:\\s*'[^']+'`),
+				`missing provider note for ${provider}`,
+			);
 		}
 
 		assert.match(
@@ -2196,7 +2209,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		}
 
 		const providerSelectBlock = sliceBetween(source, 'const ttsProviderSelect = makeSelect(', 'const ttsProviderNote');
-		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
+		for (const provider of ['edge', 'azure', 'google', 'dashscope', 'openai', 'system']) {
 			assert.match(
 				providerSelectBlock,
 				new RegExp(`\\{ value: '${provider}', label: '[^']+' \\}`),
@@ -2208,6 +2221,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(visibilityBlock, /edge: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
 		assert.match(visibilityBlock, /azure: \{ baseUrl: true, model: false, region: true, style: true, key: true \}/);
 		assert.match(visibilityBlock, /google: \{ baseUrl: true, model: false, region: false, style: false, key: true \}/);
+		assert.match(visibilityBlock, /dashscope: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
 		assert.match(visibilityBlock, /openai: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
 		assert.match(visibilityBlock, /system: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
 
@@ -2237,6 +2251,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		for (const provider of ['google', 'openai', 'system']) {
 			assert.match(voicePresets, new RegExp(`\\t${provider}: \\[`), `missing ${provider} voice presets`);
 		}
+		assert.match(voicePresets, /\tdashscope: dashscopeVoicesForModelUi\('qwen-audio-3\.1-tts-flash'\),/);
 		for (const voice of [
 			'cmn-CN-Wavenet-A',
 			'cmn-CN-Wavenet-B',
@@ -3614,5 +3629,573 @@ describe('Windows PowerShell and webview sanity', () => {
 			encoding: 'utf8',
 		});
 		assert.equal(check.status, 0, check.stderr || check.stdout);
+	});
+});
+
+describe('Run 14 DashScope native TTS provider', () => {
+	function makeProbeFetch(handler) {
+		const calls = [];
+		const fetchImpl = async (input, init = {}) => {
+			const record = {
+				url: typeof input === 'string' ? input : String(input),
+				method: String(init.method || 'GET').toUpperCase(),
+				headers: headersToObject(init.headers),
+			};
+			calls.push(record);
+			const response = await handler(record, calls.length - 1);
+			if (!response) {
+				throw new Error(`Unhandled probe fetch for ${record.method} ${record.url}`);
+			}
+			return response;
+		};
+		return { calls, fetchImpl };
+	}
+
+	function downloadResponse(status, bytes, contentType) {
+		return {
+			ok: status >= 200 && status < 300,
+			status,
+			headers: {
+				get: (name) => (String(name).toLowerCase() === 'content-type' ? contentType ?? null : null),
+			},
+			arrayBuffer: async () => bytes,
+			text: async () => bytes.toString('utf8'),
+		};
+	}
+
+	function makeDashScopeEngine(cacheDir) {
+		return new RadioVoiceEngine({
+			windowsAudioScriptPath: path.join(cacheDir, 'missing-radio-audio.ps1'),
+			cacheDir,
+		});
+	}
+
+	it('normalizeDashScopeSpeechUrls preserves exact service URLs and routes models to primary/fallback endpoints', () => {
+		const exactSpeech = 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer';
+		assert.deepEqual(normalizeDashScopeSpeechUrls(exactSpeech, 'qwen-audio-3.1-tts-flash'), [exactSpeech]);
+		const exactMultimodal = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation';
+		assert.deepEqual(normalizeDashScopeSpeechUrls(`${exactMultimodal}/`, 'qwen3-tts-flash'), [exactMultimodal]);
+
+		const audioPrimary = [
+			'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer',
+			'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+		];
+		const qwen3Primary = [
+			'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+			'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer',
+		];
+
+		assert.deepEqual(
+			normalizeDashScopeSpeechUrls('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-audio-3.1-tts-flash'),
+			audioPrimary,
+		);
+		assert.deepEqual(
+			normalizeDashScopeSpeechUrls('https://dashscope.aliyuncs.com/compatible-mode/v1/', 'qwen3-tts-flash'),
+			qwen3Primary,
+		);
+		assert.deepEqual(normalizeDashScopeSpeechUrls('', 'qwen-audio-3.1-tts-flash'), audioPrimary);
+		assert.deepEqual(normalizeDashScopeSpeechUrls('   ', 'qwen3-tts-flash'), qwen3Primary);
+		assert.deepEqual(normalizeDashScopeSpeechUrls('https://dashscope.aliyuncs.com/api/v1', 'cosyvoice-v2'), audioPrimary);
+	});
+
+	it('resolveDashScopeVoice and resolveVoiceForProvider pick model defaults and reject foreign voice IDs', () => {
+		assert.equal(resolveDashScopeVoice(undefined, undefined), 'longanhuan_v3.1');
+		assert.equal(resolveDashScopeVoice('qwen-audio-3.1-tts-flash', ''), 'longanhuan_v3.1');
+		assert.equal(resolveDashScopeVoice('qwen3-tts-flash', '   '), 'Cherry');
+		assert.equal(resolveDashScopeVoice('cosyvoice-v2', undefined), 'longmiao');
+		assert.equal(resolveDashScopeVoice('qwen-audio-3.1-tts-flash', 'zh-CN-XiaoxiaoNeural'), 'longanhuan_v3.1');
+		assert.equal(resolveDashScopeVoice('qwen3-tts-flash', 'zh-CN-YunxiNeural'), 'Cherry');
+		assert.equal(resolveDashScopeVoice('cosyvoice-v2', 'cmn-CN-Wavenet-A'), 'longmiao');
+		assert.equal(
+			resolveDashScopeVoice(
+				'qwen-audio-3.1-tts-flash',
+				'Microsoft Server Speech Text to Speech Voice (zh-CN, XiaoxiaoNeural)',
+			),
+			'longanhuan_v3.1',
+		);
+		assert.equal(resolveDashScopeVoice('qwen-audio-3.1-tts-flash', 'longxiaochun_v3.1'), 'longxiaochun_v3.1');
+		assert.equal(resolveDashScopeVoice('qwen3-tts-flash', 'Cherry'), 'Cherry');
+		assert.equal(resolveDashScopeVoice('qwen-audio-3.1-tts-flash', 'my-custom-voice-id'), 'my-custom-voice-id');
+
+		assert.equal(resolveVoiceForProvider('dashscope', ''), 'longanhuan_v3.1');
+		assert.equal(resolveVoiceForProvider('dashscope', 'zh-CN-XiaoxiaoNeural'), 'longanhuan_v3.1');
+		assert.equal(resolveVoiceForProvider('dashscope', 'cmn-CN-Wavenet-A'), 'longanhuan_v3.1');
+		assert.equal(resolveVoiceForProvider('dashscope', 'Cherry'), 'Cherry');
+		assert.equal(resolveVoiceForProvider('dashscope', 'custom-private-voice'), 'custom-private-voice');
+	});
+
+	it('synthesizes DashScope speech from output.audio.url and downloads .wav audio with bearer auth', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-url-');
+		const audioBytes = Buffer.from('RIFF-dashscope-wav-payload');
+		const { calls } = useFetch((record) => {
+			if (record.method === 'POST') {
+				return jsonResponse(200, {
+					output: { audio: { url: 'https://cdn.example.com/dashscope/clip.wav' } },
+				});
+			}
+			if (record.method === 'GET' && record.url === 'https://cdn.example.com/dashscope/clip.wav') {
+				return downloadResponse(200, audioBytes, '');
+			}
+			return errorResponse(404);
+		});
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-key',
+			llmApiKey: 'sk-llm-must-not-leak',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: '',
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await engine.synthesize('欢迎收听 DashScope 电台。', config, new AbortController().signal);
+			assert.equal(calls.length, 2);
+			assert.equal(calls[0].method, 'POST');
+			assert.equal(calls[0].url, 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer');
+			assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-dash-key');
+			assert.equal(headerOf(calls[0], 'content-type'), 'application/json');
+			assert.deepEqual(JSON.parse(calls[0].body), {
+				model: 'qwen-audio-3.1-tts-flash',
+				input: {
+					text: '欢迎收听 DashScope 电台。',
+					voice: 'longanhuan_v3.1',
+					format: 'mp3',
+					sample_rate: 24000,
+				},
+			});
+			assert.equal(calls[1].method, 'GET');
+			assert.equal(calls[1].url, 'https://cdn.example.com/dashscope/clip.wav');
+			assert.equal(clip.engineLabel, 'DashScope · qwen-audio-3.1-tts-flash/longanhuan_v3.1');
+			assert.ok(clip.engineLabel.startsWith('DashScope'));
+			assert.equal(clip.temporary, true);
+			assert.ok(clip.path && clip.path.endsWith('.wav'));
+			assert.deepEqual(fs.readFileSync(clip.path), audioBytes);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('detects DashScope downloaded .mp3 from Content-Type and .wav from RIFF bytes', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-ext-');
+		const mp3Bytes = Buffer.from('ID3-dashscope-mp3-payload');
+		const mp3Config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-ext',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: 'Cherry',
+		});
+
+		useFetch((record) => {
+			if (record.method === 'POST') {
+				return jsonResponse(200, { output: { audio: { url: 'https://cdn.example.com/dashscope/audio?id=42' } } });
+			}
+			return downloadResponse(200, mp3Bytes, 'audio/mpeg');
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const mp3Clip = await engine.synthesize('Content-Type 检测。', mp3Config, new AbortController().signal);
+			assert.ok(mp3Clip.path && mp3Clip.path.endsWith('.mp3'));
+			assert.deepEqual(fs.readFileSync(mp3Clip.path), mp3Bytes);
+		} finally {
+			engine.dispose();
+		}
+
+		const wavBytes = Buffer.from('RIFF-dashscope-riff-payload');
+		useFetch((record) => {
+			if (record.method === 'POST') {
+				return jsonResponse(200, { output: { audio: { url: 'https://cdn.example.com/dashscope/audio?id=43' } } });
+			}
+			return downloadResponse(200, wavBytes, 'application/octet-stream');
+		});
+		const riffEngine = makeDashScopeEngine(cacheDir);
+		try {
+			const wavClip = await riffEngine.synthesize('RIFF 检测。', mp3Config, new AbortController().signal);
+			assert.ok(wavClip.path && wavClip.path.endsWith('.wav'));
+			assert.deepEqual(fs.readFileSync(wavClip.path), wavBytes);
+		} finally {
+			riffEngine.dispose();
+		}
+	});
+
+	it('synthesizes DashScope speech from inline output.audio.data base64', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-inline-');
+		const audioBytes = Buffer.from('ID3-dashscope-inline-mp3');
+		const { calls } = useFetch((record) => {
+			if (record.method === 'POST') {
+				return jsonResponse(200, { output: { audio: { data: audioBytes.toString('base64') } } });
+			}
+			return errorResponse(404);
+		});
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-inline',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: 'longxiaochun_v3.1',
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await engine.synthesize('内联音频测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 1);
+			assert.equal(calls[0].url, 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer');
+			assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-dash-inline');
+			assert.deepEqual(JSON.parse(calls[0].body), {
+				model: 'qwen-audio-3.1-tts-flash',
+				input: {
+					text: '内联音频测试。',
+					voice: 'longxiaochun_v3.1',
+					format: 'mp3',
+					sample_rate: 24000,
+				},
+			});
+			assert.equal(clip.engineLabel, 'DashScope · qwen-audio-3.1-tts-flash/longxiaochun_v3.1');
+			assert.ok(clip.path && clip.path.endsWith('.mp3'));
+			assert.deepEqual(fs.readFileSync(clip.path), audioBytes);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('falls back to the second DashScope path when the primary returns HTTP 404', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-404-');
+		const audioBytes = Buffer.from('ID3-dashscope-fallback-mp3');
+		const { calls } = useFetch((record, index) => {
+			if (index === 0) {
+				return errorResponse(404);
+			}
+			if (index === 1) {
+				return jsonResponse(200, { output: { audio: { data: audioBytes.toString('base64') } } });
+			}
+			return errorResponse(404);
+		});
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-fallback',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen3-tts-flash',
+			ttsVoice: 'Cherry',
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await engine.synthesize('404 路径回退测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 2);
+			assert.equal(
+				calls[0].url,
+				'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+			);
+			assert.equal(
+				calls[1].url,
+				'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer',
+			);
+			assert.deepEqual(JSON.parse(calls[0].body), {
+				model: 'qwen3-tts-flash',
+				input: { text: '404 路径回退测试。', voice: 'Cherry', language_type: 'Chinese' },
+			});
+			assert.deepEqual(JSON.parse(calls[1].body), {
+				model: 'qwen3-tts-flash',
+				input: { text: '404 路径回退测试。', voice: 'Cherry', format: 'mp3', sample_rate: 24000 },
+			});
+			assert.equal(clip.engineLabel, 'DashScope · qwen3-tts-flash/Cherry');
+			assert.ok(clip.path && clip.path.endsWith('.mp3'));
+			assert.deepEqual(fs.readFileSync(clip.path), audioBytes);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('retries DashScope with a minimal body when HTTP 400 rejects the primary payload', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-400-');
+		const audioBytes = Buffer.from('ID3-dashscope-retry-mp3');
+		const { calls } = useFetch((record, index) => {
+			if (index === 0) {
+				return jsonResponse(400, { code: 'InvalidParameter', message: 'format unsupported' });
+			}
+			if (index === 1) {
+				return jsonResponse(200, { output: { audio: { data: audioBytes.toString('base64') } } });
+			}
+			return errorResponse(404);
+		});
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-retry',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: 'longxiaochun_v3.1',
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await engine.synthesize('400 精简重试测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 2);
+			assert.equal(calls[0].url, calls[1].url);
+			assert.deepEqual(JSON.parse(calls[0].body), {
+				model: 'qwen-audio-3.1-tts-flash',
+				input: {
+					text: '400 精简重试测试。',
+					voice: 'longxiaochun_v3.1',
+					format: 'mp3',
+					sample_rate: 24000,
+				},
+			});
+			assert.deepEqual(JSON.parse(calls[1].body), {
+				model: 'qwen-audio-3.1-tts-flash',
+				input: { text: '400 精简重试测试。', voice: 'longxiaochun_v3.1' },
+			});
+			assert.equal(clip.engineLabel, 'DashScope · qwen-audio-3.1-tts-flash/longxiaochun_v3.1');
+			assert.deepEqual(fs.readFileSync(clip.path), audioBytes);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('does not leak llmApiKey into DashScope TTS and falls back with a clear reason', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-key-');
+		const { calls } = useFetch(() => errorResponse(500));
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: '',
+			llmApiKey: 'sk-llm-must-not-leak',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: '',
+		});
+		const engine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await engine.synthesize('密钥隔离测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 0);
+			assert.equal(clip.textOnly, true);
+			assert.equal(clip.temporary, false);
+			assert.equal(clip.engineLabel, '系统文字播报');
+			assert.equal(clip.fallbackReason, 'DashScope TTS requires music.radio.ttsApiKey');
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('surfaces DashScope JSON message and code details on failures', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-errors-');
+		const baseConfig = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-errors',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: '',
+		});
+
+		useFetch(() => jsonResponse(500, { code: 'Throttling', message: 'DashScope quota exceeded' }));
+		const messageEngine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await messageEngine.synthesize('错误消息测试。', baseConfig, new AbortController().signal);
+			assert.equal(clip.textOnly, true);
+			assert.equal(clip.engineLabel, '系统文字播报');
+			assert.equal(clip.fallbackReason, 'DashScope TTS HTTP 500: DashScope quota exceeded');
+		} finally {
+			messageEngine.dispose();
+		}
+
+		const { calls } = useFetch(() => jsonResponse(401, { code: 'InvalidApiKey' }));
+		const codeEngine = makeDashScopeEngine(cacheDir);
+		try {
+			const clip = await codeEngine.synthesize('错误代码测试。', baseConfig, new AbortController().signal);
+			assert.equal(calls.length, 1);
+			assert.equal(clip.textOnly, true);
+			assert.equal(clip.fallbackReason, 'DashScope TTS HTTP 401: InvalidApiKey');
+		} finally {
+			codeEngine.dispose();
+		}
+	});
+
+	it('detectFallbackUsed distinguishes DashScope labels from system fallback', () => {
+		assert.equal(
+			detectFallbackUsed('dashscope', 'DashScope · qwen-audio-3.1-tts-flash/longanhuan_v3.1'),
+			false,
+		);
+		assert.equal(detectFallbackUsed('dashscope', 'dashscope · qwen3-tts-flash/Cherry'), false);
+		assert.equal(detectFallbackUsed('dashscope', '系统文字播报'), true);
+		assert.equal(detectFallbackUsed('dashscope', 'OpenAI TTS · tts-1/alloy'), true);
+		assert.equal(detectFallbackUsed('dashscope', undefined), true);
+	});
+
+	it('probes DashScope compatible-mode /models and keeps built-in native voices', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			if (url === 'https://dashscope.aliyuncs.com/compatible-mode/v1/models') {
+				return jsonResponse(200, {
+					data: [
+						{ id: 'qwen-audio-3.1-tts-flash' },
+						{ id: 'qwen3-tts-flash' },
+						{ id: 'qwen-plus' },
+					],
+				});
+			}
+			return errorResponse(404);
+		});
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'dashscope',
+				baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+				apiKey: 'sk-dash-probe',
+				model: 'qwen-audio-3.1-tts-flash',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, true);
+		assert.equal(result.provider, 'dashscope');
+		assert.equal(result.modelsSource, 'api');
+		assert.equal(result.voicesSource, 'vendor-preset');
+		assert.equal(result.vendorHint, '阿里云百炼 / DashScope');
+		assert.deepEqual(
+			result.recommendedModels.map((model) => model.value),
+			['qwen-audio-3.1-tts-flash', 'qwen3-tts-flash'],
+		);
+		assert.deepEqual(
+			result.voices.slice(0, 2).map((voice) => voice.value),
+			['longanhuan_v3.1', 'longanfengyue_v3.1'],
+		);
+		assert.equal(result.voices[0].group, 'Qwen-Audio-3.1 推荐音色');
+		assert.deepEqual(
+			calls.map((call) => call.url),
+			['https://dashscope.aliyuncs.com/compatible-mode/v1/models'],
+		);
+		assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-dash-probe');
+	});
+
+	it('gracefully loads built-in DashScope models and voices when /models returns 404', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(() => errorResponse(404));
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'dashscope',
+				baseUrl: 'https://custom.example.com/compatible-mode/v1',
+				apiKey: 'sk-dash-probe',
+				model: 'qwen-audio-3.1-tts-flash',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, true);
+		assert.equal(result.modelsSource, 'none');
+		assert.equal(result.voicesSource, 'vendor-preset');
+		assert.equal(result.vendorHint, '阿里云百炼 / DashScope');
+		assert.equal(result.models[0].value, 'qwen-audio-3.1-tts-flash');
+		assert.equal(result.models[0].group, '推荐语音模型');
+		assert.ok(result.models.some((model) => model.value === 'qwen3-tts-flash'));
+		assert.equal(result.voices[0].value, 'longanhuan_v3.1');
+		assert.equal(result.voices[0].group, 'Qwen-Audio-3.1 推荐音色');
+		assert.match(result.summary, /未开放模型列表接口/);
+		assert.deepEqual(
+			calls.map((call) => call.url),
+			['https://custom.example.com/compatible-mode/v1/models'],
+		);
+	});
+
+	it('reports DashScope 401 auth errors during probe', async () => {
+		const { fetchImpl } = makeProbeFetch(() =>
+			jsonResponse(401, { error: { message: 'Invalid API key' } }),
+		);
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'dashscope',
+				baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+				apiKey: 'sk-bad',
+				model: 'qwen-audio-3.1-tts-flash',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, false);
+		assert.equal(result.error, '鉴权失败 (HTTP 401)');
+		assert.equal(result.summary, '探测失败：鉴权失败 (HTTP 401)');
+		assert.equal(result.modelsSource, 'none');
+		assert.ok(result.models.length > 0);
+	});
+
+	it('orders DashScope voices by model between qwen-audio-3.1-tts-flash and qwen3-tts-flash', async () => {
+		const { fetchImpl } = makeProbeFetch(() => errorResponse(404));
+		const audioResult = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'dashscope',
+				baseUrl: 'https://dashscope.aliyuncs.com',
+				apiKey: 'sk-probe',
+				model: 'qwen-audio-3.1-tts-flash',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		const qwen3Result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'dashscope',
+				baseUrl: 'https://dashscope.aliyuncs.com',
+				apiKey: 'sk-probe',
+				model: 'qwen3-tts-flash',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(audioResult.voices[0].value, 'longanhuan_v3.1');
+		assert.equal(audioResult.voices[0].group, 'Qwen-Audio-3.1 推荐音色');
+		assert.ok(audioResult.voices.findIndex((voice) => voice.value === 'Cherry') > 0);
+		assert.equal(qwen3Result.voices[0].value, 'Cherry');
+		assert.equal(qwen3Result.voices[0].group, 'Qwen3-TTS 推荐音色');
+		assert.ok(qwen3Result.voices.findIndex((voice) => voice.value === 'longanhuan_v3.1') > 0);
+	});
+
+	it('wires dashscope into package.json, extension.ts, and main.js with refined OpenAI-compatible copy', () => {
+		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+		const properties = pkg.contributes.configuration.properties;
+		assert.deepEqual(properties['music.radio.ttsProvider'].enum, [
+			'edge',
+			'azure',
+			'google',
+			'dashscope',
+			'openai',
+			'system',
+		]);
+		assert.match(
+			properties['music.radio.ttsProvider'].description,
+			/dashscope \(Alibaba Cloud DashScope \/ Qwen native TTS\)/,
+		);
+		assert.match(
+			properties['music.radio.ttsProvider'].description,
+			/openai \(standard OpenAI-compatible \/audio\/speech endpoints\)/,
+		);
+
+		const extension = fs.readFileSync(path.join(ROOT, 'src', 'extension.ts'), 'utf8');
+		assert.match(extension, /rawProvider === 'dashscope'/);
+		assert.match(extension, /patch\.ttsProvider === 'dashscope'/);
+
+		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
+		const mainJs = fs.readFileSync(mainJsPath, 'utf8');
+		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
+		assert.equal(check.status, 0, check.stderr || check.stdout);
+		assert.match(
+			mainJs,
+			/const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'dashscope', 'openai', 'system'\];/,
+		);
+		const dashScopeOption = /\{ value: 'dashscope', label: '([^']+)' \}/.exec(mainJs);
+		assert.ok(dashScopeOption, 'missing DashScope TTS provider option');
+		assert.match(dashScopeOption[1], /阿里云百炼 \/ 千问 TTS（DashScope 原生）/);
+		const openAiOption = /\{ value: 'openai', label: '([^']+)' \}/.exec(mainJs);
+		assert.ok(openAiOption, 'missing OpenAI-compatible TTS provider option');
+		assert.doesNotMatch(openAiOption[1], /千问|Qwen|DashScope/);
+		assert.match(openAiOption[1], /OpenAI 兼容 API/);
+		assert.match(openAiOption[1], /SiliconFlow/);
+		assert.match(
+			mainJs,
+			/dashscope: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/,
+		);
+		assert.match(mainJs, /function dashscopeVoicesForModelUi\(model\)/);
+		assert.match(mainJs, /dashscopeVoicesForModelUi\(ttsModelInput\.value\)/);
+
+		const notesBlock = mainJs.slice(
+			mainJs.indexOf('const RADIO_TTS_PROVIDER_NOTES = {'),
+			mainJs.indexOf('const RADIO_DASHSCOPE_MODELS = ['),
+		);
+		assert.match(notesBlock, /dashscope:\s*\n?\s*'[^']+'/);
+		assert.match(notesBlock, /openai: '支持标准 OpenAI \/v1\/audio\/speech 兼容接口[^']*千问/);
 	});
 });

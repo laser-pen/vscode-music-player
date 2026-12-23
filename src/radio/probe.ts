@@ -79,6 +79,54 @@ const SILICONFLOW_VOICE_PRESETS: Array<[string, string]> = [
 	['FunAudioLLM/CosyVoice2-0.5B:diana', 'diana · 知性女声'],
 ];
 
+const DASHSCOPE_MODEL_PRESETS: Array<[string, string]> = [
+	['qwen-audio-3.1-tts-flash', 'qwen-audio-3.1-tts-flash · 超低延迟 / 3.1 新版'],
+	['qwen-audio-3.1-tts-plus', 'qwen-audio-3.1-tts-plus · 高表现力 / 3.1 旗舰'],
+	['qwen3-tts-flash', 'qwen3-tts-flash · Qwen3 多语种快速版'],
+	['qwen-tts', 'qwen-tts · 通义千问语音合成'],
+	['cosyvoice-v2', 'cosyvoice-v2 · CosyVoice v2'],
+];
+
+const DASHSCOPE_QWEN_AUDIO_VOICES: Array<[string, string]> = [
+	['longanhuan_v3.1', 'longanhuan_v3.1 · 欢快自然女声（默认）'],
+	['longanfengyue_v3.1', 'longanfengyue_v3.1 · 温婉古风女声'],
+	['longxiaochun_v3.1', 'longxiaochun_v3.1 · 温柔知性女声'],
+	['longxiaoxia_v3.1', 'longxiaoxia_v3.1 · 亲切自然女声'],
+	['longshuo_v3.1', 'longshuo_v3.1 · 沉稳播报男声'],
+	['longcheng_v3.1', 'longcheng_v3.1 · 阳光青年男声'],
+	['longhua_v3.1', 'longhua_v3.1 · 活泼灵动女声'],
+	['longwan_v3.1', 'longwan_v3.1 · 大气播音女声'],
+];
+
+const DASHSCOPE_QWEN3_VOICES: Array<[string, string]> = [
+	['Cherry', 'Cherry · 阳光亲切女声'],
+	['Serena', 'Serena · 温柔知性女声'],
+	['Ethan', 'Ethan · 沉稳阳光男声'],
+	['Chelsie', 'Chelsie · 甜美清新女声'],
+	['Vivian', 'Vivian · 自然活力女声'],
+	['Ryan', 'Ryan · 播音质感男声'],
+	['Dylan', 'Dylan · 北京青年男声'],
+	['Eric', 'Eric · 四川风趣男声'],
+	['Uncle_Fu', 'Uncle_Fu · 磁性大叔男声'],
+];
+
+export function dashscopeVoicesForModel(model?: string): ProbeOption[] {
+	const qwenAudio = DASHSCOPE_QWEN_AUDIO_VOICES.map(([value, label]) => ({
+		value,
+		label,
+		group: 'Qwen-Audio-3.1 推荐音色',
+	}));
+	const qwen3 = DASHSCOPE_QWEN3_VOICES.map(([value, label]) => ({
+		value,
+		label,
+		group: 'Qwen3-TTS 推荐音色',
+	}));
+	if (/qwen3-tts|qwen-tts/i.test(model || '')) {
+		return [...qwen3, ...qwenAudio];
+	}
+	return [...qwenAudio, ...qwen3];
+}
+
 const OPENAI_VOICE_PRESETS: Array<[string, string]> = [
 	['alloy', 'alloy · 中性平衡'],
 	['ash', 'ash · 清晰稳重'],
@@ -660,6 +708,102 @@ async function probeOpenAiTts(
 	};
 }
 
+async function probeDashScopeTts(
+	request: RadioProbeRequest,
+	savedConfig: RadioConfig,
+	opts: ProbeFetchOptions,
+): Promise<RadioProbeResult> {
+	const apiKey = request.apiKey?.trim() || savedConfig.ttsApiKey?.trim() || '';
+	const baseUrl = request.baseUrl?.trim() || savedConfig.ttsBaseUrl?.trim() || '';
+	const model = request.model?.trim() || savedConfig.ttsModel?.trim() || 'qwen-audio-3.1-tts-flash';
+	const voices = dashscopeVoicesForModel(model);
+	const builtinModels: ProbeOption[] = DASHSCOPE_MODEL_PRESETS.map(([value, label]) => ({
+		value,
+		label,
+		group: '推荐语音模型',
+	}));
+	const vendorHint = '阿里云百炼 / DashScope';
+	const base: RadioProbeResult = {
+		target: 'tts',
+		provider: 'dashscope',
+		ok: false,
+		models: builtinModels,
+		recommendedModels: builtinModels,
+		voices,
+		modelsSource: 'none',
+		voicesSource: 'vendor-preset',
+		vendorHint,
+		summary: '',
+	};
+
+	let origin = 'https://dashscope.aliyuncs.com';
+	if (baseUrl) {
+		try {
+			origin = new URL(baseUrl).origin;
+		} catch {
+			origin = 'https://dashscope.aliyuncs.com';
+		}
+	}
+
+	if (!apiKey) {
+		return {
+			...base,
+			ok: true,
+			summary: '已加载阿里云百炼 / 千问推荐模型与音色（填写 API Key 后可尝试探测账户模型）',
+		};
+	}
+
+	const headers: Record<string, string> = {
+		Accept: 'application/json',
+		Authorization: `Bearer ${apiKey}`,
+	};
+	const result = await fetchJson(`${origin}/compatible-mode/v1/models`, headers, opts);
+	if (result.status === 401 || result.status === 403) {
+		const error = `鉴权失败 (HTTP ${result.status})`;
+		return {
+			...base,
+			ok: false,
+			summary: `探测失败：${error}`,
+			error,
+		};
+	}
+	if (result.ok) {
+		const modelIds = extractModelIds(result.data);
+		const recommendedIds = modelIds.filter((id) => {
+			if (!TTS_MODEL_INCLUDE_RE.test(id)) {
+				return false;
+			}
+			if (TTS_PURE_ASR_RE.test(id) && !TTS_SPEECH_RE.test(id)) {
+				return false;
+			}
+			return true;
+		});
+		const { models, recommendedModels } = buildModelOptions(
+			modelIds,
+			recommendedIds,
+			'推荐语音模型',
+			'全部模型',
+			false,
+		);
+		const finalModels = models.length > 0 ? models : builtinModels;
+		const finalRecommended = recommendedModels.length > 0 ? recommendedModels : builtinModels;
+		return {
+			...base,
+			ok: true,
+			models: finalModels,
+			recommendedModels: finalRecommended,
+			modelsSource: 'api',
+			summary: `已探测到 ${finalModels.length} 个模型（推荐 ${finalRecommended.length} 个语音模型）`,
+		};
+	}
+
+	return {
+		...base,
+		ok: true,
+		summary: '当前端点未开放模型列表接口，已加载阿里云百炼 / 千问推荐模型与音色',
+	};
+}
+
 async function probeEdgeTts(opts: ProbeFetchOptions): Promise<RadioProbeResult> {
 	const base: RadioProbeResult = {
 		target: 'tts',
@@ -918,6 +1062,8 @@ export async function probeRadioService(
 			return probeAzureTts(request, savedConfig, options);
 		case 'google':
 			return probeGoogleTts(request, savedConfig, options);
+		case 'dashscope':
+			return probeDashScopeTts(request, savedConfig, options);
 		case 'system':
 			return probeSystemTts();
 		default:

@@ -278,6 +278,7 @@ function readRadioConfig(): RadioConfig {
 		rawProvider === 'edge' ||
 		rawProvider === 'azure' ||
 		rawProvider === 'google' ||
+		rawProvider === 'dashscope' ||
 		rawProvider === 'openai' ||
 		rawProvider === 'system'
 			? rawProvider
@@ -2426,6 +2427,7 @@ async function applyRadioConfigPatch(patch: RadioConfigPatch): Promise<void> {
 		patch.ttsProvider === 'edge' ||
 		patch.ttsProvider === 'azure' ||
 		patch.ttsProvider === 'google' ||
+		patch.ttsProvider === 'dashscope' ||
 		patch.ttsProvider === 'openai' ||
 		patch.ttsProvider === 'system'
 	) {

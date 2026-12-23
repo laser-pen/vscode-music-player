@@ -48,10 +48,61 @@ export function resolveVoiceForProvider(provider: RadioTtsProvider, rawVoice: st
 		}
 		return 'cmn-CN-Wavenet-A';
 	}
+	if (provider === 'dashscope') {
+		return resolveDashScopeVoice(undefined, rawVoice);
+	}
 	if (provider === 'openai') {
 		return voice || 'alloy';
 	}
 	return voice;
+}
+
+export function resolveDashScopeVoice(model: string | undefined, rawVoice: string | undefined): string {
+	const voice = rawVoice?.trim() ?? '';
+	if (
+		voice &&
+		!MICROSOFT_NEURAL_VOICE_RE.test(voice) &&
+		!GOOGLE_VOICE_RE.test(voice) &&
+		!voice.includes('Microsoft Server Speech')
+	) {
+		return voice;
+	}
+	const modelName = model || '';
+	if (/qwen-audio-3\.1/i.test(modelName)) {
+		return 'longanhuan_v3.1';
+	}
+	if (/cosyvoice/i.test(modelName)) {
+		return 'longmiao';
+	}
+	if (/qwen3-tts|qwen-tts/i.test(modelName)) {
+		return 'Cherry';
+	}
+	return 'longanhuan_v3.1';
+}
+
+export function normalizeDashScopeSpeechUrls(baseUrl: string, model: string): string[] {
+	const trimmed = baseUrl.trim().replace(/\/+$/, '');
+	if (/\/api\/v1\/services\//i.test(trimmed)) {
+		return [trimmed];
+	}
+	let root = trimmed;
+	if (!root) {
+		root = 'https://dashscope.aliyuncs.com';
+	} else {
+		const trailingSuffixRe = /\/(?:compatible-mode\/v1|compatible-mode|api\/v1|v1|audio\/speech|models)$/i;
+		while (trailingSuffixRe.test(root)) {
+			root = root.replace(trailingSuffixRe, '');
+		}
+		if (!root) {
+			root = 'https://dashscope.aliyuncs.com';
+		}
+	}
+	const speechSynthesizerUrl = `${root}/api/v1/services/audio/tts/SpeechSynthesizer`;
+	const multimodalUrl = `${root}/api/v1/services/aigc/multimodal-generation/generation`;
+	if (/qwen-audio-3\.1|cosyvoice/i.test(model || '')) {
+		return [speechSynthesizerUrl, multimodalUrl];
+	}
+	return [multimodalUrl, speechSynthesizerUrl];
 }
 
 export function shortVoiceLabel(voice: string): string {
@@ -430,6 +481,8 @@ export class RadioVoiceEngine {
 						return await this.synthesizeAzure(text, config, signal);
 					case 'google':
 						return await this.synthesizeGoogle(text, config, signal);
+					case 'dashscope':
+						return await this.synthesizeDashScope(text, config, signal);
 					case 'openai':
 						return await this.synthesizeOpenAi(text, config, signal);
 				}
@@ -440,7 +493,9 @@ export class RadioVoiceEngine {
 				const label =
 					provider === 'openai'
 						? 'OpenAI-compatible'
-						: provider.charAt(0).toUpperCase() + provider.slice(1);
+						: provider === 'dashscope'
+							? 'DashScope'
+							: provider.charAt(0).toUpperCase() + provider.slice(1);
 				diagnostics.warn(
 					'radio-tts',
 					`${label} TTS failed, falling back to system voice: ${errorMessage(error)}`,
@@ -687,6 +742,159 @@ export class RadioVoiceEngine {
 			throw new Error('empty Google TTS audio response');
 		}
 		return this.saveTempAudio(audio, 'mp3', text, `Google ${voice}`, signal);
+	}
+
+	private async synthesizeDashScope(
+		text: string,
+		config: RadioConfig,
+		signal?: AbortSignal,
+	): Promise<SynthesizedClip> {
+		const apiKey = config.ttsApiKey?.trim() || '';
+		if (!apiKey) {
+			throw new Error('DashScope TTS requires music.radio.ttsApiKey');
+		}
+		const model = config.ttsModel?.trim() || 'qwen-audio-3.1-tts-flash';
+		const voice = resolveDashScopeVoice(model, config.ttsVoice);
+		const urls = normalizeDashScopeSpeechUrls(config.ttsBaseUrl || '', model);
+		const headers: Record<string, string> = {
+			Authorization: `Bearer ${apiKey}`,
+			'Content-Type': 'application/json',
+			Accept: 'application/json',
+		};
+		const buildPrimaryBody = (url: string): string =>
+			/SpeechSynthesizer$/i.test(url)
+				? JSON.stringify({ model, input: { text, voice, format: 'mp3', sample_rate: 24000 } })
+				: JSON.stringify({ model, input: { text, voice, language_type: 'Chinese' } });
+		const minimalBody = JSON.stringify({ model, input: { text, voice } });
+
+		let result: { status: number; ok: boolean; buffer: Buffer; text: string } | undefined;
+		for (let index = 0; index < urls.length; index += 1) {
+			const url = urls[index];
+			let current = await this.postTts(url, buildPrimaryBody(url), headers, signal);
+			if (current.status === 400) {
+				current = await this.postTts(url, minimalBody, headers, signal);
+			}
+			if (current.status === 404 && index < urls.length - 1) {
+				continue;
+			}
+			result = current;
+			break;
+		}
+		if (!result) {
+			throw new Error('DashScope TTS request failed');
+		}
+		if (!result.ok) {
+			let detail = '';
+			try {
+				const parsedErr = JSON.parse(result.text) as {
+					message?: unknown;
+					error?: unknown;
+					code?: unknown;
+				};
+				const errObj = parsedErr?.error;
+				if (typeof parsedErr?.message === 'string') {
+					detail = parsedErr.message;
+				} else if (errObj && typeof errObj === 'object') {
+					const errMessage = (errObj as Record<string, unknown>).message;
+					if (typeof errMessage === 'string') {
+						detail = errMessage;
+					}
+				} else if (typeof errObj === 'string') {
+					detail = errObj;
+				}
+				if (!detail && typeof parsedErr?.code === 'string') {
+					detail = parsedErr.code;
+				}
+			} catch {
+				detail = result.text;
+			}
+			if (!detail) {
+				detail = result.text;
+			}
+			detail = detail.replace(/\s+/g, ' ').trim().slice(0, 200);
+			throw new Error(
+				detail ? `DashScope TTS HTTP ${result.status}: ${detail}` : `DashScope TTS HTTP ${result.status}`,
+			);
+		}
+
+		let parsed: { output?: { audio?: { data?: unknown; url?: unknown } } };
+		try {
+			parsed = JSON.parse(result.text) as typeof parsed;
+		} catch {
+			throw new Error('DashScope TTS returned invalid JSON');
+		}
+		const audio = parsed.output?.audio;
+		const audioData = typeof audio?.data === 'string' ? audio.data.trim() : '';
+		const audioUrl = typeof audio?.url === 'string' ? audio.url.trim() : '';
+
+		let buffer: Buffer;
+		let ext: 'mp3' | 'wav';
+		if (audioData) {
+			buffer = Buffer.from(audioData, 'base64');
+			ext = buffer.slice(0, 4).toString('ascii') === 'RIFF' ? 'wav' : 'mp3';
+		} else if (audioUrl) {
+			const controller = new AbortController();
+			const timer = setTimeout(() => controller.abort(), CLOUD_TTS_TIMEOUT_MS);
+			const onOuter = () => controller.abort();
+			if (signal) {
+				if (signal.aborted) {
+					controller.abort();
+				} else {
+					signal.addEventListener('abort', onOuter, { once: true });
+				}
+			}
+			const combined = controller.signal;
+			try {
+				const dlResponse = await raceAbort(
+					fetch(audioUrl, { method: 'GET', signal: combined }),
+					combined,
+				);
+				const dlStatus = typeof dlResponse?.status === 'number' ? dlResponse.status : 0;
+				const dlOk = Boolean(dlResponse) && dlResponse.ok !== false && dlStatus >= 200 && dlStatus < 300;
+				if (!dlResponse || !dlOk) {
+					throw new Error(`DashScope audio download failed (HTTP ${dlStatus})`);
+				}
+				const candidate = dlResponse as unknown as {
+					arrayBuffer?: () => Promise<ArrayBuffer>;
+					text?: () => Promise<string>;
+				};
+				if (typeof candidate.arrayBuffer === 'function') {
+					buffer = Buffer.from(await raceAbort(candidate.arrayBuffer(), combined));
+				} else if (typeof candidate.text === 'function') {
+					buffer = Buffer.from(await raceAbort(candidate.text(), combined));
+				} else {
+					buffer = Buffer.alloc(0);
+				}
+				if (buffer.length === 0) {
+					throw new Error('DashScope audio download returned empty audio');
+				}
+				const contentType = (dlResponse.headers?.get?.('content-type') || '').toLowerCase();
+				let pathname = '';
+				try {
+					pathname = new URL(audioUrl).pathname.toLowerCase();
+				} catch {
+					pathname = '';
+				}
+				if (contentType.includes('wav')) {
+					ext = 'wav';
+				} else if (contentType.includes('mpeg') || contentType.includes('mp3')) {
+					ext = 'mp3';
+				} else if (/\.wav$/i.test(pathname)) {
+					ext = 'wav';
+				} else if (/\.mp3$/i.test(pathname)) {
+					ext = 'mp3';
+				} else {
+					ext = buffer.slice(0, 4).toString('ascii') === 'RIFF' ? 'wav' : 'mp3';
+				}
+			} finally {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', onOuter);
+			}
+		} else {
+			throw new Error('DashScope TTS returned no audio URL or data');
+		}
+
+		return this.saveTempAudio(buffer, ext, text, `DashScope · ${model}/${voice}`, signal);
 	}
 
 	private async synthesizeOpenAi(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {

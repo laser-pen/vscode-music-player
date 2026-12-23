@@ -197,9 +197,9 @@
         },
         "music.radio.ttsProvider": {
           "type": "string",
-          "enum": ["edge", "azure", "google", "openai", "system"],
+          "enum": ["edge", "azure", "google", "dashscope", "openai", "system"],
           "default": "edge",
-          "description": "TTS provider for AI Radio narration: edge (free Microsoft neural voices, recommended), azure (500k free chars/mo with SSML emotion), google (1M free chars/mo), openai (OpenAI-compatible /audio/speech), or system (local OS voice)."
+          "description": "TTS provider for AI Radio narration: edge (free Microsoft neural voices, recommended), azure (500k free chars/mo with SSML emotion), google (1M free chars/mo), dashscope (Alibaba Cloud DashScope / Qwen native TTS), openai (standard OpenAI-compatible /audio/speech endpoints), or system (local OS voice)."
         },
         "music.radio.ttsRegion": {
           "type": "string",

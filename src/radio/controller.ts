@@ -104,6 +104,8 @@ export function detectFallbackUsed(provider: RadioTtsProvider, engineLabel: stri
 			return !/^Azure\b/i.test(engineLabel);
 		case 'google':
 			return !/^Google\b/i.test(engineLabel);
+		case 'dashscope':
+			return !/^DashScope\b/i.test(engineLabel);
 		case 'openai':
 			return !/^OpenAI/i.test(engineLabel);
 		default:

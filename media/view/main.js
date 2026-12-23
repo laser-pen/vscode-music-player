@@ -7915,7 +7915,8 @@ function renderSettings() {
 				{ value: 'edge', label: 'Edge TTS（免费 · 400+ 音色 · 推荐）' },
 				{ value: 'azure', label: 'Azure TTS（每月 50 万字符免费 · 支持情感）' },
 				{ value: 'google', label: 'Google Cloud TTS（每月 100 万字符免费）' },
-				{ value: 'openai', label: 'OpenAI 兼容 API（千问 / SiliconFlow / Kokoro）' },
+				{ value: 'dashscope', label: '阿里云百炼 / 千问 TTS（DashScope 原生）' },
+				{ value: 'openai', label: 'OpenAI 兼容 API（SiliconFlow / OpenAI / Kokoro）' },
 				{ value: 'system', label: '系统本地语音（Windows 瑶瑶 / macOS）' },
 			],
 			initialProvider,
@@ -7931,9 +7932,11 @@ function renderSettings() {
 			options:
 				initialProvider === 'openai'
 					? initialOpenAiVendor.voices
-					: (RADIO_VOICE_PRESETS[initialProvider] || RADIO_VOICE_PRESETS.edge).filter(
-							(opt) => opt.value !== '__custom__',
-						),
+					: initialProvider === 'dashscope'
+						? dashscopeVoicesForModelUi(cfg.ttsModel || '')
+						: (RADIO_VOICE_PRESETS[initialProvider] || RADIO_VOICE_PRESETS.edge).filter(
+								(opt) => opt.value !== '__custom__',
+							),
 			onSelect: (opt) => handleVoiceSelect(opt),
 		});
 		const ttsVoiceInput = ttsVoiceCombo.input;
@@ -7950,7 +7953,7 @@ function renderSettings() {
 			options: initialOpenAiVendor.models,
 			onSelect: () => {
 				markDirty();
-				refreshOpenAiVendorSuggestions();
+				refreshVendorSuggestions();
 			},
 		});
 		const ttsModelInput = ttsModelCombo.input;
@@ -8010,8 +8013,8 @@ function renderSettings() {
 		bindDirtyInput(ttsModelInput);
 		bindDirtyInput(ttsRegionInput);
 		bindDirtyInput(ttsKeyInput);
-		ttsBaseUrlInput.addEventListener('input', refreshOpenAiVendorSuggestions);
-		ttsModelInput.addEventListener('input', refreshOpenAiVendorSuggestions);
+		ttsBaseUrlInput.addEventListener('input', refreshVendorSuggestions);
+		ttsModelInput.addEventListener('input', refreshVendorSuggestions);
 
 		const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
 		const speedWrap = document.createElement('div');
@@ -8105,6 +8108,7 @@ function renderSettings() {
 			edge: { baseUrl: false, model: false, region: false, style: false, key: false },
 			azure: { baseUrl: true, model: false, region: true, style: true, key: true },
 			google: { baseUrl: true, model: false, region: false, style: false, key: true },
+			dashscope: { baseUrl: true, model: true, region: false, style: false, key: true },
 			openai: { baseUrl: true, model: true, region: false, style: false, key: true },
 			system: { baseUrl: false, model: false, region: false, style: false, key: false },
 		};
@@ -8112,10 +8116,20 @@ function renderSettings() {
 			edge: { voice: true },
 			azure: { baseUrl: true },
 			google: { baseUrl: false, voice: true },
+			dashscope: { baseUrl: true, key: true },
 			openai: { baseUrl: true, key: true },
 			system: { voice: true },
 		};
 		const ttsFieldOrder = {
+			dashscope: [
+				ttsBaseUrlField,
+				ttsKeyField,
+				ttsProbeRow,
+				ttsModelField,
+				ttsVoiceField,
+				speedField,
+				volumeField,
+			],
 			openai: [
 				ttsBaseUrlField,
 				ttsKeyField,
@@ -8157,6 +8171,9 @@ function renderSettings() {
 			if (provider === 'openai') {
 				return detectOpenAiVendorUi(ttsBaseUrlInput.value, ttsModelInput.value).voices;
 			}
+			if (provider === 'dashscope') {
+				return dashscopeVoicesForModelUi(ttsModelInput.value);
+			}
 			return (RADIO_VOICE_PRESETS[provider] || RADIO_VOICE_PRESETS.edge).filter(
 				(opt) => opt.value !== '__custom__',
 			);
@@ -8170,17 +8187,41 @@ function renderSettings() {
 				const vendor = detectOpenAiVendorUi(ttsBaseUrlInput.value, ttsModelInput.value);
 				ttsVoiceCombo.setOptions(vendor.voices);
 				ttsModelCombo.setOptions(vendor.models);
+			} else if (provider === 'dashscope') {
+				const baseUrl = ttsBaseUrlInput.value.trim();
+				const state = radioProbeState.tts;
+				const probedExact =
+					!!state.result &&
+					!state.busy &&
+					state.provider === 'dashscope' &&
+					state.baseUrl === baseUrl;
+				if (!probedExact) {
+					ttsModelCombo.setOptions(RADIO_DASHSCOPE_MODELS);
+				}
+				ttsVoiceCombo.setOptions(dashscopeVoicesForModelUi(ttsModelInput.value));
 			} else {
 				ttsVoiceCombo.setOptions(providerVoicePresets(provider));
 				ttsModelCombo.setOptions([]);
 			}
 		};
-		function refreshOpenAiVendorSuggestions() {
+		function refreshVendorSuggestions() {
+			const baseUrl = ttsBaseUrlInput.value.trim();
+			const state = radioProbeState.tts;
+			if (activeProvider === 'dashscope') {
+				const probedExact =
+					!!state.result &&
+					!state.busy &&
+					state.provider === 'dashscope' &&
+					state.baseUrl === baseUrl;
+				if (!probedExact) {
+					ttsModelCombo.setOptions(RADIO_DASHSCOPE_MODELS);
+				}
+				ttsVoiceCombo.setOptions(dashscopeVoicesForModelUi(ttsModelInput.value));
+				return;
+			}
 			if (activeProvider !== 'openai') {
 				return;
 			}
-			const baseUrl = ttsBaseUrlInput.value.trim();
-			const state = radioProbeState.tts;
 			const probedExact =
 				!!state.result &&
 				!state.busy &&
@@ -8262,13 +8303,28 @@ function renderSettings() {
 		const applyProviderUi = (provider, switchVoice) => {
 			const nextProvider = RADIO_TTS_PROVIDER_VALUES.includes(provider) ? provider : 'edge';
 			const previousProvider = activeProvider;
-			if (switchVoice && previousProvider !== nextProvider) {
-				const currentVoice = ttsVoiceInput.value.trim();
+			const switchingProvider = switchVoice && previousProvider !== nextProvider;
+			if (switchingProvider) {
 				const previousPresets = providerVoicePresets(previousProvider).map((opt) => opt.value);
+				if (nextProvider === 'dashscope') {
+					const currentModel = ttsModelInput.value.trim();
+					if (!currentModel || currentModel === 'tts-1') {
+						ttsModelInput.value = 'qwen-audio-3.1-tts-flash';
+					}
+				} else if (previousProvider === 'dashscope') {
+					const currentModel = ttsModelInput.value.trim();
+					const dashscopeModelValues = RADIO_DASHSCOPE_MODELS.map((opt) => opt.value);
+					if (dashscopeModelValues.includes(currentModel)) {
+						ttsModelInput.value = 'tts-1';
+					}
+				}
+				const currentVoice = ttsVoiceInput.value.trim();
 				const nextPresets = providerVoicePresets(nextProvider).map((opt) => opt.value);
+				const knownPreviousVoices = ['alloy', 'zh-CN-XiaoxiaoNeural', 'cmn-CN-Wavenet-A'];
 				if (
 					!currentVoice ||
-					(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice))
+					(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice)) ||
+					(nextProvider === 'dashscope' && knownPreviousVoices.includes(currentVoice))
 				) {
 					ttsVoiceInput.value = defaultVoiceForProvider(nextProvider);
 				}
@@ -8299,6 +8355,18 @@ function renderSettings() {
 				}
 				ttsKeyInput.placeholder = savedKeyPlaceholder || 'Google Cloud Text-to-Speech API Key';
 				ttsVoiceInput.placeholder = 'cmn-CN-Wavenet-A 等，或自定义 ID';
+			} else if (nextProvider === 'dashscope') {
+				if (ttsBaseUrlLabel) {
+					ttsBaseUrlLabel.textContent = 'Endpoint / Base URL（可选）';
+				}
+				ttsBaseUrlInput.placeholder =
+					'留空默认 dashscope.aliyuncs.com，或填完整 SpeechSynthesizer / Workspace URL';
+				if (ttsKeyLabel) {
+					ttsKeyLabel.textContent = '百炼 API Key';
+				}
+				ttsKeyInput.placeholder = savedKeyPlaceholder || '阿里云百炼 / 千问 API Key（sk-...）';
+				ttsModelInput.placeholder = 'qwen-audio-3.1-tts-flash';
+				ttsVoiceInput.placeholder = 'longanhuan_v3.1 / Cherry / 自定义音色 ID';
 			} else if (nextProvider === 'openai') {
 				if (ttsBaseUrlLabel) {
 					ttsBaseUrlLabel.textContent = 'Base URL';
@@ -8308,7 +8376,8 @@ function renderSettings() {
 					ttsKeyLabel.textContent = 'API Key';
 				}
 				ttsKeyInput.placeholder = savedKeyPlaceholder || '留空复用大模型 Key';
-				ttsVoiceInput.placeholder = 'Cherry / alloy / 自定义音色名';
+				ttsModelInput.placeholder = 'tts-1';
+				ttsVoiceInput.placeholder = 'alloy / nova / 自定义音色名';
 			} else if (nextProvider === 'system') {
 				ttsVoiceInput.placeholder = '留空自动选择最佳中文系统音色';
 			} else {
@@ -8337,12 +8406,20 @@ function renderSettings() {
 
 		ttsProviderSelect.addEventListener('change', () => {
 			applyProviderUi(ttsProviderSelect.value, true);
+			const nextVoice = ttsVoiceInput.value.trim();
+			const nextModel = ttsModelInput.value.trim();
 			if (settings && settings.radio) {
 				settings.radio.ttsProvider = ttsProviderSelect.value;
+				settings.radio.ttsVoice = nextVoice;
+				settings.radio.ttsModel = nextModel;
 			}
 			send({
 				type: 'setRadioConfig',
-				patch: { ttsProvider: ttsProviderSelect.value, ttsVoice: ttsVoiceInput.value.trim() },
+				patch: {
+					ttsProvider: ttsProviderSelect.value,
+					ttsVoice: nextVoice,
+					ttsModel: nextModel,
+				},
 			});
 			syncSettingsLiveUi();
 			syncRadioProbeUi();
@@ -8619,6 +8696,21 @@ function renderSettings() {
 							ttsVoiceCombo.refresh();
 						}
 					}
+					if (fresh && activeProvider === 'dashscope' && result.ok) {
+						const recommended = normalizeComboOptions(result.recommendedModels);
+						const currentModel = ttsModelInput.value.trim();
+						if (recommended.length > 0 && (!currentModel || currentModel === 'tts-1')) {
+							ttsModelInput.value = recommended[0].value;
+							markDirty();
+							ttsModelCombo.refresh();
+						}
+						const currentVoice = ttsVoiceInput.value.trim();
+						if (voices.length > 0 && (!currentVoice || currentVoice === 'alloy')) {
+							ttsVoiceInput.value = voices[0].value;
+							markDirty();
+							ttsVoiceCombo.refresh();
+						}
+					}
 					if (fresh) {
 						const selected = voices.find((item) => item.value === ttsVoiceInput.value.trim());
 						if (selected && Array.isArray(selected.styles) && selected.styles.length) {
@@ -8770,14 +8862,50 @@ function renderSettings() {
 	}
 }
 
-const RADIO_TTS_PROVIDER_VALUES = ['edge', 'azure', 'google', 'openai', 'system'];
+const RADIO_TTS_PROVIDER_VALUES = ['edge', 'azure', 'google', 'dashscope', 'openai', 'system'];
 const RADIO_TTS_PROVIDER_NOTES = {
 	edge: '无需 API Key，直接使用微软 Edge 在线神经语音（晓晓 / 云希 / 云扬等），网络不可用时自动降级为系统语音。',
 	azure: '微软官方认知服务，免费层每月 50 万字符，延迟低且支持情感风格（需填写 Subscription Key 与区域）。',
 	google: 'Google Cloud 语音合成，免费层每月 100 万字符；如国内直连受限，可在下方填写海外反代 Endpoint。',
-	openai: '支持任意 OpenAI /v1/audio/speech 兼容接口（SiliconFlow CosyVoice2、OpenAI TTS、本地 Kokoro 等）；API Key 留空时自动复用大模型 Key。',
+	dashscope:
+		'阿里云百炼 / 千问原生 TTS 协议（支持 qwen-audio-3.1-tts-flash、qwen3-tts-flash 等），自动解析并下载 JSON 中的音频链接；可填完整端点 URL 或基础域名，留空默认使用 DashScope 官方地址。',
+	openai: '支持标准 OpenAI /v1/audio/speech 兼容接口（SiliconFlow CosyVoice2、OpenAI TTS、本地 Kokoro、One-API 等）；阿里云百炼 / 千问原生 TTS 请选上方「阿里云百炼 / 千问 TTS」。API Key 留空时自动复用大模型 Key。',
 	system: '完全离线运行，直接调用系统内置语音（Windows 优先使用 Microsoft Yaoyao / Kangkang，macOS 使用系统 say）。',
 };
+const RADIO_DASHSCOPE_MODELS = [
+	{ value: 'qwen-audio-3.1-tts-flash', label: 'qwen-audio-3.1-tts-flash · 超低延迟 / 3.1 新版', group: 'DashScope 语音模型' },
+	{ value: 'qwen-audio-3.1-tts-plus', label: 'qwen-audio-3.1-tts-plus · 高表现力 / 3.1 旗舰', group: 'DashScope 语音模型' },
+	{ value: 'qwen3-tts-flash', label: 'qwen3-tts-flash · Qwen3 多语种快速版', group: 'DashScope 语音模型' },
+	{ value: 'qwen-tts', label: 'qwen-tts · 通义千问语音合成', group: 'DashScope 语音模型' },
+	{ value: 'cosyvoice-v2', label: 'cosyvoice-v2 · CosyVoice v2', group: 'DashScope 语音模型' },
+];
+function dashscopeVoicesForModelUi(model) {
+	const audioVoices = [
+		{ value: 'longanhuan_v3.1', label: 'longanhuan_v3.1 · 欢快自然女声（默认）', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longanfengyue_v3.1', label: 'longanfengyue_v3.1 · 温婉古风女声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longxiaochun_v3.1', label: 'longxiaochun_v3.1 · 温柔知性女声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longxiaoxia_v3.1', label: 'longxiaoxia_v3.1 · 亲切自然女声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longshuo_v3.1', label: 'longshuo_v3.1 · 沉稳播报男声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longcheng_v3.1', label: 'longcheng_v3.1 · 阳光青年男声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longhua_v3.1', label: 'longhua_v3.1 · 活泼灵动女声', group: 'Qwen-Audio-3.1 推荐音色' },
+		{ value: 'longwan_v3.1', label: 'longwan_v3.1 · 大气播音女声', group: 'Qwen-Audio-3.1 推荐音色' },
+	];
+	const qwen3Voices = [
+		{ value: 'Cherry', label: 'Cherry · 温暖女声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Serena', label: 'Serena · 温柔女声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Ethan', label: 'Ethan · 阳光男声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Chelsie', label: 'Chelsie · 清甜女声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Vivian', label: 'Vivian · 明亮女声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Ryan', label: 'Ryan · 磁性男声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Dylan', label: 'Dylan · 北京话男声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Eric', label: 'Eric · 成都话男声', group: 'Qwen3-TTS 推荐音色' },
+		{ value: 'Uncle_Fu', label: 'Uncle_Fu · 沉稳男声', group: 'Qwen3-TTS 推荐音色' },
+	];
+	if (/qwen3-tts|qwen-tts/i.test(String(model || ''))) {
+		return [...qwen3Voices, ...audioVoices];
+	}
+	return [...audioVoices, ...qwen3Voices];
+}
 const RADIO_MICROSOFT_VOICE_PRESETS = [
 	{ value: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 温暖自然女声（推荐）' },
 	{ value: 'zh-CN-YunxiNeural', label: '云希 · 阳光青年男声' },
@@ -8804,6 +8932,7 @@ const RADIO_VOICE_PRESETS = {
 		{ value: 'cmn-CN-Chirp3-HD-Aoede', label: 'Aoede（Chirp 3 HD 高清女声）' },
 		{ value: '__custom__', label: '自定义音色 ID…' },
 	],
+	dashscope: dashscopeVoicesForModelUi('qwen-audio-3.1-tts-flash'),
 	openai: [
 		{ value: 'alloy', label: 'alloy（通用）' },
 		{ value: 'nova', label: 'nova（自然女声）' },
@@ -8834,9 +8963,7 @@ const RADIO_OPENAI_VENDOR_PRESETS = {
 	qwen: {
 		label: '千问 / Qwen',
 		models: [
-			{ value: 'qwen-audio-3.1-tts-flash', label: 'qwen-audio-3.1-tts-flash · 推荐', group: '千问语音模型' },
-			{ value: 'qwen-audio-3.1-tts-plus', label: 'qwen-audio-3.1-tts-plus · 高质量', group: '千问语音模型' },
-			{ value: 'qwen3-tts-flash', label: 'qwen3-tts-flash', group: '千问语音模型' },
+			{ value: 'qwen3-tts-flash', label: 'qwen3-tts-flash · OpenAI 兼容网关', group: '千问语音模型' },
 		],
 		voices: [
 			{ value: 'Cherry', label: 'Cherry · 温暖女声', group: '千问音色' },
@@ -8848,9 +8975,6 @@ const RADIO_OPENAI_VENDOR_PRESETS = {
 			{ value: 'Dylan', label: 'Dylan · 北京话男声', group: '千问音色' },
 			{ value: 'Eric', label: 'Eric · 成都话男声', group: '千问音色' },
 			{ value: 'Uncle_Fu', label: 'Uncle_Fu · 沉稳男声', group: '千问音色' },
-			{ value: 'longmiao', label: 'longmiao · 龙猫女声', group: '千问音色' },
-			{ value: 'longxiaochun', label: 'longxiaochun · 龙小春女声', group: '千问音色' },
-			{ value: 'longshuo', label: 'longshuo · 龙硕男声', group: '千问音色' },
 		],
 	},
 	siliconflow: {
@@ -8979,11 +9103,11 @@ function detectOpenAiVendorUi(baseUrl, model) {
 	const url = String(baseUrl || '');
 	const mdl = String(model || '');
 	let vendor = 'openai';
-	if (/qianwenaiapi\.com|dashscope|aliyuncs\.com/i.test(url)) {
+	if (/qianwenaiapi\.com/i.test(url)) {
 		vendor = 'qwen';
 	} else if (/siliconflow/i.test(url)) {
 		vendor = 'siliconflow';
-	} else if (/qwen.*tts|cosyvoice|sambert/i.test(mdl)) {
+	} else if (/qwen3-tts|qwen-tts|cosyvoice|sambert/i.test(mdl)) {
 		vendor = 'qwen';
 	}
 	const preset = RADIO_OPENAI_VENDOR_PRESETS[vendor] || RADIO_OPENAI_VENDOR_PRESETS.openai;
@@ -8999,7 +9123,7 @@ function radioTtsProbeLabel(provider, busy) {
 	if (busy) {
 		return '正在探测…';
 	}
-	if (provider === 'openai') {
+	if (provider === 'openai' || provider === 'dashscope') {
 		return '探测模型与音色';
 	}
 	if (provider === 'azure' || provider === 'google') {
@@ -9017,6 +9141,9 @@ function radioTtsProbeHint(provider) {
 	}
 	if (provider === 'system') {
 		return '';
+	}
+	if (provider === 'dashscope') {
+		return '可填百炼 API Key 与地址后点击探测，或直接下拉选用推荐模型与音色';
 	}
 	return '填好 Base URL 与 Key 后点击探测，自动获取可用模型与音色';
 }

@@ -2,7 +2,7 @@ export type RadioTransitionStyle = 'serial' | 'ducking';
 export type RadioTimeSlot = 'morning' | 'afternoon' | 'evening';
 export type RadioPhase = 'idle' | 'preparing' | 'speaking' | 'fading';
 export type RadioSegmentKind = 'daily-opening' | 'slot-greeting' | 'context-intro' | 'track-intro';
-export type RadioTtsProvider = 'edge' | 'azure' | 'google' | 'openai' | 'system';
+export type RadioTtsProvider = 'edge' | 'azure' | 'google' | 'dashscope' | 'openai' | 'system';
 
 export interface RadioConfig {
 	enabled: boolean;
