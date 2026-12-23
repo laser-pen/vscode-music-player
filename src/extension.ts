@@ -22,6 +22,14 @@ import type { Lyrics } from './lyrics/lrc';
 import { LyricsService } from './lyrics/service';
 import type { AuthState, BackendMode, PlaybackBackend } from './play/backend';
 import { createMusicRuntime, listBackendOptions, type MusicRuntime } from './play/runtime';
+import { RadioController } from './radio/controller';
+import {
+	DEFAULT_RADIO_CONFIG,
+	type RadioConfig,
+	type RadioContextInfo,
+	type RadioStatus,
+	type RadioTtsProvider,
+} from './radio/types';
 import {
 	readJsonFile,
 	resolveSharedCacheDir,
@@ -118,6 +126,8 @@ let pendingSkipTimer: ReturnType<typeof setTimeout> | undefined;
 /** Adaptive safety timer while actively playing (2s steady, 500ms near track end; off when paused). */
 let playingWatchdog: ReturnType<typeof setTimeout> | undefined;
 let lastStateAt = 0;
+let radioController: RadioController | undefined;
+let currentContextMeta: { label: string; kind: RadioContextInfo['kind']; id: string } | undefined;
 
 const queue = new PlayQueue();
 
@@ -230,6 +240,127 @@ function readBackendMode(): BackendMode {
 
 function currentMetadataLanguage(): string {
 	return vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'en-US') || 'en-US';
+}
+
+function readRadioConfig(): RadioConfig {
+	const config = vscode.workspace.getConfiguration('music');
+	const readBoolean = (key: string, fallback: boolean): boolean => {
+		const value = config.get<boolean>(`radio.${key}`);
+		return typeof value === 'boolean' ? value : fallback;
+	};
+	const readString = (key: string, fallback: string): string => {
+		const value = config.get<string>(`radio.${key}`);
+		return typeof value === 'string' ? value : fallback;
+	};
+	const readNumber = (key: string, fallback: number): number => {
+		const value = config.get<number>(`radio.${key}`);
+		return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+	};
+	const rawStyle = config.get<string>('radio.transitionStyle');
+	const transitionStyle: RadioConfig['transitionStyle'] =
+		rawStyle === 'ducking'
+			? 'ducking'
+			: rawStyle === 'serial'
+				? 'serial'
+				: DEFAULT_RADIO_CONFIG.transitionStyle;
+	const rawProvider = config.get<string>('radio.ttsProvider');
+	const ttsProvider: RadioTtsProvider =
+		rawProvider === 'edge' ||
+		rawProvider === 'azure' ||
+		rawProvider === 'google' ||
+		rawProvider === 'openai' ||
+		rawProvider === 'system'
+			? rawProvider
+			: (DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge');
+	const feeds = config.get<string[]>('radio.newsFeeds');
+	return {
+		enabled: readBoolean('enabled', DEFAULT_RADIO_CONFIG.enabled),
+		transitionStyle,
+		stationName: readString('stationName', DEFAULT_RADIO_CONFIG.stationName),
+		hostName: readString('hostName', DEFAULT_RADIO_CONFIG.hostName),
+		city: readString('city', DEFAULT_RADIO_CONFIG.city),
+		includeNews: readBoolean('includeNews', DEFAULT_RADIO_CONFIG.includeNews),
+		newsFeeds:
+			Array.isArray(feeds) && feeds.length
+				? feeds.filter((feed): feed is string => typeof feed === 'string' && !!feed.trim())
+				: DEFAULT_RADIO_CONFIG.newsFeeds,
+		llmBaseUrl: readString('llmBaseUrl', DEFAULT_RADIO_CONFIG.llmBaseUrl),
+		llmApiKey: readString('llmApiKey', DEFAULT_RADIO_CONFIG.llmApiKey),
+		llmModel: readString('llmModel', DEFAULT_RADIO_CONFIG.llmModel),
+		ttsProvider,
+		ttsRegion: readString('ttsRegion', DEFAULT_RADIO_CONFIG.ttsRegion ?? 'eastasia'),
+		ttsStyle: readString('ttsStyle', DEFAULT_RADIO_CONFIG.ttsStyle ?? ''),
+		ttsBaseUrl: readString('ttsBaseUrl', DEFAULT_RADIO_CONFIG.ttsBaseUrl),
+		ttsApiKey: readString('ttsApiKey', DEFAULT_RADIO_CONFIG.ttsApiKey),
+		ttsModel: readString('ttsModel', DEFAULT_RADIO_CONFIG.ttsModel),
+		ttsVoice: readString('ttsVoice', DEFAULT_RADIO_CONFIG.ttsVoice),
+		ttsSpeed: readNumber('ttsSpeed', DEFAULT_RADIO_CONFIG.ttsSpeed),
+		voiceVolume: readNumber('voiceVolume', DEFAULT_RADIO_CONFIG.voiceVolume),
+	};
+}
+
+function radioSettingsSnapshot(): SettingsSnapshot['radio'] {
+	const cfg = readRadioConfig();
+	return {
+		enabled: cfg.enabled,
+		transitionStyle: cfg.transitionStyle,
+		stationName: cfg.stationName,
+		hostName: cfg.hostName,
+		city: cfg.city,
+		includeNews: cfg.includeNews,
+		llmBaseUrl: cfg.llmBaseUrl,
+		llmModel: cfg.llmModel,
+		hasLlmApiKey: !!cfg.llmApiKey,
+		ttsProvider: cfg.ttsProvider ?? DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge',
+		ttsRegion: cfg.ttsRegion ?? DEFAULT_RADIO_CONFIG.ttsRegion ?? 'eastasia',
+		ttsStyle: cfg.ttsStyle ?? DEFAULT_RADIO_CONFIG.ttsStyle ?? '',
+		ttsBaseUrl: cfg.ttsBaseUrl,
+		ttsModel: cfg.ttsModel,
+		ttsVoice: cfg.ttsVoice,
+		ttsSpeed: cfg.ttsSpeed,
+		voiceVolume: cfg.voiceVolume,
+		hasTtsApiKey: !!cfg.ttsApiKey,
+	};
+}
+
+function postRadioState(): void {
+	const radioStatus: RadioStatus = radioController?.getStatus() ?? { enabled: false, phase: 'idle' };
+	void panel?.webview.postMessage({ type: 'radioState', status: radioStatus });
+}
+
+function buildRadioContext(
+	label: string,
+	kind: RadioContextInfo['kind'],
+	tracks: readonly Track[],
+	isNewContext: boolean,
+): RadioContextInfo {
+	const sampleArtists: string[] = [];
+	const sampleTitles: string[] = [];
+	for (const track of tracks) {
+		if (sampleArtists.length < 5) {
+			const artist = (track.artist || '').trim();
+			if (artist && !sampleArtists.includes(artist)) {
+				sampleArtists.push(artist);
+			}
+		}
+		if (sampleTitles.length < 5) {
+			const title = (track.title || '').trim();
+			if (title && !sampleTitles.includes(title)) {
+				sampleTitles.push(title);
+			}
+		}
+		if (sampleArtists.length >= 5 && sampleTitles.length >= 5) {
+			break;
+		}
+	}
+	return {
+		label,
+		kind,
+		trackCount: tracks.length,
+		sampleArtists,
+		sampleTitles,
+		isNewContext,
+	};
 }
 
 function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
@@ -502,6 +633,25 @@ export function activate(context: vscode.ExtensionContext): void {
 	};
 	lyricsService = new LyricsService(cache.lyrics);
 	useCoverCache(cache.covers);
+	radioController = new RadioController({
+		getConfig: readRadioConfig,
+		getBackend: () => backend,
+		getLastState: () => lastState,
+		sharedCacheDir,
+		windowsAudioScriptPath: path.join(context.extensionUri.fsPath, 'bridge', 'windows-radio-audio.ps1'),
+		onStatusChange: (radioStatus) => {
+			void panel?.webview.postMessage({ type: 'radioState', status: radioStatus });
+			setStatusText(lastState);
+		},
+		onAutoAdvance: async () => {
+			const previousTrack = queue.current;
+			const nextIdx = queue.advance();
+			if (nextIdx < 0) {
+				return;
+			}
+			await advanceToTrackIndex(nextIdx, previousTrack);
+		},
+	});
 	diagnostics.info(
 		'cache',
 		`shared dir ${sharedCacheDir}; lyrics ${cache.lyrics.size}, tracks ${cache.tracks.size}, covers ${cache.covers.size}`,
@@ -533,6 +683,8 @@ export function activate(context: vscode.ExtensionContext): void {
 				unsubBackendPush?.();
 				unsubQueueSync?.();
 				unsubLibraryUpdated?.();
+				radioController?.dispose();
+				radioController = undefined;
 				runtime?.dispose();
 			},
 		},
@@ -540,6 +692,13 @@ export function activate(context: vscode.ExtensionContext): void {
 			? [vscode.window.onDidChangeActiveColorTheme(() => setStatusText(lastState))]
 			: []),
 		vscode.workspace.onDidChangeConfiguration((ev) => {
+			if (ev.affectsConfiguration('music.radio')) {
+				if (!readRadioConfig().enabled) {
+					void radioController?.cancelCurrent(true);
+				}
+				void pushAuth();
+				postRadioState();
+			}
 			if (
 				!extensionCtx ||
 				(!ev.affectsConfiguration('music.backend') && !ev.affectsConfiguration('music.browserPath'))
@@ -572,6 +731,18 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('music.logout', () => void signOut()),
 		vscode.commands.registerCommand('music.switchBackend', () => void switchBackendInteractive()),
 		vscode.commands.registerCommand('music.showDiagnostics', () => diagnostics.show()),
+		vscode.commands.registerCommand('music.toggleRadio', async () => {
+			const nextEnabled = !readRadioConfig().enabled;
+			await vscode.workspace
+				.getConfiguration('music')
+				.update('radio.enabled', nextEnabled, vscode.ConfigurationTarget.Global);
+			if (!nextEnabled) {
+				await radioController?.cancelCurrent(true);
+			}
+			void vscode.window.showInformationMessage(nextEnabled ? 'AI 电台模式已开启' : 'AI 电台模式已关闭');
+			await pushAuth();
+			postRadioState();
+		}),
 	);
 }
 
@@ -625,6 +796,8 @@ export function deactivate(): void {
 		clearTimeout(pendingLibraryRefreshTimer);
 		pendingLibraryRefreshTimer = undefined;
 	}
+	radioController?.dispose();
+	radioController = undefined;
 	panel?.dispose();
 	cache?.lyrics.flush();
 	cache?.tracks.flush();
@@ -929,6 +1102,7 @@ function settingsSnapshot(): SettingsSnapshot {
 					fetchedAt: library.fetchedAt,
 				}
 			: undefined,
+		radio: radioSettingsSnapshot(),
 		failures: diagnostics.recentFailures(),
 		cache: cache
 			? {
@@ -957,6 +1131,26 @@ interface SettingsSnapshot {
 		forYou: boolean;
 	};
 	backendOptions: { value: BackendMode; label: string; available?: boolean }[];
+	radio: {
+		enabled: boolean;
+		transitionStyle: 'serial' | 'ducking';
+		stationName: string;
+		hostName: string;
+		city: string;
+		includeNews: boolean;
+		llmBaseUrl: string;
+		llmModel: string;
+		hasLlmApiKey: boolean;
+		ttsProvider: RadioTtsProvider;
+		ttsRegion: string;
+		ttsStyle: string;
+		ttsBaseUrl: string;
+		ttsModel: string;
+		ttsVoice: string;
+		ttsSpeed: number;
+		voiceVolume: number;
+		hasTtsApiKey: boolean;
+	};
 	library?: { songs: number; albums: number; playlists: number; fetchedAt: number };
 	failures: { at: number; scope: string; message: string }[];
 	cache?: { lyrics: number; tracks: number; covers: number; bytes: number };
@@ -1394,9 +1588,24 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 		const nextIdx = queue.advance();
 		if (nextIdx >= 0 && backend) {
 			autoRedirecting = true;
+			const track = queue.items[nextIdx];
+			if (radioController?.isEnabled() && track) {
+				const previousTrack = lastState?.trackId
+					? {
+							id: lastState.trackId,
+							title: lastState.title,
+							artist: lastState.artist,
+							album: lastState.album,
+							durationMs: lastState.durationMs,
+						}
+					: undefined;
+				void advanceToTrackIndex(nextIdx, previousTrack).finally(() => {
+					autoRedirecting = false;
+				});
+				return;
+			}
 			queueResyncPending = false;
 			persistQueueSnapshot();
-			const track = queue.items[nextIdx];
 			if (track) {
 				emitOptimisticTrack(track, nextIdx);
 			}
@@ -1460,6 +1669,13 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 		lastState = { ...lastState, paused: true };
 		lastStateAt = Date.now();
 		lastMkState = 3;
+		radioController?.syncPlaybackState(
+			lastState,
+			queue.items,
+			queue.currentIndex,
+			queue.repeatMode,
+			isPlaybackOwner(),
+		);
 		setStatusText(lastState);
 		schedulePlayingWatchdog();
 		void panel?.webview.postMessage({
@@ -1494,6 +1710,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 			}
 		}
 	}
+	radioController?.syncPlaybackState(lastState, queue.items, queue.currentIndex, queue.repeatMode, isPlaybackOwner());
 	setStatusText(state);
 	schedulePlayingWatchdog();
 	void panel?.webview.postMessage({
@@ -1539,7 +1756,78 @@ function emitOptimisticTrack(track: Track, index: number): void {
 	});
 }
 
-async function playContext(context: PlayContext, shuffled = false): Promise<void> {
+function trackFromState(state: NowPlaying): Track {
+	return {
+		id: state.trackId ?? '',
+		title: state.title,
+		artist: state.artist,
+		album: state.album,
+		durationMs: state.durationMs,
+	};
+}
+
+async function advanceToTrackIndex(nextIdx: number, previousTrack?: Track): Promise<void> {
+	if (nextIdx < 0 || !backend) {
+		return;
+	}
+	const track = queue.items[nextIdx];
+	if (!track) {
+		return;
+	}
+	claimPlaybackOwnership();
+	queueResyncPending = false;
+	persistQueueSnapshot();
+	const wasPlaying = lastState ? !lastState.paused : true;
+	const startMusic = async () => {
+		emitOptimisticTrack(track, nextIdx);
+		await backend?.setQueue([...queue.items], nextIdx, {
+			shuffled: queue.isShuffled,
+			original: [...queue.originalItems()],
+			repeat: queue.repeatMode,
+		});
+		if (runtime?.id !== 'windows-app') {
+			void backend?.setRepeatMode(queue.repeatMode);
+		}
+		pushQueue();
+	};
+	const radio = radioController;
+	if (radio?.isEnabled()) {
+		try {
+			await radio.transitionToTrack({
+				track,
+				previousTrack,
+				context: buildRadioContext(
+					currentContextMeta?.label || '当前播放列表',
+					currentContextMeta?.kind || 'other',
+					queue.items,
+					false,
+				),
+				wasPlaying,
+				startMusic,
+			});
+		} catch (e) {
+			optimisticTarget = undefined;
+			postPlaying('failed');
+			report(e);
+		}
+		return;
+	}
+	try {
+		await startMusic();
+	} catch (e) {
+		optimisticTarget = undefined;
+		postPlaying('failed');
+		report(e);
+	}
+}
+
+async function playContext(
+	context: PlayContext,
+	shuffled = false,
+	contextKind: RadioContextInfo['kind'] = 'other',
+): Promise<void> {
+	const wasPlaying = !!(lastState && !lastState.paused);
+	const previousTrack = queue.current ?? (lastState?.trackId ? trackFromState(lastState) : undefined);
 	const first = queue.reset(context.tracks, context.startIndex, shuffled);
 	if (!first) {
 		return;
@@ -1547,8 +1835,33 @@ async function playContext(context: PlayContext, shuffled = false): Promise<void
 	claimPlaybackOwnership();
 	queueResyncPending = false;
 	persistQueueSnapshot();
-	emitOptimisticTrack(first, queue.currentIndex);
-	try {
+	currentContextMeta = {
+		label: context.label,
+		kind: contextKind,
+		id: `${contextKind}:${context.label}:${Date.now()}`,
+	};
+	const radio = radioController;
+	if (!radio || !radio.isEnabled()) {
+		emitOptimisticTrack(first, queue.currentIndex);
+		try {
+			await backend?.setQueue([...queue.items], queue.currentIndex, {
+				shuffled: queue.isShuffled,
+				original: [...queue.originalItems()],
+				repeat: queue.repeatMode,
+			});
+			if (runtime?.id !== 'windows-app') {
+				void backend?.setRepeatMode(queue.repeatMode);
+			}
+			pushQueue();
+		} catch (e) {
+			optimisticTarget = undefined;
+			postPlaying('failed');
+			report(e);
+		}
+		return;
+	}
+	const startMusic = async () => {
+		emitOptimisticTrack(first, queue.currentIndex);
 		await backend?.setQueue([...queue.items], queue.currentIndex, {
 			shuffled: queue.isShuffled,
 			original: [...queue.originalItems()],
@@ -1558,6 +1871,15 @@ async function playContext(context: PlayContext, shuffled = false): Promise<void
 			void backend?.setRepeatMode(queue.repeatMode);
 		}
 		pushQueue();
+	};
+	try {
+		await radio.transitionToTrack({
+			track: first,
+			previousTrack,
+			context: buildRadioContext(context.label, contextKind, queue.items, true),
+			wasPlaying,
+			startMusic,
+		});
 	} catch (e) {
 		optimisticTarget = undefined;
 		postPlaying('failed');
@@ -1601,7 +1923,18 @@ async function togglePlayPause(): Promise<void> {
 		}
 		return;
 	}
+	const radioPhase = radioController?.getStatus().phase;
 	const willPause = !!(cur && !cur.paused);
+	if (!willPause && radioPhase === 'speaking') {
+		// In serial mode music is paused while the DJ speaks; resuming playback
+		// would start the old track over the voice, so skip speech and let the
+		// queued song start cleanly instead.
+		radioController?.skipSpeech();
+		return;
+	}
+	if (willPause && radioPhase && radioPhase !== 'idle') {
+		void radioController?.cancelCurrent(true);
+	}
 	if (cur) {
 		lastState = { ...cur, paused: willPause };
 		lastStateAt = Date.now();
@@ -1639,6 +1972,9 @@ async function skip(delta: 1 | -1): Promise<void> {
 		: 0;
 	// Standard Apple Music behavior: pressing Previous more than 3.5s into a track restarts it from 0:00.
 	if (delta === -1 && lastState?.trackId && livePos > 3500) {
+		if (radioController?.isEnabled()) {
+			await radioController.cancelCurrent(true).catch(() => undefined);
+		}
 		lastState = { ...lastState, positionMs: 0 };
 		lastStateAt = Date.now();
 		void panel?.webview.postMessage({
@@ -1652,6 +1988,8 @@ async function skip(delta: 1 | -1): Promise<void> {
 		await backend.seek(0).catch((e) => report(e));
 		return;
 	}
+	const wasPlaying = !!(lastState && !lastState.paused);
+	const previousTrack = lastState?.trackId ? trackFromState(lastState) : queue.current;
 	const next = delta === 1 ? queue.advance() : queue.back();
 	if (next < 0) {
 		if (!lastState?.trackId) {
@@ -1673,7 +2011,8 @@ async function skip(delta: 1 | -1): Promise<void> {
 	const targetIdx = next;
 	const track = queue.items[targetIdx];
 	persistQueueSnapshot();
-	if (track) {
+	const radioEnabled = !!radioController?.isEnabled();
+	if (track && !radioEnabled) {
 		emitOptimisticTrack(track, targetIdx);
 	}
 	// Coalesce rapid Next/Prev clicks (60ms) so skipping 3 songs only fires 1 MusicKit jump!
@@ -1684,6 +2023,32 @@ async function skip(delta: 1 | -1): Promise<void> {
 		pendingSkipTimer = undefined;
 		const idx = queue.currentIndex;
 		if (idx < 0 || !backend) {
+			return;
+		}
+		const activeTrack = queue.items[idx];
+		const activeRadio = radioController;
+		if (activeRadio?.isEnabled() && activeTrack) {
+			void activeRadio
+				.transitionToTrack({
+					track: activeTrack,
+					previousTrack,
+					context: buildRadioContext(
+						currentContextMeta?.label || '当前播放列表',
+						currentContextMeta?.kind || 'other',
+						queue.items,
+						false,
+					),
+					wasPlaying,
+					startMusic: async () => {
+						emitOptimisticTrack(activeTrack, idx);
+						await backend?.jump(idx, [...queue.items]);
+						queueResyncPending = false;
+					},
+				})
+				.catch((e) => {
+					optimisticTarget = undefined;
+					report(e);
+				});
 			return;
 		}
 		void backend
@@ -1806,17 +2171,19 @@ function setStatusText(state: NowPlaying | undefined): void {
 	if (!status) {
 		return;
 	}
+	const radioSpeaking = radioController?.getStatus().phase === 'speaking';
 	const themeKind = vscode.window?.activeColorTheme?.kind ?? 0;
-	const key = state ? `${state.trackId ?? ''}|${state.title}|${state.paused}|${themeKind}` : 'idle';
+	const key = `${state ? `${state.trackId ?? ''}|${state.title}|${state.paused}|${themeKind}` : 'idle'}|${radioSpeaking ? 'speaking' : 'idle'}`;
 	if (key === statusKey) {
 		return;
 	}
 	statusKey = key;
 	stopMarquee();
+	const radioPrefix = radioSpeaking ? '$(broadcast) 播报中 · ' : '';
 
 	if (!state) {
-		status.text = '$(music) Music';
-		status.tooltip = '打开音乐播放器';
+		status.text = `${radioPrefix}$(music) Music`;
+		status.tooltip = radioSpeaking ? 'AI 电台播报中' : '打开音乐播放器';
 		return;
 	}
 
@@ -1825,14 +2192,14 @@ function setStatusText(state: NowPlaying | undefined): void {
 	const needsScroll = visualUnits(title) > STATUS_MAX_UNITS;
 
 	if (!needsScroll) {
-		status.text = `${mark} ${title}`;
+		status.text = `${radioPrefix}${mark} ${title}`;
 	} else if (state.paused) {
-		status.text = `${mark} ${clipTitleUnits(title, STATUS_MAX_UNITS)}`;
+		status.text = `${radioPrefix}${mark} ${clipTitleUnits(title, STATUS_MAX_UNITS)}`;
 	} else {
 		const loopChars = [...`${title}    `];
 		let offset = 0;
 		let hold = MARQUEE_HOLD_TICKS;
-		status.text = `${mark} ${marqueeSlice(loopChars, 0, STATUS_MAX_UNITS)}`;
+		status.text = `${radioPrefix}${mark} ${marqueeSlice(loopChars, 0, STATUS_MAX_UNITS)}`;
 		marqueeTimer = setInterval(() => {
 			if (!status || statusKey !== key) {
 				stopMarquee();
@@ -1846,7 +2213,7 @@ function setStatusText(state: NowPlaying | undefined): void {
 			if (offset === 0) {
 				hold = MARQUEE_HOLD_TICKS;
 			}
-			status.text = `${mark} ${marqueeSlice(loopChars, offset, STATUS_MAX_UNITS)}`;
+			status.text = `${radioPrefix}${mark} ${marqueeSlice(loopChars, offset, STATUS_MAX_UNITS)}`;
 		}, MARQUEE_INTERVAL_MS);
 		if (typeof marqueeTimer.unref === 'function') {
 			marqueeTimer.unref();
@@ -1972,6 +2339,32 @@ type InboundMessage =
 			catalogId?: string;
 			title?: string;
 			artist?: string;
+	  }
+	| { type: 'toggleRadio'; enabled?: boolean }
+	| { type: 'skipRadioSpeech' }
+	| { type: 'testRadioBroadcast' }
+	| {
+			type: 'setRadioConfig';
+			patch: {
+				enabled?: boolean;
+				transitionStyle?: 'serial' | 'ducking';
+				stationName?: string;
+				hostName?: string;
+				city?: string;
+				includeNews?: boolean;
+				llmBaseUrl?: string;
+				llmApiKey?: string;
+				llmModel?: string;
+				ttsProvider?: RadioTtsProvider;
+				ttsRegion?: string;
+				ttsStyle?: string;
+				ttsBaseUrl?: string;
+				ttsApiKey?: string;
+				ttsModel?: string;
+				ttsVoice?: string;
+				ttsSpeed?: number;
+				voiceVolume?: number;
+			};
 	  };
 
 async function handleMessage(message: InboundMessage, context: vscode.ExtensionContext): Promise<void> {
@@ -2082,6 +2475,139 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			void panel?.webview.postMessage({ type: 'lyrics', trackId: message.trackId, lyrics });
 			return;
 		}
+		case 'toggleRadio': {
+			const nextEnabled = typeof message.enabled === 'boolean' ? message.enabled : !readRadioConfig().enabled;
+			await vscode.workspace
+				.getConfiguration('music')
+				.update('radio.enabled', nextEnabled, vscode.ConfigurationTarget.Global);
+			if (!nextEnabled) {
+				await radioController?.cancelCurrent(true);
+			}
+			void pushAuth();
+			postRadioState();
+			return;
+		}
+		case 'skipRadioSpeech':
+			radioController?.skipSpeech();
+			return;
+		case 'testRadioBroadcast':
+			void radioController?.testBroadcast().catch((e) => report(e));
+			return;
+		case 'setRadioConfig': {
+			const patch = message.patch ?? {};
+			const config = vscode.workspace.getConfiguration('music');
+			const updates: Array<[string, unknown]> = [];
+			if (typeof patch.enabled === 'boolean') {
+				updates.push(['radio.enabled', patch.enabled]);
+			}
+			if (patch.transitionStyle === 'serial' || patch.transitionStyle === 'ducking') {
+				updates.push(['radio.transitionStyle', patch.transitionStyle]);
+			}
+			if (typeof patch.stationName === 'string') {
+				updates.push(['radio.stationName', patch.stationName]);
+			}
+			if (typeof patch.hostName === 'string') {
+				updates.push(['radio.hostName', patch.hostName]);
+			}
+			if (typeof patch.city === 'string') {
+				updates.push(['radio.city', patch.city]);
+			}
+			if (typeof patch.includeNews === 'boolean') {
+				updates.push(['radio.includeNews', patch.includeNews]);
+			}
+			if (typeof patch.llmBaseUrl === 'string') {
+				updates.push(['radio.llmBaseUrl', patch.llmBaseUrl]);
+			}
+			if (typeof patch.llmModel === 'string') {
+				updates.push(['radio.llmModel', patch.llmModel]);
+			}
+			if (
+				patch.ttsProvider === 'edge' ||
+				patch.ttsProvider === 'azure' ||
+				patch.ttsProvider === 'google' ||
+				patch.ttsProvider === 'openai' ||
+				patch.ttsProvider === 'system'
+			) {
+				updates.push(['radio.ttsProvider', patch.ttsProvider]);
+			}
+			if (typeof patch.ttsRegion === 'string') {
+				updates.push(['radio.ttsRegion', patch.ttsRegion]);
+			}
+			if (typeof patch.ttsStyle === 'string') {
+				updates.push(['radio.ttsStyle', patch.ttsStyle]);
+			}
+			if (typeof patch.ttsBaseUrl === 'string') {
+				updates.push(['radio.ttsBaseUrl', patch.ttsBaseUrl]);
+			}
+			if (typeof patch.ttsModel === 'string') {
+				updates.push(['radio.ttsModel', patch.ttsModel]);
+			}
+			if (typeof patch.ttsVoice === 'string') {
+				updates.push(['radio.ttsVoice', patch.ttsVoice]);
+			}
+			if (typeof patch.ttsSpeed === 'number' && Number.isFinite(patch.ttsSpeed)) {
+				updates.push(['radio.ttsSpeed', patch.ttsSpeed]);
+			}
+			if (typeof patch.voiceVolume === 'number' && Number.isFinite(patch.voiceVolume)) {
+				updates.push(['radio.voiceVolume', patch.voiceVolume]);
+			}
+			const secretUpdate = (
+				key: string,
+				value: unknown,
+			): [string, string] | undefined => {
+				if (value === undefined) {
+					return undefined;
+				}
+				if (value === null) {
+					return [key, ''];
+				}
+				if (typeof value !== 'string') {
+					return undefined;
+				}
+				if (value === '') {
+					return [key, ''];
+				}
+				const trimmed = value.trim();
+				if (!trimmed) {
+					// Whitespace-only input keeps the existing secret.
+					return undefined;
+				}
+				if (trimmed === '__CLEAR__' || trimmed === '__clear__') {
+					return [key, ''];
+				}
+				return [key, trimmed];
+			};
+			const llmKeyUpdate = secretUpdate(
+				'radio.llmApiKey',
+				(patch as { llmApiKey?: unknown }).llmApiKey,
+			);
+			if (llmKeyUpdate) {
+				updates.push(llmKeyUpdate);
+			}
+			const ttsKeyUpdate = secretUpdate(
+				'radio.ttsApiKey',
+				(patch as { ttsApiKey?: unknown }).ttsApiKey,
+			);
+			if (ttsKeyUpdate) {
+				updates.push(ttsKeyUpdate);
+			}
+			const clearPatch = patch as { clearLlmApiKey?: boolean; clearTtsApiKey?: boolean };
+			if (clearPatch.clearLlmApiKey) {
+				updates.push(['radio.llmApiKey', '']);
+			}
+			if (clearPatch.clearTtsApiKey) {
+				updates.push(['radio.ttsApiKey', '']);
+			}
+			for (const [key, value] of updates) {
+				await config.update(key, value, vscode.ConfigurationTarget.Global);
+			}
+			if (patch.enabled === false) {
+				await radioController?.cancelCurrent(true);
+			}
+			void pushAuth();
+			postRadioState();
+			return;
+		}
 		case 'toggle':
 			return togglePlayPause();
 		case 'next':
@@ -2105,6 +2631,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			await backend.seek(message.positionMs);
 			return;
 		case 'volume':
+			radioController?.notifyUserVolume(message.volume);
 			if (lastState) {
 				lastState = { ...lastState, volume: message.volume };
 			}
@@ -2136,11 +2663,37 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			await refreshState();
 			return;
 		case 'jump': {
+			const wasPlaying = !!(lastState && !lastState.paused);
+			const previousTrack = lastState?.trackId ? trackFromState(lastState) : queue.current;
 			const index = queue.jump(message.index);
 			if (index >= 0) {
 				claimPlaybackOwnership();
 				const track = queue.items[index];
 				persistQueueSnapshot();
+				if (radioController?.isEnabled() && track) {
+					try {
+						await radioController.transitionToTrack({
+							track,
+							previousTrack,
+							context: buildRadioContext(
+								currentContextMeta?.label || '当前播放列表',
+								currentContextMeta?.kind || 'other',
+								queue.items,
+								false,
+							),
+							wasPlaying,
+							startMusic: async () => {
+								emitOptimisticTrack(track, index);
+								await backend?.jump(index, [...queue.items]);
+								queueResyncPending = false;
+							},
+						});
+					} catch (e) {
+						optimisticTarget = undefined;
+						report(e);
+					}
+					return;
+				}
 				if (track) {
 					emitOptimisticTrack(track, index);
 				}
@@ -2152,7 +2705,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		case 'playSongs': {
 			const songs = library?.songs ?? [];
 			const start = message.trackId ? Math.max(0, songs.findIndex((s) => s.id === message.trackId)) : 0;
-			return playContext({ label: message.label, tracks: songs, startIndex: start }, message.shuffled);
+			return playContext({ label: message.label, tracks: songs, startIndex: start }, message.shuffled, 'songs');
 		}
 		case 'tracks': {
 			if (!source) {
@@ -2169,7 +2722,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		}
 		case 'playArtist': {
 			const songs = (library?.songs ?? []).filter((s) => (s.primaryArtist || s.artist || '').trim() === message.name);
-			return playContext({ label: message.name, tracks: songs, startIndex: 0 }, message.shuffled);
+			return playContext({ label: message.name, tracks: songs, startIndex: 0 }, message.shuffled, 'artist');
 		}
 		case 'playTrack': {
 			const tracks = message.tracks.map(preferLibraryTrack);
@@ -2178,21 +2731,28 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 					t.id === message.trackId ||
 					(!!t.catalogId && message.trackId === 'cat:' + t.catalogId),
 			);
-			return playContext({ label: message.label, tracks, startIndex: Math.max(0, index) });
+			const label = (message.label || '').trim();
+			const kind: RadioContextInfo['kind'] =
+				label.startsWith('搜索') || label.startsWith('Apple Music 搜索')
+					? 'search'
+					: /歌单|播放列表|playlist/i.test(label)
+						? 'playlist'
+						: 'other';
+			return playContext({ label: message.label, tracks, startIndex: Math.max(0, index) }, false, kind);
 		}
 		case 'playAlbum': {
 			if (!source) {
 				return;
 			}
 			const tracks = await source.tracksOf('album', message.albumId);
-			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled);
+			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled, 'album');
 		}
 		case 'playPlaylist': {
 			if (!source) {
 				return;
 			}
 			const tracks = await source.tracksOf('playlist', message.playlistId);
-			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled);
+			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled, 'playlist');
 		}
 		case 'catalogSearch': {
 			const activeSource = source;
@@ -2295,6 +2855,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 					return playContext(
 						{ label: message.title, tracks: mapped, startIndex: 0 },
 						message.shuffled,
+						message.kind,
 					);
 				}
 			} catch (e) {
@@ -2493,6 +3054,7 @@ function buildHydratePayload() {
 		index: queue.currentIndex,
 		repeat: queue.repeatMode,
 		shuffled: queue.isShuffled,
+		radioState: radioController?.getStatus() ?? { enabled: false, phase: 'idle' as const },
 	};
 }
 

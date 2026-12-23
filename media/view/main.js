@@ -17,6 +17,8 @@ let detailFrom = 'songs';
 let auth = null;
 /** @type {any} */
 let settings = null;
+/** Live AI Radio broadcast state pushed by the extension host. */
+let radioState = { enabled: false, phase: 'idle' };
 /** @type {{text: string, waiting: boolean} | null} */
 let signInHint = null;
 let nowVisible = false;
@@ -469,6 +471,10 @@ function applyHydrate(message) {
 	}
 	if (message.settings) {
 		settings = message.settings;
+		applyRadioSettingsConfig();
+	}
+	if (message.radioState) {
+		radioState = { enabled: false, phase: 'idle', ...message.radioState };
 	}
 	if (message.auth !== undefined) {
 		auth = message.auth;
@@ -515,12 +521,18 @@ function applyHydrate(message) {
 	}
 	updateBar();
 	syncProgressUi();
+	syncRadioUi();
 }
 
 window.addEventListener('message', (event) => {
 	const message = event.data;
 	if (message.type === 'hydrate') {
 		applyHydrate(message);
+		return;
+	}
+	if (message.type === 'radioState') {
+		radioState = { enabled: false, phase: 'idle', ...(message.status || {}) };
+		syncRadioUi();
 		return;
 	}
 	if (message.type === 'viewState') {
@@ -536,6 +548,8 @@ window.addEventListener('message', (event) => {
 		const prevCanForYou = canShowForYou();
 		const prevBackendId = settings && settings.backendId;
 		settings = message.settings;
+		applyRadioSettingsConfig();
+		syncRadioUi();
 		if (!prevCanSearch && canSearchCatalog()) {
 			searchScope = 'catalog';
 		}
@@ -564,10 +578,11 @@ window.addEventListener('message', (event) => {
 		applyNowStyle();
 		const viewChanged = previousView !== effectiveAlbumView();
 		const capsChanged = prevCanSearch !== canSearchCatalog() || prevCanForYou !== canShowForYou();
+		const radioSettingsEditing = page === 'settings' && !detail && isEditingRadioSettings();
 		if (
 			page !== previousPage ||
 			detail !== previousDetail ||
-			page === 'settings' ||
+			(page === 'settings' && !radioSettingsEditing) ||
 			(capsChanged && (page === 'search' || page === 'forYou')) ||
 			(backendChanged && (page === 'search' || page === 'forYou')) ||
 			(viewChanged && page === 'albums' && !detail)
@@ -6001,6 +6016,20 @@ el('side-queue').addEventListener('click', () => openSide('queue'));
 el('side-lyrics').addEventListener('click', () => openSide('lyrics'));
 el('side-close').addEventListener('click', closeSide);
 
+const radioToggleBtn = el('radio-toggle');
+if (radioToggleBtn) {
+	radioToggleBtn.addEventListener('click', () => {
+		radioState = { ...(radioState || { phase: 'idle' }), enabled: !radioState.enabled };
+		syncRadioUi();
+		send({ type: 'toggleRadio', enabled: radioState.enabled });
+		showToast(radioState.enabled ? 'AI 电台模式已开启' : 'AI 电台模式已关闭');
+	});
+}
+const radioSkipBtn = el('radio-skip');
+if (radioSkipBtn) {
+	radioSkipBtn.addEventListener('click', () => send({ type: 'skipRadioSpeech' }));
+}
+
 // ---------------------------------------------------------------- auth gate
 
 function applySignInHint() {
@@ -6927,7 +6956,500 @@ function renderSettings() {
 		{ text: '打开设置', onClick: () => send({ type: 'openSettings' }) },
 	]);
 
+	wrapper.appendChild(buildRadioSettingsSection());
+
 	content.replaceChildren(wrapper);
+}
+
+const RADIO_TTS_PROVIDER_VALUES = ['edge', 'azure', 'google', 'openai', 'system'];
+const RADIO_TTS_PROVIDER_NOTES = {
+	edge: '无需 API Key，直接使用微软 Edge 在线神经语音（晓晓 / 云希 / 云扬等），网络不可用时自动降级为系统语音。',
+	azure: '微软官方认知服务，免费层每月 50 万字符，延迟低且支持情感风格（需填写 Subscription Key 与区域）。',
+	google: 'Google Cloud 语音合成，免费层每月 100 万字符；如国内直连受限，可在下方填写海外反代 Endpoint。',
+	openai: '支持任意 OpenAI /v1/audio/speech 兼容接口（SiliconFlow CosyVoice2、OpenAI TTS、本地 Kokoro 等）；API Key 留空时自动复用大模型 Key。',
+	system: '完全离线运行，直接调用系统内置语音（Windows 优先使用 Microsoft Yaoyao / Kangkang，macOS 使用系统 say）。',
+};
+const RADIO_MICROSOFT_VOICE_PRESETS = [
+	{ value: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 温暖自然女声（推荐）' },
+	{ value: 'zh-CN-YunxiNeural', label: '云希 · 阳光青年男声' },
+	{ value: 'zh-CN-YunyangNeural', label: '云扬 · 新闻播报男声' },
+	{ value: 'zh-CN-XiaoyiNeural', label: '晓伊 · 活泼清新女声' },
+	{ value: 'zh-CN-YunjianNeural', label: '云健 · 沉稳解说男声' },
+	{ value: 'zh-CN-liaoning-XiaobeiNeural', label: '晓北 · 东北风趣女声' },
+	{ value: 'zh-TW-HsiaoChenNeural', label: '曉臻 · 台湾温柔女声' },
+	{ value: 'zh-HK-HiuGaaiNeural', label: '曉佳 · 粤语女声' },
+	{ value: 'en-US-EmmaMultilingualNeural', label: 'Emma · 多语种自然女声' },
+	{ value: '__custom__', label: '自定义音色 ID…' },
+];
+const RADIO_VOICE_PRESETS = {
+	edge: RADIO_MICROSOFT_VOICE_PRESETS,
+	azure: RADIO_MICROSOFT_VOICE_PRESETS,
+	google: [
+		{ value: 'cmn-CN-Wavenet-A', label: '普通话女声 A（WaveNet · 免费层）' },
+		{ value: 'cmn-CN-Wavenet-B', label: '普通话男声 B（WaveNet · 免费层）' },
+		{ value: 'cmn-CN-Wavenet-C', label: '普通话男声 C（WaveNet）' },
+		{ value: 'cmn-CN-Wavenet-D', label: '普通话女声 D（WaveNet）' },
+		{ value: 'cmn-CN-Standard-A', label: '普通话女声 A（Standard）' },
+		{ value: 'cmn-TW-Wavenet-A', label: '台湾国语女声 A（WaveNet）' },
+		{ value: 'yue-HK-Standard-A', label: '粤语女声 A（Standard）' },
+		{ value: 'cmn-CN-Chirp3-HD-Aoede', label: 'Aoede（Chirp 3 HD 高清女声）' },
+		{ value: '__custom__', label: '自定义音色 ID…' },
+	],
+	openai: [
+		{ value: 'alloy', label: 'alloy（通用）' },
+		{ value: 'nova', label: 'nova（自然女声）' },
+		{ value: 'shimmer', label: 'shimmer（柔和女声）' },
+		{ value: 'echo', label: 'echo（沉稳男声）' },
+		{ value: 'onyx', label: 'onyx（低沉男声）' },
+		{ value: '__custom__', label: '自定义模型/音色名…' },
+	],
+	system: [
+		{ value: '', label: '自动选择最佳中文系统音色（推荐）' },
+		{ value: 'Microsoft Yaoyao', label: 'Microsoft Yaoyao（Windows 女声）' },
+		{ value: 'Microsoft Kangkang', label: 'Microsoft Kangkang（Windows 男声）' },
+		{ value: 'Microsoft Huihui', label: 'Microsoft Huihui（Windows 标准）' },
+		{ value: 'Tingting', label: 'Tingting（macOS 中文女声）' },
+		{ value: '__custom__', label: '自定义系统音色…' },
+	],
+};
+
+function buildRadioSettingsSection() {
+	const cfg = (settings && settings.radio) || {};
+	const card = document.createElement('section');
+	card.className = 'radio-settings-card';
+
+	const head = document.createElement('div');
+	head.className = 'radio-settings-head';
+	head.innerHTML =
+		'<span class="radio-settings-title"><svg class="radio-settings-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-radio"/></svg>AI 电台主播</span>' +
+		'<span class="radio-settings-sub">Apple Music 1 风格 AI 电台：每日开播、时段问候、歌单导听与曲目简介，支持全部播放引擎</span>';
+	card.appendChild(head);
+
+	const group = (title) => {
+		const elGroup = document.createElement('div');
+		elGroup.className = 'radio-settings-group';
+		const groupTitle = document.createElement('div');
+		groupTitle.className = 'radio-settings-group-title';
+		groupTitle.textContent = title;
+		elGroup.appendChild(groupTitle);
+		const grid = document.createElement('div');
+		grid.className = 'radio-form-grid';
+		elGroup.appendChild(grid);
+		card.appendChild(elGroup);
+		return grid;
+	};
+
+	const field = (grid, label, control) => {
+		const wrap = document.createElement('label');
+		wrap.className = 'radio-field';
+		const lbl = document.createElement('span');
+		lbl.className = 'radio-field-label';
+		lbl.textContent = label;
+		wrap.appendChild(lbl);
+		wrap.appendChild(control);
+		grid.appendChild(wrap);
+		return wrap;
+	};
+
+	const input = (id, placeholder, value, type = 'text') => {
+		const control = document.createElement('input');
+		control.id = id;
+		control.className = 'radio-input';
+		control.type = type;
+		control.placeholder = placeholder || '';
+		control.value = value == null ? '' : String(value);
+		control.autocomplete = 'off';
+		control.spellcheck = false;
+		return control;
+	};
+
+	const select = (id, options, value) => {
+		const control = document.createElement('select');
+		control.id = id;
+		control.className = 'am-select radio-input';
+		for (const option of options) {
+			const opt = document.createElement('option');
+			opt.value = option.value;
+			opt.textContent = option.label;
+			control.appendChild(opt);
+		}
+		control.value = options.some((o) => o.value === value) ? value : options[0].value;
+		return control;
+	};
+
+	const grid1 = group('开播与试听');
+	const enabledSelect = select(
+		'radio-cfg-enabled',
+		[
+			{ value: 'on', label: '开启' },
+			{ value: 'off', label: '关闭' },
+		],
+		cfg.enabled ? 'on' : 'off',
+	);
+	field(grid1, 'AI 电台模式', enabledSelect);
+	const testWrap = document.createElement('div');
+	testWrap.className = 'radio-field';
+	const testLabel = document.createElement('span');
+	testLabel.className = 'radio-field-label';
+	testLabel.textContent = '试听';
+	const testBtn = document.createElement('button');
+	testBtn.id = 'radio-test-btn';
+	testBtn.type = 'button';
+	testBtn.className = 'radio-secondary-btn';
+	testBtn.textContent = '试听主播播报';
+	testBtn.addEventListener('click', () => send({ type: 'testRadioBroadcast' }));
+	testWrap.appendChild(testLabel);
+	testWrap.appendChild(testBtn);
+	grid1.appendChild(testWrap);
+	const transitionSelect = select(
+		'radio-cfg-transition',
+		[
+			{ value: 'serial', label: '串行播报 + 淡出淡入' },
+			{ value: 'ducking', label: '电台压低垫乐 (Ducking)' },
+		],
+		cfg.transitionStyle === 'ducking' ? 'ducking' : 'serial',
+	);
+	field(grid1, '淡入淡出过渡风格', transitionSelect);
+
+	const grid2 = group('电台与主播');
+	const stationInput = input('radio-cfg-station', 'Code FM 音乐电台', cfg.stationName);
+	const hostInput = input('radio-cfg-host', '林溪', cfg.hostName);
+	const cityInput = input('radio-cfg-city', '天气城市（留空自动定位）', cfg.city);
+	const newsSelect = select(
+		'radio-cfg-news',
+		[
+			{ value: 'true', label: '开启' },
+			{ value: 'false', label: '关闭' },
+		],
+		cfg.includeNews === false ? 'false' : 'true',
+	);
+	field(grid2, '电台名称', stationInput);
+	field(grid2, '主播昵称', hostInput);
+	field(grid2, '天气城市（留空自动定位）', cityInput);
+	field(grid2, '每日首次播报新闻简报', newsSelect);
+
+	const grid3 = group('大模型 API（可选）');
+	const llmBaseUrlInput = input('radio-cfg-llm-base-url', 'https://api.deepseek.com/v1', cfg.llmBaseUrl);
+	const llmModelInput = input('radio-cfg-llm-model', 'deepseek-chat', cfg.llmModel);
+	const llmKeyInput = input(
+		'radio-cfg-llm-key',
+		cfg.hasLlmApiKey ? '已配置（留空保持不变）' : '留空使用内置电台模板文案',
+		'',
+		'password',
+	);
+	field(grid3, 'Base URL', llmBaseUrlInput);
+	field(grid3, 'Model', llmModelInput);
+	field(grid3, 'API Key', llmKeyInput);
+
+	const grid4 = group('主播语音 TTS');
+	const group4 = grid4.parentElement;
+	const ttsProviderNote = document.createElement('div');
+	ttsProviderNote.id = 'radio-tts-provider-note';
+	ttsProviderNote.className = 'radio-provider-note';
+	if (group4) {
+		group4.insertBefore(ttsProviderNote, grid4);
+	}
+	const initialProvider = RADIO_TTS_PROVIDER_VALUES.includes(cfg.ttsProvider) ? cfg.ttsProvider : 'edge';
+	const ttsProviderSelect = select(
+		'radio-cfg-tts-provider',
+		[
+			{ value: 'edge', label: 'Edge TTS（免费 · 400+ 音色 · 推荐）' },
+			{ value: 'azure', label: 'Azure TTS（每月 50 万字符免费 · 支持情感）' },
+			{ value: 'google', label: 'Google Cloud TTS（每月 100 万字符免费）' },
+			{ value: 'openai', label: 'OpenAI 兼容 API（SiliconFlow / OpenAI / Kokoro）' },
+			{ value: 'system', label: '系统本地语音（Windows 瑶瑶 / macOS）' },
+		],
+		initialProvider,
+	);
+	field(grid4, '语音引擎', ttsProviderSelect);
+	const ttsVoicePresetSelect = document.createElement('select');
+	ttsVoicePresetSelect.id = 'radio-cfg-tts-voice-preset';
+	ttsVoicePresetSelect.className = 'am-select radio-input';
+	const ttsVoicePresetField = field(grid4, '音色预设', ttsVoicePresetSelect);
+	const ttsVoiceInput = input('radio-cfg-tts-voice', '留空自动', cfg.ttsVoice);
+	const ttsVoiceField = field(grid4, 'Voice ID', ttsVoiceInput);
+	const ttsBaseUrlInput = input(
+		'radio-cfg-tts-base-url',
+		'https://api.siliconflow.cn/v1',
+		cfg.ttsBaseUrl,
+	);
+	const ttsBaseUrlField = field(grid4, 'Base URL', ttsBaseUrlInput);
+	const ttsModelInput = input('radio-cfg-tts-model', 'tts-1', cfg.ttsModel);
+	const ttsModelField = field(grid4, 'Model', ttsModelInput);
+	const ttsRegionInput = input(
+		'radio-cfg-tts-region',
+		'eastasia / eastus / japaneast',
+		cfg.ttsRegion || 'eastasia',
+	);
+	const ttsRegionField = field(grid4, 'Azure 区域 (Region)', ttsRegionInput);
+	const ttsStyleSelect = select(
+		'radio-cfg-tts-style',
+		[
+			{ value: '', label: '默认自然' },
+			{ value: 'chat', label: '聊天对话' },
+			{ value: 'newscast', label: '新闻播报' },
+			{ value: 'cheerful', label: '轻快愉悦' },
+			{ value: 'gentle', label: '温柔舒缓' },
+			{ value: 'calm', label: '沉稳冷静' },
+			{ value: 'affectionate', label: '亲切温暖' },
+		],
+		cfg.ttsStyle || '',
+	);
+	const ttsStyleField = field(grid4, '情感风格', ttsStyleSelect);
+	const ttsKeyInput = input(
+		'radio-cfg-tts-key',
+		cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '留空复用大模型 Key / 用系统语音',
+		'',
+		'password',
+	);
+	const ttsKeyField = field(grid4, 'API Key', ttsKeyInput);
+	const ttsKeyLabel = ttsKeyField.querySelector('.radio-field-label');
+	const ttsBaseUrlLabel = ttsBaseUrlField.querySelector('.radio-field-label');
+	const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
+	const speedWrap = document.createElement('div');
+	speedWrap.className = 'radio-range-row';
+	const speedInput = document.createElement('input');
+	speedInput.id = 'radio-cfg-tts-speed';
+	speedInput.className = 'radio-range';
+	speedInput.type = 'range';
+	speedInput.min = '0.85';
+	speedInput.max = '1.25';
+	speedInput.step = '0.05';
+	speedInput.value = String(speed);
+	speedInput.setAttribute('aria-label', '主播语速');
+	const speedValue = document.createElement('span');
+	speedValue.className = 'radio-range-value';
+	const formatSpeed = (v) => `${Number(v).toFixed(2)}x`;
+	speedValue.textContent = formatSpeed(speed);
+	speedInput.addEventListener('input', () => {
+		speedValue.textContent = formatSpeed(speedInput.value);
+	});
+	speedWrap.appendChild(speedInput);
+	speedWrap.appendChild(speedValue);
+	const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
+	const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0.2, rawVolume)) : 1;
+	const volumeWrap = document.createElement('div');
+	volumeWrap.className = 'radio-range-row';
+	const voiceVolumeInput = document.createElement('input');
+	voiceVolumeInput.id = 'radio-cfg-voice-volume';
+	voiceVolumeInput.className = 'radio-range';
+	voiceVolumeInput.type = 'range';
+	voiceVolumeInput.min = '0.2';
+	voiceVolumeInput.max = '1';
+	voiceVolumeInput.step = '0.05';
+	voiceVolumeInput.value = String(voiceVolume);
+	voiceVolumeInput.setAttribute('aria-label', '主播音量');
+	const voiceVolumeValue = document.createElement('span');
+	voiceVolumeValue.className = 'radio-range-value';
+	const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;
+	voiceVolumeValue.textContent = formatVolume(voiceVolume);
+	voiceVolumeInput.addEventListener('input', () => {
+		voiceVolumeValue.textContent = formatVolume(voiceVolumeInput.value);
+	});
+	volumeWrap.appendChild(voiceVolumeInput);
+	volumeWrap.appendChild(voiceVolumeValue);
+	field(grid4, '语速', speedWrap);
+	field(grid4, '主播音量', volumeWrap);
+
+	let activeProvider = initialProvider;
+	const providerFields = {
+		baseUrl: ttsBaseUrlField,
+		model: ttsModelField,
+		region: ttsRegionField,
+		style: ttsStyleField,
+		key: ttsKeyField,
+		voicePreset: ttsVoicePresetField,
+		voice: ttsVoiceField,
+	};
+	const providerVisibility = {
+		edge: { baseUrl: false, model: false, region: false, style: false, key: false },
+		azure: { baseUrl: true, model: false, region: true, style: true, key: true },
+		google: { baseUrl: true, model: false, region: false, style: false, key: true },
+		openai: { baseUrl: true, model: true, region: false, style: false, key: true },
+		system: { baseUrl: false, model: false, region: false, style: false, key: false },
+	};
+	const setFieldVisible = (wrap, visible) => {
+		if (!wrap) {
+			return;
+		}
+		wrap.hidden = !visible;
+		wrap.classList.toggle('hidden', !visible);
+	};
+	const providerPresets = (provider) => RADIO_VOICE_PRESETS[provider] || RADIO_VOICE_PRESETS.edge;
+	const defaultVoiceForProvider = (provider) => {
+		const presets = providerPresets(provider);
+		return presets.length ? presets[0].value : '';
+	};
+	const rebuildVoicePresetOptions = (provider) => {
+		if (ttsVoicePresetSelect.dataset.provider === provider) {
+			return;
+		}
+		const fragment = document.createDocumentFragment();
+		for (const option of providerPresets(provider)) {
+			const opt = document.createElement('option');
+			opt.value = option.value;
+			opt.textContent = option.label;
+			fragment.appendChild(opt);
+		}
+		ttsVoicePresetSelect.replaceChildren(fragment);
+		ttsVoicePresetSelect.dataset.provider = provider;
+	};
+	const syncVoicePresetSelection = (provider, voiceValue) => {
+		rebuildVoicePresetOptions(provider);
+		const current = voiceValue == null ? '' : String(voiceValue).trim();
+		const matched = providerPresets(provider).some((opt) => opt.value === current);
+		ttsVoicePresetSelect.value = matched ? current : '__custom__';
+	};
+	const applyProviderUi = (provider, switchVoice) => {
+		const nextProvider = RADIO_TTS_PROVIDER_VALUES.includes(provider) ? provider : 'edge';
+		const previousProvider = activeProvider;
+		if (switchVoice && previousProvider !== nextProvider) {
+			const currentVoice = ttsVoiceInput.value.trim();
+			const previousPresets = providerPresets(previousProvider).map((opt) => opt.value);
+			const nextPresets = providerPresets(nextProvider).map((opt) => opt.value);
+			if (
+				!currentVoice ||
+				(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice))
+			) {
+				ttsVoiceInput.value = defaultVoiceForProvider(nextProvider);
+			}
+		}
+		activeProvider = nextProvider;
+		ttsProviderNote.textContent = RADIO_TTS_PROVIDER_NOTES[nextProvider] || RADIO_TTS_PROVIDER_NOTES.edge;
+		const visible = providerVisibility[nextProvider] || providerVisibility.edge;
+		for (const [key, wrap] of Object.entries(providerFields)) {
+			setFieldVisible(wrap, visible[key] !== false);
+		}
+		const savedKeyPlaceholder = cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '';
+		if (nextProvider === 'azure') {
+			if (ttsBaseUrlLabel) {
+				ttsBaseUrlLabel.textContent = '自定义 Endpoint（可选）';
+			}
+			ttsBaseUrlInput.placeholder = '留空使用区域默认 Endpoint，也可填自定义地址';
+			if (ttsKeyLabel) {
+				ttsKeyLabel.textContent = 'Azure Subscription Key';
+			}
+			ttsKeyInput.placeholder = savedKeyPlaceholder || 'Azure 门户获取的 Subscription Key';
+			ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
+		} else if (nextProvider === 'google') {
+			if (ttsBaseUrlLabel) {
+				ttsBaseUrlLabel.textContent = '自定义代理 / Endpoint（可选）';
+			}
+			ttsBaseUrlInput.placeholder = '留空直连 googleapis，或填海外反代 URL';
+			if (ttsKeyLabel) {
+				ttsKeyLabel.textContent = 'Google Cloud API Key';
+			}
+			ttsKeyInput.placeholder = savedKeyPlaceholder || 'Google Cloud Text-to-Speech API Key';
+			ttsVoiceInput.placeholder = 'cmn-CN-Wavenet-A 等，或自定义 ID';
+		} else if (nextProvider === 'openai') {
+			if (ttsBaseUrlLabel) {
+				ttsBaseUrlLabel.textContent = 'Base URL';
+			}
+			ttsBaseUrlInput.placeholder = 'https://api.siliconflow.cn/v1';
+			if (ttsKeyLabel) {
+				ttsKeyLabel.textContent = 'API Key';
+			}
+			ttsKeyInput.placeholder = savedKeyPlaceholder || '留空复用大模型 Key';
+			ttsVoiceInput.placeholder = 'alloy / nova / 自定义音色名';
+		} else if (nextProvider === 'system') {
+			ttsVoiceInput.placeholder = '留空自动选择最佳中文系统音色';
+		} else {
+			ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
+		}
+		syncVoicePresetSelection(nextProvider, ttsVoiceInput.value);
+	};
+	if (!ttsVoiceInput.value.trim()) {
+		ttsVoiceInput.value = defaultVoiceForProvider(initialProvider);
+	}
+	applyProviderUi(initialProvider, false);
+	ttsProviderSelect.addEventListener('change', () => {
+		applyProviderUi(ttsProviderSelect.value, true);
+	});
+	ttsVoicePresetSelect.addEventListener('change', () => {
+		const preset = ttsVoicePresetSelect.value;
+		if (preset === '__custom__') {
+			ttsVoiceInput.focus();
+			return;
+		}
+		ttsVoiceInput.value = preset;
+	});
+	ttsVoiceInput.addEventListener('input', () => {
+		syncVoicePresetSelection(activeProvider, ttsVoiceInput.value);
+	});
+
+	const actions = document.createElement('div');
+	actions.className = 'radio-settings-actions';
+	const saveBtn = document.createElement('button');
+	saveBtn.id = 'radio-save-btn';
+	saveBtn.type = 'button';
+	saveBtn.className = 'radio-primary-btn';
+	saveBtn.textContent = '保存 AI 电台设置';
+	saveBtn.addEventListener('click', () => {
+		saveBtn.blur();
+		const patch = {
+			enabled: enabledSelect.value === 'on',
+			transitionStyle: transitionSelect.value === 'ducking' ? 'ducking' : 'serial',
+			stationName: stationInput.value.trim(),
+			hostName: hostInput.value.trim(),
+			city: cityInput.value.trim(),
+			includeNews: newsSelect.value === 'true',
+			llmBaseUrl: llmBaseUrlInput.value.trim(),
+			llmModel: llmModelInput.value.trim(),
+			ttsProvider: ttsProviderSelect.value,
+			ttsRegion: ttsRegionInput.value.trim(),
+			ttsStyle: ttsStyleSelect.value,
+			ttsBaseUrl: ttsBaseUrlInput.value.trim(),
+			ttsModel: ttsModelInput.value.trim(),
+			ttsVoice: ttsVoiceInput.value.trim(),
+			ttsSpeed: Number(speedInput.value) || 1,
+			voiceVolume: Number(voiceVolumeInput.value) || 1,
+		};
+		const llmKey = llmKeyInput.value.trim();
+		const ttsKey = ttsKeyInput.value.trim();
+		if (llmKey) {
+			patch.llmApiKey = llmKey;
+		}
+		if (ttsKey) {
+			patch.ttsApiKey = ttsKey;
+		}
+		send({ type: 'setRadioConfig', patch });
+		radioState = { ...(radioState || { phase: 'idle' }), enabled: patch.enabled };
+		syncRadioUi();
+		showToast('AI 电台设置已保存');
+	});
+	actions.appendChild(saveBtn);
+	if (cfg.hasLlmApiKey || cfg.hasTtsApiKey) {
+		const clearBtn = document.createElement('button');
+		clearBtn.id = 'radio-clear-keys-btn';
+		clearBtn.type = 'button';
+		clearBtn.className = 'radio-secondary-btn is-danger';
+		clearBtn.textContent = '清空 Key';
+		clearBtn.title = '清除已保存的大模型 / 语音 API Key，改回内置模板文案与系统语音';
+		clearBtn.addEventListener('click', () => {
+			clearBtn.blur();
+			const patch = {};
+			if (cfg.hasLlmApiKey) {
+				patch.llmApiKey = '';
+			}
+			if (cfg.hasTtsApiKey) {
+				patch.ttsApiKey = '';
+			}
+			if (!Object.keys(patch).length) {
+				patch.llmApiKey = '';
+				patch.ttsApiKey = '';
+			}
+			send({ type: 'setRadioConfig', patch });
+			showToast('已清空 API Key');
+		});
+		actions.appendChild(clearBtn);
+	}
+	const hint = document.createElement('span');
+	hint.className = 'radio-settings-hint';
+	hint.textContent = '提示：API Key 仅保存在本机设置中，留空不会覆盖已保存的 Key。';
+	actions.appendChild(hint);
+	card.appendChild(actions);
+
+	return card;
 }
 
 function renderQueue() {
@@ -6957,6 +7479,101 @@ function renderQueue() {
 		list.appendChild(item);
 	});
 	content.replaceChildren(list);
+}
+
+// ---------------------------------------------------------------- AI radio UI
+
+const RADIO_KIND_LABELS = {
+	'daily-opening': '每日开播 · 天气与简报',
+	'slot-greeting': '时段问候',
+	'context-intro': '歌单导听',
+	'track-intro': '曲目简介',
+};
+let radioBannerHideTimer = null;
+
+function applyRadioSettingsConfig() {
+	const cfg = settings && settings.radio;
+	if (cfg && typeof cfg.enabled === 'boolean') {
+		radioState = { ...(radioState || { phase: 'idle' }), enabled: cfg.enabled };
+	}
+}
+
+function isEditingRadioSettings() {
+	const active = document.activeElement;
+	if (!active || !active.closest) {
+		return false;
+	}
+	const tag = active.tagName;
+	if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+		return false;
+	}
+	return !!active.closest('.radio-settings-card');
+}
+
+function syncRadioUi() {
+	const status = radioState || { enabled: false, phase: 'idle' };
+	const enabled = !!status.enabled;
+	const phase = status.phase || 'idle';
+	const live = phase === 'speaking' || phase === 'preparing' || phase === 'fading';
+	const toggle = el('radio-toggle');
+	if (toggle) {
+		toggle.classList.toggle('is-on', enabled);
+		toggle.classList.toggle('is-live', live);
+		toggle.title = enabled ? 'AI 电台模式：已开启（点击关闭）' : '开启 AI 电台模式';
+	}
+	const banner = el('radio-banner');
+	if (!banner) {
+		return;
+	}
+	if (radioBannerHideTimer) {
+		clearTimeout(radioBannerHideTimer);
+		radioBannerHideTimer = null;
+	}
+	if (!phase || phase === 'idle') {
+		banner.classList.remove('is-visible');
+		radioBannerHideTimer = setTimeout(() => {
+			banner.hidden = true;
+			radioBannerHideTimer = null;
+		}, 220);
+		return;
+	}
+	const meta = el('radio-banner-meta');
+	if (meta) {
+		meta.textContent = [status.anchorName || '林溪', status.stationName || 'Code FM 音乐电台']
+			.filter(Boolean)
+			.join(' · ');
+	}
+	const kind = el('radio-banner-kind');
+	if (kind) {
+		const kindLabel = RADIO_KIND_LABELS[status.segmentKind] || '';
+		kind.textContent = kindLabel;
+		kind.hidden = !kindLabel;
+	}
+	const engine = el('radio-banner-engine');
+	if (engine) {
+		const engineLabel = status.engineLabel || '';
+		engine.textContent = engineLabel;
+		engine.hidden = !engineLabel;
+	}
+	const script = el('radio-banner-script');
+	if (script) {
+		const scriptText =
+			phase === 'preparing'
+				? status.trackTitle
+					? '正在为《' + status.trackTitle + '》准备电台播报…'
+					: '正在准备电台播报…'
+				: status.script || '';
+		if (script.textContent !== scriptText) {
+			script.textContent = scriptText;
+		}
+	}
+	const skip = el('radio-skip');
+	if (skip) {
+		skip.hidden = !(status.canSkip !== false && (phase === 'speaking' || phase === 'preparing'));
+	}
+	banner.hidden = false;
+	void banner.offsetWidth;
+	banner.classList.add('is-visible');
 }
 
 // ---------------------------------------------------------------- player bar state sync
@@ -7218,6 +7835,7 @@ function escapeHtml(text) {
 }
 
 // Initialize range fills
+syncRadioUi();
 syncVolumeUi(100);
 setScrubRatio('seek-wrap', 'seek', 0, true);
 setScrubRatio('now-seek-wrap', 'now-seek', 0, true);

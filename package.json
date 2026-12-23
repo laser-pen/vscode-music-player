@@ -60,6 +60,11 @@
         "command": "music.showDiagnostics",
         "title": "Open Diagnostic Log",
         "category": "Music"
+      },
+      {
+        "command": "music.toggleRadio",
+        "title": "Toggle AI Radio Mode",
+        "category": "Music"
       }
     ],
     "configuration": {
@@ -126,6 +131,118 @@
           ],
           "default": "en-US",
           "description": "Language used for song, album, and artist metadata."
+        },
+        "music.radio.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable AI Radio mode: DJ intros, daily greeting, weather and news briefing between tracks."
+        },
+        "music.radio.transitionStyle": {
+          "type": "string",
+          "enum": ["serial", "ducking"],
+          "enumDescriptions": [
+            "Serial: fade out, pause, speak, then start the next song and fade in",
+            "Ducking: fade out, start the next song quietly, speak over the music, then ramp up"
+          ],
+          "default": "serial",
+          "description": "How music transitions around AI Radio narration."
+        },
+        "music.radio.stationName": {
+          "type": "string",
+          "default": "Code FM 音乐电台",
+          "description": "Radio station name announced by the AI host."
+        },
+        "music.radio.hostName": {
+          "type": "string",
+          "default": "林溪",
+          "description": "AI radio host name."
+        },
+        "music.radio.city": {
+          "type": "string",
+          "default": "",
+          "description": "Weather city; blank auto-detects by IP."
+        },
+        "music.radio.includeNews": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include 2–3 Chinese RSS news headlines in the first-play-of-the-day briefing."
+        },
+        "music.radio.newsFeeds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "https://36kr.com/feed",
+            "https://sspai.com/feed",
+            "https://www.ithome.com/rss/"
+          ],
+          "description": "RSS feed URLs used for the daily news brief."
+        },
+        "music.radio.llmBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "OpenAI-compatible Chat Completions API base URL, e.g. https://api.deepseek.com/v1. Blank uses built-in broadcast templates."
+        },
+        "music.radio.llmApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "API key for the OpenAI-compatible Chat Completions endpoint."
+        },
+        "music.radio.llmModel": {
+          "type": "string",
+          "default": "deepseek-chat",
+          "description": "Model name for AI Radio script generation."
+        },
+        "music.radio.ttsProvider": {
+          "type": "string",
+          "enum": ["edge", "azure", "google", "openai", "system"],
+          "default": "edge",
+          "description": "TTS provider for AI Radio narration: edge (free Microsoft neural voices, recommended), azure (500k free chars/mo with SSML emotion), google (1M free chars/mo), openai (OpenAI-compatible /audio/speech), or system (local OS voice)."
+        },
+        "music.radio.ttsRegion": {
+          "type": "string",
+          "default": "eastasia",
+          "description": "Azure Speech service region (e.g. eastasia, southeastasia, eastus, japaneast) when ttsProvider is azure."
+        },
+        "music.radio.ttsStyle": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Azure SSML speaking style (e.g. chat, newscast, cheerful, gentle, calm, affectionate) when ttsProvider is azure."
+        },
+        "music.radio.ttsBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom TTS endpoint/proxy base URL: an OpenAI-compatible base URL when ttsProvider is openai, or a custom endpoint/proxy for Azure or Google TTS; blank uses the provider default (or the system native voice for openai)."
+        },
+        "music.radio.ttsApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "API/Subscription key for Azure, Google, or OpenAI TTS; falls back to llmApiKey only for the openai provider."
+        },
+        "music.radio.ttsModel": {
+          "type": "string",
+          "default": "tts-1",
+          "description": "TTS model name for OpenAI-compatible speech synthesis."
+        },
+        "music.radio.ttsVoice": {
+          "type": "string",
+          "default": "",
+          "description": "Voice name, e.g. alloy, nova, Microsoft Yaoyao, Tingting; blank auto-picks a natural Chinese voice."
+        },
+        "music.radio.ttsSpeed": {
+          "type": "number",
+          "default": 1.0,
+          "minimum": 0.75,
+          "maximum": 1.4,
+          "description": "Speech speed multiplier for AI Radio narration."
+        },
+        "music.radio.voiceVolume": {
+          "type": "number",
+          "default": 0.95,
+          "minimum": 0.2,
+          "maximum": 1.0,
+          "description": "Volume of AI Radio narration (0.2–1.0)."
         }
       }
     }
