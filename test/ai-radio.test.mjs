@@ -29,6 +29,13 @@ const {
 	synthesizeEdgeSpeech,
 } = require('../out/radio/tts-edge.js');
 const { RadioController, VOICE_PREVIEW_TEXT, detectFallbackUsed } = require('../out/radio/controller.js');
+const {
+	normalizeModelsUrl,
+	normalizeVoiceListUrls,
+	detectOpenAiVendor,
+	vendorFallbackVoices,
+	probeRadioService,
+} = require('../out/radio/probe.js');
 const { DEFAULT_RADIO_CONFIG } = require('../out/radio/types.js');
 const { powershellPath, toWindowsPath } = require('../out/play/bridge.js');
 
@@ -947,6 +954,35 @@ describe('Radio TTS engine', () => {
 			assert.deepEqual(fs.readFileSync(clip.path), audioBytes);
 			await engine.cleanupClip(clip);
 			assert.equal(fs.existsSync(clip.path), false);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('surfaces the API error.message when OpenAI-compatible TTS returns a non-OK HTTP status', async () => {
+		const cacheDir = makeTempDir('ai-radio-tts-error-detail-');
+		const missingHelper = path.join(cacheDir, 'missing-radio-audio.ps1');
+		const { calls } = useFetch(() => jsonResponse(401, { error: { message: 'Incorrect API key provided' } }));
+		const config = makeRadioConfig({
+			ttsProvider: 'openai',
+			ttsBaseUrl: 'https://tts.example.com/v1',
+			ttsApiKey: 'sk-bad',
+			ttsModel: 'tts-1',
+			ttsVoice: 'alloy',
+		});
+		const engine = new RadioVoiceEngine({
+			windowsAudioScriptPath: missingHelper,
+			cacheDir,
+		});
+		try {
+			const clip = await engine.synthesize('错误详情测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 1);
+			assert.equal(calls[0].url, 'https://tts.example.com/v1/audio/speech');
+			assert.equal(clip.textOnly, true);
+			assert.equal(clip.temporary, false);
+			assert.equal(clip.engineLabel, '系统文字播报');
+			assert.equal(clip.fallbackReason, 'HTTP 401: Incorrect API key provided');
+			assert.equal(clip.text, '错误详情测试。');
 		} finally {
 			engine.dispose();
 		}
@@ -1997,7 +2033,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		const providerChange = sliceBetween(
 			source,
 			"ttsProviderSelect.addEventListener('change'",
-			"ttsVoicePresetSelect.addEventListener('change'",
+			"ttsStyleSelect.addEventListener('change'",
 		);
 		assert.match(providerChange, /applyProviderUi\(ttsProviderSelect\.value, true\);/);
 		assert.match(
@@ -2005,13 +2041,16 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 			/send\(\{\s*type: 'setRadioConfig',\s*patch: \{ ttsProvider: ttsProviderSelect\.value, ttsVoice: ttsVoiceInput\.value\.trim\(\) \},?\s*\}\);/,
 		);
 
-		const presetChange = sliceBetween(
+		const voiceComboBlock = sliceBetween(
 			source,
-			"ttsVoicePresetSelect.addEventListener('change'",
-			"ttsVoiceInput.addEventListener('input'",
+			'const ttsVoiceCombo = makeComboInput(',
+			'const ttsBaseUrlInput =',
 		);
-		assert.match(presetChange, /if \(preset === '__custom__'\) \{\s*ttsVoiceInput\.focus\(\);\s*return;\s*\}/);
-		assert.match(presetChange, /send\(\{ type: 'setRadioConfig', patch: \{ ttsVoice: preset \} \}\);/);
+		assert.match(voiceComboBlock, /makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice/);
+		assert.match(voiceComboBlock, /onSelect: \(opt\) => handleVoiceSelect\(opt\)/);
+		const voiceSelectBlock = sliceBetween(source, 'function handleVoiceSelect(opt) {', 'const applyFieldLayout');
+		assert.match(voiceSelectBlock, /send\(\{ type: 'setRadioConfig', patch: \{ ttsVoice: value \} \}\);/);
+		assert.match(voiceSelectBlock, /applyStyleHints\(opt\.styles\);/);
 
 		const styleChange = sliceBetween(
 			source,
@@ -2117,7 +2156,6 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(source, /const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'openai', 'system'\];/);
 		for (const id of [
 			'radio-cfg-tts-provider',
-			'radio-cfg-tts-voice-preset',
 			'radio-cfg-tts-voice',
 			'radio-cfg-tts-base-url',
 			'radio-cfg-tts-model',
@@ -2129,6 +2167,13 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		]) {
 			assert.ok(source.includes(`'${id}'`), `missing TTS control #${id}`);
 		}
+
+		const ttsComboBlock = sliceBetween(source, 'const ttsVoiceCombo = makeComboInput(', 'const ttsBaseUrlInput =');
+		assert.match(ttsComboBlock, /makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice/);
+		assert.match(ttsComboBlock, /onSelect: \(opt\) => handleVoiceSelect\(opt\)/);
+		const ttsModelBlock = sliceBetween(source, 'const ttsModelCombo = makeComboInput(', 'const ttsModelField');
+		assert.match(ttsModelBlock, /makeComboInput\('radio-cfg-tts-model', 'tts-1', cfg\.ttsModel/);
+		assert.match(source, /makeField\('音色 \(Voice ID\)', ttsVoiceCombo\.wrap\);/);
 
 		const notesBlock = sliceBetween(source, 'const RADIO_TTS_PROVIDER_NOTES = {', '\n};');
 		for (const provider of ['edge', 'azure', 'google', 'openai', 'system']) {
@@ -2350,6 +2395,7 @@ describe('Run 12 instant voice audition (previewVoice)', () => {
 					engineLabel,
 					temporary: true,
 					path: `/tmp/radio-preview-${index + 1}.mp3`,
+					...(options.fallbackReason ? { fallbackReason: options.fallbackReason } : {}),
 				};
 			},
 			async play(clip, volume, signal) {
@@ -2462,6 +2508,43 @@ describe('Run 12 instant voice audition (previewVoice)', () => {
 			assert.equal(backend.state.playCalls, 0);
 			assert.equal(backend.state.pauseCalls, 0);
 			assert.equal(backend.state.setVolumeCalls, 0);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('previewVoice forwards clip.fallbackReason through speaking/idle events and its result when cloud falls back', async () => {
+		const backend = createBackend();
+		const voice = createPreviewVoiceEngine({
+			engineLabel: 'Microsoft Yaoyao',
+			fallbackReason: 'HTTP 401: Incorrect API key provided',
+		});
+		const { controller } = createController({
+			config: makeRadioConfig({ ttsProvider: 'azure', voiceVolume: 0.7 }),
+			backend,
+			voice,
+		});
+		const events = [];
+		try {
+			const result = await controller.previewVoice({
+				onProgress: (event) => events.push({ ...event }),
+			});
+			assert.equal(result.state, 'idle');
+			assert.equal(result.requestedProvider, 'azure');
+			assert.equal(result.fallbackUsed, true);
+			assert.equal(result.fallbackReason, 'HTTP 401: Incorrect API key provided');
+			const speaking = events.find((event) => event.state === 'speaking');
+			assert.deepEqual(speaking, {
+				state: 'speaking',
+				engineLabel: 'Microsoft Yaoyao',
+				requestedProvider: 'azure',
+				fallbackUsed: true,
+				fallbackReason: 'HTTP 401: Incorrect API key provided',
+			});
+			const idle = events.find((event) => event.state === 'idle');
+			assert.equal(idle.fallbackReason, 'HTTP 401: Incorrect API key provided');
+			assert.equal(backend.state.playCalls, 0);
+			assert.equal(backend.state.pauseCalls, 0);
 		} finally {
 			controller.dispose();
 		}
@@ -2774,6 +2857,718 @@ describe('Run 12 instant voice audition (previewVoice)', () => {
 				`missing light-theme CSS rule for ${selector}`,
 			);
 		}
+	});
+});
+
+describe('Run 13 provider-aware probe service', () => {
+	function makeProbeFetch(handler) {
+		const calls = [];
+		const fetchImpl = async (input, init = {}) => {
+			const record = {
+				url: typeof input === 'string' ? input : String(input),
+				method: String(init.method || 'GET').toUpperCase(),
+				headers: headersToObject(init.headers),
+			};
+			calls.push(record);
+			const response = await handler(record, calls.length - 1);
+			if (!response) {
+				throw new Error(`Unhandled probe fetch for ${record.method} ${record.url}`);
+			}
+			return response;
+		};
+		return { calls, fetchImpl };
+	}
+
+	it('normalizes models and voice-list URLs from base URLs, action URLs, and trailing slashes', () => {
+		assert.equal(normalizeModelsUrl('https://api.example.com/v1'), 'https://api.example.com/v1/models');
+		assert.equal(normalizeModelsUrl('https://api.example.com/v1/'), 'https://api.example.com/v1/models');
+		assert.equal(normalizeModelsUrl('https://api.example.com/v1/audio/speech'), 'https://api.example.com/v1/models');
+		assert.equal(normalizeModelsUrl('https://api.example.com/v1/chat/completions'), 'https://api.example.com/v1/models');
+		assert.equal(normalizeModelsUrl('https://api.example.com/v1/models'), 'https://api.example.com/v1/models');
+		assert.equal(normalizeModelsUrl('  '), '');
+		assert.equal(normalizeModelsUrl(''), '');
+
+		assert.deepEqual(normalizeVoiceListUrls('https://api.example.com/v1/'), [
+			'https://api.example.com/v1/audio/voices',
+			'https://api.example.com/v1/audio/voice/list',
+		]);
+		assert.deepEqual(normalizeVoiceListUrls('https://api.example.com/v1/audio/speech'), [
+			'https://api.example.com/v1/audio/voices',
+			'https://api.example.com/v1/audio/voice/list',
+		]);
+		assert.deepEqual(normalizeVoiceListUrls('https://api.example.com/v1/chat/completions'), [
+			'https://api.example.com/v1/audio/voices',
+			'https://api.example.com/v1/audio/voice/list',
+		]);
+		assert.deepEqual(normalizeVoiceListUrls('https://api.example.com/v1/models'), [
+			'https://api.example.com/v1/audio/voices',
+			'https://api.example.com/v1/audio/voice/list',
+		]);
+		assert.deepEqual(normalizeVoiceListUrls('   '), []);
+	});
+
+	it('detects OpenAI-compatible vendors and returns the matching fallback voice presets', () => {
+		assert.equal(detectOpenAiVendor('https://api.qianwenaiapi.com/v1'), 'qwen');
+		assert.equal(detectOpenAiVendor('https://dashscope.aliyuncs.com/compatible-mode/v1'), 'qwen');
+		assert.equal(detectOpenAiVendor('https://foo.aliyuncs.com/v1'), 'qwen');
+		assert.equal(detectOpenAiVendor('https://api.siliconflow.cn/v1'), 'siliconflow');
+		assert.equal(detectOpenAiVendor('https://api.example.com/v1', 'qwen-tts-latest'), 'qwen');
+		assert.equal(detectOpenAiVendor('https://api.example.com/v1', 'cosyvoice-2'), 'qwen');
+		assert.equal(
+			detectOpenAiVendor('https://api.example.com/v1', 'tts-1', [{ value: 'qwen-tts', label: 'qwen-tts' }]),
+			'qwen',
+		);
+		assert.equal(detectOpenAiVendor('https://api.example.com/v1', 'tts-1'), 'openai');
+
+		const qwen = vendorFallbackVoices('qwen');
+		assert.equal(qwen.vendorHint, '千问 / Qwen TTS');
+		assert.ok(qwen.voices.some((voice) => voice.value === 'Cherry'));
+		assert.ok(qwen.voices.some((voice) => voice.value === 'Serena'));
+		assert.ok(qwen.voices.some((voice) => voice.value === 'longmiao'));
+		assert.ok(qwen.voices.every((voice) => voice.group === '千问 / Qwen 推荐音色'));
+
+		const siliconflow = vendorFallbackVoices('siliconflow');
+		assert.equal(siliconflow.vendorHint, 'SiliconFlow');
+		assert.ok(siliconflow.voices.some((voice) => voice.value === 'FunAudioLLM/CosyVoice2-0.5B:alex'));
+		assert.ok(siliconflow.voices.every((voice) => voice.group === 'SiliconFlow CosyVoice2 推荐音色'));
+
+		const openai = vendorFallbackVoices('openai');
+		assert.equal(openai.vendorHint, 'OpenAI');
+		assert.ok(openai.voices.some((voice) => voice.value === 'alloy'));
+		assert.ok(openai.voices.some((voice) => voice.value === 'nova'));
+		assert.ok(openai.voices.every((voice) => voice.group === 'OpenAI 标准音色'));
+	});
+
+	it('probes OpenAI-compatible TTS models and live voices from /audio/voices', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			if (url === 'https://api.example.com/v1/models') {
+				return jsonResponse(200, {
+					data: [{ id: 'qwen-tts' }, { id: 'qwen-tts-plus' }, { id: 'whisper-1' }, { id: 'gpt-4o' }],
+				});
+			}
+			if (url === 'https://api.example.com/v1/audio/voices') {
+				return jsonResponse(200, {
+					voices: [
+						{ id: 'Cherry', label: 'Cherry · 阳光亲切女声' },
+						{ voice: 'Ethan' },
+						'Cherry',
+					],
+				});
+			}
+			return errorResponse(404);
+		});
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'openai',
+				baseUrl: 'https://api.example.com/v1/audio/speech',
+				apiKey: 'sk-probe',
+				model: 'tts-1',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, true);
+		assert.equal(result.target, 'tts');
+		assert.equal(result.provider, 'openai');
+		assert.equal(result.modelsSource, 'api');
+		assert.equal(result.voicesSource, 'api');
+		assert.equal(result.vendorHint, '千问 / Qwen TTS');
+		assert.deepEqual(
+			result.models.map((model) => model.value),
+			['qwen-tts', 'qwen-tts-plus', 'whisper-1', 'gpt-4o'],
+		);
+		assert.deepEqual(
+			result.recommendedModels.map((model) => model.value),
+			['qwen-tts', 'qwen-tts-plus'],
+		);
+		assert.equal(result.recommendedModels[0].group, '推荐语音模型');
+		assert.equal(result.models[0].group, '全部模型');
+		assert.deepEqual(result.voices, [
+			{ value: 'Cherry', label: 'Cherry · 阳光亲切女声', group: '服务端已探测音色' },
+			{ value: 'Ethan', label: 'Ethan', group: '服务端已探测音色' },
+		]);
+		assert.match(result.summary, /已探测到 4 个模型（2 个语音模型）· 2 个服务端音色/);
+		assert.deepEqual(
+			calls.map((call) => call.url),
+			['https://api.example.com/v1/models', 'https://api.example.com/v1/audio/voices'],
+		);
+		assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-probe');
+	});
+
+	it('falls back to /audio/voice/list when /audio/voices is unavailable and reuses llmApiKey', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			if (url === 'https://api.example.com/v1/models') {
+				return jsonResponse(200, { data: [{ id: 'tts-1' }] });
+			}
+			if (url === 'https://api.example.com/v1/audio/voices') {
+				return errorResponse(404);
+			}
+			if (url === 'https://api.example.com/v1/audio/voice/list') {
+				return jsonResponse(200, { data: [{ voice_id: 'alloy', name: 'Alloy' }] });
+			}
+			return errorResponse(404);
+		});
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'openai', baseUrl: 'https://api.example.com/v1' },
+			makeRadioConfig({ llmApiKey: 'sk-llm-probe-fallback' }),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, true);
+		assert.equal(result.vendorHint, 'OpenAI');
+		assert.equal(result.modelsSource, 'api');
+		assert.equal(result.voicesSource, 'api');
+		assert.deepEqual(result.recommendedModels.map((model) => model.value), ['tts-1']);
+		assert.deepEqual(result.voices, [
+			{ value: 'alloy', label: 'Alloy', group: '服务端已探测音色' },
+		]);
+		assert.deepEqual(
+			calls.map((call) => call.url),
+			[
+				'https://api.example.com/v1/models',
+				'https://api.example.com/v1/audio/voices',
+				'https://api.example.com/v1/audio/voice/list',
+			],
+		);
+		assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-llm-probe-fallback');
+		assert.match(result.summary, /已探测到 1 个模型（1 个语音模型）· 1 个服务端音色/);
+	});
+
+	it('falls back to Qwen preset voices when the voice-list endpoints return 404', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			if (url === 'https://dashscope.aliyuncs.com/compatible-mode/v1/models') {
+				return jsonResponse(200, { data: [{ id: 'qwen-tts' }] });
+			}
+			return errorResponse(404);
+		});
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'openai',
+				baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, true);
+		assert.equal(result.modelsSource, 'api');
+		assert.equal(result.voicesSource, 'vendor-preset');
+		assert.equal(result.vendorHint, '千问 / Qwen TTS');
+		assert.ok(result.voices.some((voice) => voice.value === 'Cherry'));
+		assert.ok(result.voices.every((voice) => voice.group === '千问 / Qwen 推荐音色'));
+		assert.match(result.summary, /接口未提供音色列表，已按 千问 \/ Qwen TTS 加载推荐音色/);
+		assert.deepEqual(
+			calls.map((call) => call.url),
+			[
+				'https://dashscope.aliyuncs.com/compatible-mode/v1/models',
+				'https://dashscope.aliyuncs.com/compatible-mode/v1/audio/voices',
+				'https://dashscope.aliyuncs.com/compatible-mode/v1/audio/voice/list',
+			],
+		);
+	});
+
+	it('reports auth errors from OpenAI-compatible TTS probing with the API error detail', async () => {
+		const { fetchImpl } = makeProbeFetch(() =>
+			jsonResponse(401, { error: { message: 'Invalid API key' } }),
+		);
+		const result = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'openai',
+				baseUrl: 'https://api.openai.com/v1',
+				apiKey: 'sk-invalid',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(result.ok, false);
+		assert.equal(result.modelsSource, 'none');
+		assert.equal(result.voicesSource, 'vendor-preset');
+		assert.equal(result.vendorHint, 'OpenAI');
+		assert.equal(result.error, '鉴权失败 (HTTP 401)：Invalid API key');
+		assert.equal(result.summary, '探测失败：鉴权失败 (HTTP 401)：Invalid API key');
+		assert.ok(result.voices.some((voice) => voice.value === 'alloy'));
+	});
+
+	it('requires a base URL before probing OpenAI-compatible TTS', async () => {
+		let fetchCalls = 0;
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'openai' },
+			makeRadioConfig({ ttsBaseUrl: '', llmApiKey: 'sk-llm' }),
+			{
+				fetchImpl: async () => {
+					fetchCalls += 1;
+					return errorResponse(500);
+				},
+			},
+		);
+		assert.equal(fetchCalls, 0);
+		assert.equal(result.ok, false);
+		assert.equal(result.error, '缺少 Base URL');
+		assert.equal(result.summary, '请先填写 Base URL');
+		assert.deepEqual(result.models, []);
+		assert.deepEqual(result.voices, []);
+		assert.equal(result.modelsSource, 'none');
+		assert.equal(result.voicesSource, 'none');
+	});
+
+	it('probes Edge online voices, prioritizes Chinese locales, and deduplicates voices', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			assert.match(url, /^https:\/\/speech\.platform\.bing\.com\/consumer\/speech\/synthesize\/readaloud\/voices\/list\?trustedclienttoken=/);
+			return jsonResponse(200, [
+				{
+					ShortName: 'en-US-EmmaMultilingualNeural',
+					Locale: 'en-US',
+					Gender: 'Female',
+					FriendlyName: 'Microsoft EmmaMultilingual Online (Natural) - English (United States)',
+				},
+				{ ShortName: 'ja-JP-NanamiNeural', Locale: 'ja-JP', Gender: 'Female' },
+				{ ShortName: 'zh-TW-HsiaoChenNeural', Locale: 'zh-TW', Gender: 'Female' },
+				{ ShortName: 'zh-CN-XiaoxiaoNeural', Locale: 'zh-CN', Gender: 'Female' },
+				{ ShortName: 'zh-CN-XiaoxiaoNeural', Locale: 'zh-CN', Gender: 'Female' },
+				{ ShortName: 'zh-CN-YunxiNeural', Locale: 'zh-CN', Gender: 'Male' },
+			]);
+		});
+		const result = await probeRadioService({ target: 'tts', provider: 'edge' }, makeRadioConfig(), {
+			fetchImpl,
+		});
+		assert.equal(calls.length, 1);
+		assert.equal(result.ok, true);
+		assert.equal(result.provider, 'edge');
+		assert.equal(result.voicesSource, 'api');
+		assert.equal(result.modelsSource, 'none');
+		assert.equal(result.voices.length, 5);
+		assert.deepEqual(
+			result.voices.map((voice) => voice.value),
+			[
+				'zh-CN-XiaoxiaoNeural',
+				'zh-CN-YunxiNeural',
+				'zh-TW-HsiaoChenNeural',
+				'en-US-EmmaMultilingualNeural',
+				'ja-JP-NanamiNeural',
+			],
+		);
+		assert.equal(result.voices[0].label, '晓晓 · 女声 (zh-CN)');
+		assert.equal(result.voices[0].group, '中文（普通话）');
+		assert.equal(result.voices[1].label, '云希 · 男声 (zh-CN)');
+		assert.equal(result.voices[2].group, '中文（台湾/粤语）');
+		assert.equal(result.voices[3].group, '英文 / 多语种');
+		assert.equal(result.voices[3].label, 'EmmaMultilingual · 女声 (en-US)');
+		assert.equal(result.voices[4].group, '其他语种');
+		assert.equal(result.summary, '已获取 5 个 Edge 在线音色');
+	});
+
+	it('probes Azure voices with subscription-key headers and preserves StyleList', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			assert.equal(url, 'https://japaneast.tts.speech.microsoft.com/cognitiveservices/voices/list');
+			return jsonResponse(200, [
+				{
+					ShortName: 'en-US-JennyNeural',
+					Locale: 'en-US',
+					Gender: 'Female',
+					LocalName: 'Jenny',
+					StyleList: ['chat'],
+				},
+				{
+					ShortName: 'zh-CN-XiaoxiaoNeural',
+					Locale: 'zh-CN',
+					Gender: 'Female',
+					LocalName: 'Xiaoxiao',
+					StyleList: ['chat', 'cheerful', 'sad'],
+				},
+				{
+					ShortName: 'zh-CN-YunxiNeural',
+					Locale: 'zh-CN',
+					Gender: 'Male',
+					LocalName: 'Yunxi',
+					StyleList: ['cheerful'],
+				},
+				{
+					ShortName: 'zh-CN-XiaoxiaoNeural',
+					Locale: 'zh-CN',
+					Gender: 'Female',
+					LocalName: 'Xiaoxiao',
+				},
+			]);
+		});
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'azure', apiKey: 'az-key', region: 'japaneast' },
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(headerOf(calls[0], 'ocp-apim-subscription-key'), 'az-key');
+		assert.equal(result.ok, true);
+		assert.equal(result.provider, 'azure');
+		assert.equal(result.voicesSource, 'api');
+		assert.deepEqual(
+			result.voices.map((voice) => voice.value),
+			['zh-CN-XiaoxiaoNeural', 'zh-CN-YunxiNeural', 'en-US-JennyNeural'],
+		);
+		assert.deepEqual(result.voices[0].styles, ['chat', 'cheerful', 'sad']);
+		assert.deepEqual(result.voices[1].styles, ['cheerful']);
+		assert.deepEqual(result.voices[2].styles, ['chat']);
+		assert.equal(result.voices[0].label, '晓晓 · 女声 (zh-CN)');
+		assert.equal(result.voices[0].group, '中文（普通话）');
+		assert.equal(result.summary, '已获取 3 个 Azure (japaneast) 音色');
+	});
+
+	it('requires an Azure subscription key before probing voices', async () => {
+		let fetchCalls = 0;
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'azure' },
+			makeRadioConfig({ ttsApiKey: '', llmApiKey: 'sk-llm-must-not-leak' }),
+			{
+				fetchImpl: async () => {
+					fetchCalls += 1;
+					return errorResponse(500);
+				},
+			},
+		);
+		assert.equal(fetchCalls, 0);
+		assert.equal(result.ok, false);
+		assert.equal(result.error, '缺少 Azure Subscription Key');
+		assert.equal(result.summary, '请先填写 Azure Subscription Key');
+	});
+
+	it('probes Google voices with an API key query parameter and prioritizes Chinese locales', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			assert.equal(url, 'https://texttospeech.googleapis.com/v1/voices?key=AIza-test-key');
+			return jsonResponse(200, {
+				voices: [
+					{ name: 'en-US-Neural2-F', languageCodes: ['en-US'], ssmlGender: 'FEMALE' },
+					{ name: 'cmn-TW-Wavenet-A', languageCodes: ['cmn-TW'], ssmlGender: 'FEMALE' },
+					{ name: 'cmn-CN-Wavenet-A', languageCodes: ['cmn-CN'], ssmlGender: 'FEMALE' },
+					{ name: 'yue-HK-Standard-A', languageCodes: ['yue-HK'], ssmlGender: 'FEMALE' },
+				],
+			});
+		});
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'google', apiKey: 'AIza-test-key' },
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(headerOf(calls[0], 'authorization'), undefined);
+		assert.equal(result.ok, true);
+		assert.equal(result.provider, 'google');
+		assert.equal(result.voicesSource, 'api');
+		assert.deepEqual(
+			result.voices.map((voice) => voice.value),
+			['cmn-CN-Wavenet-A', 'cmn-TW-Wavenet-A', 'yue-HK-Standard-A', 'en-US-Neural2-F'],
+		);
+		assert.equal(result.voices[0].label, 'cmn-CN-Wavenet-A · 女声 (cmn-CN)');
+		assert.equal(result.voices[0].group, '中文（普通话）');
+		assert.equal(result.voices[1].group, '中文（台湾/粤语）');
+		assert.equal(result.voices[2].group, '中文（台湾/粤语）');
+		assert.equal(result.voices[3].group, '英文 / 多语种');
+		assert.equal(result.summary, '已获取 4 个 Google Cloud 音色');
+	});
+
+	it('uses a Bearer token for Google OAuth ya29 credentials instead of a key query parameter', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			assert.equal(url, 'https://texttospeech.googleapis.com/v1/voices');
+			return jsonResponse(200, {
+				voices: [{ name: 'cmn-CN-Wavenet-A', languageCodes: ['cmn-CN'], ssmlGender: 'FEMALE' }],
+			});
+		});
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'google', apiKey: 'ya29.token-value' },
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(headerOf(calls[0], 'authorization'), 'Bearer ya29.token-value');
+		assert.equal(result.ok, true);
+		assert.equal(result.voicesSource, 'api');
+		assert.equal(result.voices.length, 1);
+	});
+
+	it('requires a Google Cloud API key before probing voices', async () => {
+		let fetchCalls = 0;
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'google' },
+			makeRadioConfig({ ttsApiKey: '' }),
+			{
+				fetchImpl: async () => {
+					fetchCalls += 1;
+					return errorResponse(500);
+				},
+			},
+		);
+		assert.equal(fetchCalls, 0);
+		assert.equal(result.ok, false);
+		assert.equal(result.error, '缺少 Google Cloud API Key');
+		assert.equal(result.summary, '请先填写 Google Cloud API Key');
+	});
+
+	it('returns builtin system voices without any network request', async () => {
+		let fetchCalls = 0;
+		const result = await probeRadioService(
+			{ target: 'tts', provider: 'system' },
+			makeRadioConfig(),
+			{
+				fetchImpl: async () => {
+					fetchCalls += 1;
+					return errorResponse(500);
+				},
+			},
+		);
+		assert.equal(fetchCalls, 0);
+		assert.equal(result.ok, true);
+		assert.equal(result.provider, 'system');
+		assert.equal(result.modelsSource, 'none');
+		assert.equal(result.voicesSource, 'builtin');
+		assert.deepEqual(result.models, []);
+		assert.equal(result.voices.length, 6);
+		assert.ok(result.voices.some((voice) => voice.value === 'Microsoft Yaoyao'));
+		assert.ok(result.voices.some((voice) => voice.value === 'Tingting'));
+		assert.ok(result.voices.every((voice) => voice.group === '系统内置推荐音色'));
+		assert.equal(result.summary, '系统本地语音无需网络探测，已加载内置推荐音色');
+	});
+
+	it('probes LLM /models and separates chat models from non-chat models', async () => {
+		const { calls, fetchImpl } = makeProbeFetch(({ url }) => {
+			assert.equal(url, 'https://api.deepseek.com/v1/models');
+			return jsonResponse(200, {
+				data: [
+					{ id: 'deepseek-chat' },
+					{ id: 'deepseek-reasoner' },
+					{ id: 'text-embedding-3-small' },
+					{ id: 'whisper-1' },
+					{ id: 'dall-e-3' },
+					{ id: 'qwen-tts' },
+					{ id: 'gpt-4o-mini' },
+				],
+			});
+		});
+		const result = await probeRadioService(
+			{
+				target: 'llm',
+				baseUrl: 'https://api.deepseek.com/v1/chat/completions',
+				apiKey: 'sk-llm',
+			},
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(calls.length, 1);
+		assert.equal(headerOf(calls[0], 'authorization'), 'Bearer sk-llm');
+		assert.equal(result.ok, true);
+		assert.equal(result.target, 'llm');
+		assert.equal(result.modelsSource, 'api');
+		assert.equal(result.voicesSource, 'none');
+		assert.equal(result.models.length, 7);
+		assert.deepEqual(
+			result.recommendedModels.map((model) => model.value),
+			['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini'],
+		);
+		assert.deepEqual(
+			result.models.map((model) => model.value),
+			[
+				'deepseek-chat',
+				'deepseek-reasoner',
+				'text-embedding-3-small',
+				'whisper-1',
+				'dall-e-3',
+				'qwen-tts',
+				'gpt-4o-mini',
+			],
+		);
+		assert.equal(result.recommendedModels[0].group, '推荐对话模型');
+		assert.equal(result.models[0].group, '推荐对话模型');
+		assert.equal(result.models[2].group, '全部模型');
+		assert.equal(result.summary, '已探测到 7 个模型（推荐 3 个对话模型）');
+	});
+
+	it('reports LLM probe HTTP errors and missing base URLs', async () => {
+		const { fetchImpl } = makeProbeFetch(() =>
+			jsonResponse(500, { error: { message: 'upstream down' } }),
+		);
+		const httpError = await probeRadioService(
+			{ target: 'llm', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-llm' },
+			makeRadioConfig(),
+			{ fetchImpl },
+		);
+		assert.equal(httpError.ok, false);
+		assert.equal(httpError.modelsSource, 'none');
+		assert.equal(httpError.error, 'HTTP 500: upstream down');
+		assert.equal(httpError.summary, '探测失败：HTTP 500: upstream down');
+
+		let missingCalls = 0;
+		const missing = await probeRadioService(
+			{ target: 'llm' },
+			makeRadioConfig({ llmBaseUrl: '' }),
+			{
+				fetchImpl: async () => {
+					missingCalls += 1;
+					return errorResponse(500);
+				},
+			},
+		);
+		assert.equal(missingCalls, 0);
+		assert.equal(missing.ok, false);
+		assert.equal(missing.error, '缺少 Base URL');
+		assert.equal(missing.summary, '请先填写大模型 Base URL');
+
+		const network = await probeRadioService(
+			{ target: 'llm', baseUrl: 'https://api.deepseek.com/v1' },
+			makeRadioConfig(),
+			{
+				fetchImpl: async () => {
+					throw new Error('connect ECONNREFUSED');
+				},
+			},
+		);
+		assert.equal(network.ok, false);
+		assert.equal(network.error, 'connect ECONNREFUSED');
+		assert.equal(network.summary, '探测失败：connect ECONNREFUSED');
+	});
+});
+
+describe('Run 13 probe UI, settings layout, and extension wiring', () => {
+	function readSource(...parts) {
+		return fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+	}
+
+	function sliceBetween(source, startMarker, endMarker, fromIndex = 0) {
+		const start = source.indexOf(startMarker, fromIndex);
+		assert.notEqual(start, -1, `missing marker: ${startMarker}`);
+		const end = source.indexOf(endMarker, start + startMarker.length);
+		assert.notEqual(end, -1, `missing end marker: ${endMarker}`);
+		return source.slice(start, end);
+	}
+
+	it('src/extension.ts handles probeRadioService messages and posts radioProbeResult', () => {
+		const source = readSource('src', 'extension.ts');
+		assert.match(source, /import \{ probeRadioService, type RadioProbeRequest \} from '\.\/radio\/probe';/);
+		assert.match(source, /\| \{ type: 'probeRadioService'; request: RadioProbeRequest \}/);
+
+		const probeCase = sliceBetween(source, "case 'probeRadioService':", "case 'stopRadioVoicePreview':");
+		assert.match(probeCase, /void probeRadioService\(message\.request, readRadioConfig\(\)\)/);
+		assert.match(
+			probeCase,
+			/void panel\?\.webview\.postMessage\(\{ type: 'radioProbeResult', result \}\);/,
+		);
+		assert.match(probeCase, /\.catch\(\(error\) => \{/);
+		assert.match(probeCase, /const msg = error instanceof Error \? error\.message : String\(error\);/);
+		assert.match(
+			probeCase,
+			/type: 'radioProbeResult',\s*result: \{\s*target: message\.request\?\.target === 'llm' \? 'llm' : 'tts',/,
+		);
+		assert.match(probeCase, /summary: `探测失败：\$\{msg\}`/);
+		assert.match(probeCase, /error: msg,/);
+	});
+
+	it('media/view/main.js wires unified comboboxes, probe buttons, and radioProbeResult handling', () => {
+		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
+		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
+		assert.equal(check.status, 0, check.stderr || check.stdout);
+
+		const source = readSource('media', 'view', 'main.js');
+		assert.match(source, /const makeComboInput = \(id, placeholder, value, opts = \{\}\) => \{/);
+		assert.match(source, /const input = makeRadioInput\(id, placeholder, value\);/);
+		assert.match(source, /const ttsVoiceCombo = makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice,/);
+		assert.match(source, /const ttsModelCombo = makeComboInput\('radio-cfg-tts-model', 'tts-1', cfg\.ttsModel,/);
+		assert.match(source, /const llmModelCombo = makeComboInput\('radio-cfg-llm-model', 'deepseek-chat', cfg\.llmModel,/);
+		assert.match(source, /makeField\('音色 \(Voice ID\)', ttsVoiceCombo\.wrap\)/);
+		assert.match(source, /ttsProbeBtn\.id = 'radio-tts-probe-btn';/);
+		assert.match(source, /llmProbeBtn\.id = 'radio-llm-probe-btn';/);
+		assert.match(source, /ttsProbeBtn\.className = 'radio-probe-btn';/);
+		assert.match(source, /llmProbeBtn\.className = 'radio-probe-btn';/);
+
+		const messageBlock = sliceBetween(
+			source,
+			"if (message.type === 'radioProbeResult') {",
+			"if (message.type === 'viewState') {",
+		);
+		assert.match(messageBlock, /const result = message\.result \|\| \{\};/);
+		assert.match(messageBlock, /const target = result\.target === 'llm' \? 'llm' : 'tts';/);
+		assert.match(
+			messageBlock,
+			/radioProbeState\.tts = \{\s*busy: false,\s*provider: result\.provider \|\| radioProbeState\.tts\.provider,\s*baseUrl: radioProbeState\.tts\.baseUrl,\s*result,\s*\};/,
+		);
+		assert.match(
+			messageBlock,
+			/radioProbeState\.llm = \{\s*busy: false,\s*baseUrl: radioProbeState\.llm\.baseUrl,\s*result,\s*\};/,
+		);
+		assert.match(messageBlock, /radioLiveUi\.applyProbeResult\(target, result, true\)/);
+		assert.match(messageBlock, /syncRadioProbeUi\(\);/);
+		assert.match(messageBlock, /showToast\(result\.summary\)/);
+		assert.match(messageBlock, /showToast\(result\.error\)/);
+
+		const ttsProbeBlock = sliceBetween(
+			source,
+			"ttsProbeBtn.addEventListener('click'",
+			"const ttsGroup = makeGroup(",
+		);
+		assert.match(
+			ttsProbeBlock,
+			/radioProbeState\.tts = \{\s*busy: true,\s*provider,\s*baseUrl,\s*result: radioProbeState\.tts\.result,\s*\};/,
+		);
+		assert.match(
+			ttsProbeBlock,
+			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'tts',\s*provider,\s*baseUrl,\s*apiKey: ttsKeyInput\.value\.trim\(\),\s*region: ttsRegionInput\.value\.trim\(\),\s*model: ttsModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
+		);
+
+		const llmProbeBlock = sliceBetween(
+			source,
+			"llmProbeBtn.addEventListener('click'",
+			"const llmGrid = document.createElement('div');",
+		);
+		assert.match(
+			llmProbeBlock,
+			/radioProbeState\.llm = \{\s*busy: true,\s*baseUrl,\s*result: radioProbeState\.llm\.result,\s*\};/,
+		);
+		assert.match(
+			llmProbeBlock,
+			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'llm',\s*provider: 'openai',\s*baseUrl,\s*apiKey: llmKeyInput\.value\.trim\(\),\s*model: llmModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
+		);
+
+		const liveUiBlock = sliceBetween(source, 'radioLiveUi = {', 'const storedTtsResult');
+		assert.match(liveUiBlock, /ttsModelCombo\.setOptions\(models\);/);
+		assert.match(liveUiBlock, /ttsVoiceCombo\.setOptions\(voices\);/);
+		assert.match(liveUiBlock, /llmModelCombo\.setOptions\(list\);/);
+		assert.match(liveUiBlock, /applyStyleHints\(selected\.styles\);/);
+	});
+
+	it('media/view/main.js and media/view/style.css implement the 2-column form grid and inline field-head actions', () => {
+		const source = readSource('media', 'view', 'main.js');
+		const css = readSource('media', 'view', 'style.css');
+
+		assert.match(source, /ttsGrid\.className = 'radio-form-grid';/);
+		assert.match(source, /llmGrid\.className = 'radio-form-grid';/);
+		assert.match(source, /const ttsKeyField = makeField\('API Key', ttsKeyInput, '', clearTtsBtn\);/);
+		assert.match(source, /makeField\('API Key', llmKeyInput, '', clearLlmBtn\)/);
+		assert.match(source, /clearTtsBtn\.classList\.add\('settings-inline-btn', 'radio-field-action'\);/);
+		assert.match(source, /clearLlmBtn\.classList\.add\('settings-inline-btn', 'radio-field-action'\);/);
+
+		const makeFieldBlock = sliceBetween(
+			source,
+			'const makeField = (labelText, control',
+			'const bindDirtyInput',
+		);
+		assert.match(makeFieldBlock, /wrap\.className = 'radio-field' \+ \(extraClass \? ` \$\{extraClass\}` : ''\);/);
+		assert.match(makeFieldBlock, /head\.className = 'radio-field-head';/);
+		assert.match(makeFieldBlock, /if \(headerAction\) \{\s*head\.appendChild\(headerAction\);\s*\}/);
+
+		const gridRule = sliceBetween(css, '.radio-form-grid {', '}');
+		assert.match(gridRule, /display: grid;/);
+		assert.match(gridRule, /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+		assert.match(gridRule, /gap: 14px 16px;/);
+		assert.match(gridRule, /align-items: start;/);
+
+		const fieldHeadRule = sliceBetween(css, '.radio-field-head {', '}');
+		assert.match(fieldHeadRule, /display: flex;/);
+		assert.match(fieldHeadRule, /align-items: center;/);
+		assert.match(fieldHeadRule, /justify-content: space-between;/);
+
+		const inlineRule = sliceBetween(css, '.radio-field-head .settings-inline-btn {', '}');
+		assert.match(inlineRule, /align-self: center;/);
+		assert.match(inlineRule, /flex: none;/);
+
+		const fieldRule = sliceBetween(css, '.radio-field {', '}');
+		assert.match(fieldRule, /min-width: 0;/);
+		assert.match(css, /\.radio-field\.is-full\s*\{\s*grid-column: 1 \/ -1;\s*\}/);
 	});
 });
 

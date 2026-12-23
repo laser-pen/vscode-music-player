@@ -6829,9 +6829,9 @@ body.vscode-light .radio-onair-pill {
 
 .radio-form-grid {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-	gap: 12px;
-	align-items: end;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 14px 16px;
+	align-items: start;
 }
 
 .radio-field {
@@ -6841,9 +6841,286 @@ body.vscode-light .radio-onair-pill {
 	min-width: 0;
 }
 
+.radio-field.is-full {
+	grid-column: 1 / -1;
+}
+
 .radio-field[hidden],
 .radio-field.hidden {
 	display: none;
+}
+
+.radio-field-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 18px;
+}
+
+.radio-field-label {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-field-head .settings-inline-btn {
+	align-self: center;
+	flex: none;
+	padding: 1px 6px;
+	line-height: 1.3;
+}
+
+.radio-probe-row {
+	grid-column: 1 / -1;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+	min-height: 32px;
+	min-width: 0;
+}
+
+.radio-probe-row[hidden] {
+	display: none;
+}
+
+.radio-probe-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 32px;
+	padding: 0 13px;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, var(--am-accent) 32%, transparent);
+	background: var(--am-accent-soft);
+	color: var(--am-accent);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.2;
+	cursor: pointer;
+	white-space: nowrap;
+	flex: none;
+	transition: background 140ms ease, border-color 140ms ease, transform 100ms ease, opacity 140ms ease;
+}
+
+.radio-probe-btn svg {
+	width: 14px;
+	height: 14px;
+	flex: none;
+}
+
+.radio-probe-btn:hover {
+	background: color-mix(in srgb, var(--am-accent) 22%, transparent);
+	border-color: color-mix(in srgb, var(--am-accent) 48%, transparent);
+}
+
+.radio-probe-btn:active {
+	transform: scale(0.97);
+}
+
+.radio-probe-btn:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 65%, transparent);
+	outline-offset: 2px;
+}
+
+.radio-probe-btn:disabled {
+	opacity: 0.72;
+	cursor: progress;
+	transform: none;
+}
+
+.radio-probe-btn.is-busy svg {
+	animation: radio-probe-spin 1s linear infinite;
+}
+
+@keyframes radio-probe-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+.radio-probe-status {
+	font-size: 11.5px;
+	line-height: 1.4;
+	color: var(--am-fg-muted);
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.radio-probe-status[hidden] {
+	display: none;
+}
+
+.radio-probe-status.is-ok {
+	color: #30d158;
+}
+
+.radio-probe-status.is-error {
+	color: #ff453a;
+}
+
+/* Apple-style searchable combobox */
+
+.radio-combo {
+	position: relative;
+	display: flex;
+	align-items: center;
+	min-width: 0;
+}
+
+.radio-combo-input {
+	padding-right: 34px;
+}
+
+.radio-combo-toggle {
+	position: absolute;
+	right: 2px;
+	top: 50%;
+	transform: translateY(-50%);
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	border-radius: 7px;
+	background: transparent;
+	color: var(--am-fg-muted);
+	cursor: pointer;
+	transition: background 140ms ease, color 140ms ease;
+}
+
+.radio-combo-toggle:hover {
+	background: color-mix(in srgb, var(--am-fg) 9%, transparent);
+	color: var(--am-fg);
+}
+
+.radio-combo-toggle:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 65%, transparent);
+	outline-offset: 1px;
+}
+
+.radio-combo-toggle svg {
+	width: 14px;
+	height: 14px;
+	transition: transform 160ms ease;
+}
+
+.radio-combo.is-open .radio-combo-toggle svg {
+	transform: rotate(180deg);
+}
+
+.radio-combo-menu {
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: calc(100% + 6px);
+	z-index: 40;
+	max-height: 240px;
+	overflow-y: auto;
+	padding: 5px;
+	border-radius: 11px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-bg) 94%, var(--am-fg) 6%);
+	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.16);
+	-webkit-backdrop-filter: blur(20px) saturate(180%);
+	backdrop-filter: blur(20px) saturate(180%);
+}
+
+.radio-combo-menu[hidden] {
+	display: none;
+}
+
+.radio-combo-group {
+	padding: 6px 9px 3px;
+	font-size: 10.5px;
+	font-weight: 700;
+	letter-spacing: 0.02em;
+	color: var(--am-fg-muted);
+}
+
+.radio-combo-option {
+	width: 100%;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 7px 9px;
+	border: none;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--am-fg);
+	font-family: inherit;
+	font-size: 12px;
+	text-align: left;
+	cursor: pointer;
+}
+
+.radio-combo-option:hover {
+	background: color-mix(in srgb, var(--am-accent) 14%, transparent);
+}
+
+.radio-combo-option.is-selected {
+	background: color-mix(in srgb, var(--am-accent) 10%, transparent);
+}
+
+.radio-combo-check {
+	width: 14px;
+	height: 14px;
+	flex: none;
+	color: var(--am-accent);
+	opacity: 0;
+}
+
+.radio-combo-check svg {
+	width: 100%;
+	height: 100%;
+	display: block;
+}
+
+.radio-combo-option.is-selected .radio-combo-check {
+	opacity: 1;
+}
+
+.radio-combo-option-main {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.radio-combo-option-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-combo-option-value {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 10.5px;
+	line-height: 1.25;
+	color: var(--am-fg-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-combo-empty {
+	padding: 8px 9px;
+	font-size: 11.5px;
+	color: var(--am-fg-muted);
+}
+
+.radio-combo-hint {
+	padding: 6px 9px;
+	margin-top: 2px;
+	border-top: 1px solid var(--am-hairline);
+	font-size: 10.5px;
+	color: var(--am-fg-muted);
 }
 
 .radio-provider-note {
@@ -7116,7 +7393,7 @@ body.vscode-light .radio-secondary-btn.is-danger {
 	border: 1px solid var(--am-hairline);
 	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
 	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.08);
-	overflow: hidden;
+	overflow: visible;
 }
 
 .settings-item {
@@ -7189,9 +7466,12 @@ body.vscode-light .radio-secondary-btn.is-danger {
 
 .settings-item-ctrl .am-select.radio-input {
 	width: auto;
+	max-width: 100%;
 	min-width: 220px;
 	min-height: 32px;
-	max-width: 320px;
+	max-width: 360px;
+	text-overflow: ellipsis;
+	padding-right: 30px;
 }
 
 .settings-pill-row {
@@ -7326,8 +7606,8 @@ body.vscode-light .radio-secondary-btn.is-danger {
 	background: color-mix(in srgb, #ff453a 12%, transparent);
 }
 
-.radio-field .settings-inline-btn {
-	align-self: flex-start;
+.radio-field-head .settings-inline-btn {
+	align-self: center;
 }
 
 /* macOS capsule toggle */
@@ -7585,6 +7865,18 @@ body.vscode-light .radio-secondary-btn.is-danger {
 	display: none;
 }
 
+.settings-card > .radio-voice-preview-bar {
+	border-radius: 0 0 14px 14px;
+}
+
+.settings-card > .settings-item:first-child {
+	border-radius: 14px 14px 0 0;
+}
+
+.settings-card > .settings-item:last-child {
+	border-radius: 0 0 14px 14px;
+}
+
 .radio-hero-card {
 	display: flex;
 	align-items: center;
@@ -7660,7 +7952,19 @@ body.vscode-light .radio-secondary-btn.is-danger {
 	border-radius: 14px;
 	border: 1px solid var(--am-hairline);
 	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
-	overflow: hidden;
+	overflow: visible;
+}
+
+.settings-collapsible-summary {
+	border-radius: 14px 14px 0 0;
+}
+
+.settings-collapsible:not([open]) .settings-collapsible-summary {
+	border-radius: 14px;
+}
+
+.settings-collapsible-body {
+	border-radius: 0 0 14px 14px;
 }
 
 .settings-collapsible-summary {
@@ -7863,6 +8167,19 @@ body.vscode-light .radio-voice-preview-badge.is-warn {
 	color: #9a6400;
 }
 
+body.vscode-light .radio-probe-status.is-ok {
+	color: #15803d;
+}
+
+body.vscode-light .radio-probe-status.is-error {
+	color: #d70015;
+}
+
+body.vscode-light .radio-combo-menu {
+	background: color-mix(in srgb, var(--am-bg) 97%, #000000 3%);
+	box-shadow: 0 12px 30px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
 body.vscode-light .settings-item-hint.is-warn {
 	color: #9a6400;
 }
@@ -7943,7 +8260,6 @@ body.vscode-light .settings-dirty-bar {
 	}
 
 	.settings-card > .radio-form-grid {
-		grid-template-columns: 1fr;
 		padding: 4px 14px 14px;
 	}
 
@@ -7970,5 +8286,11 @@ body.vscode-light .settings-dirty-bar {
 
 	.settings-dirty-text {
 		font-size: 11px;
+	}
+}
+
+@media (max-width: 560px) {
+	.radio-form-grid {
+		grid-template-columns: 1fr;
 	}
 }

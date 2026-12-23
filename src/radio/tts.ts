@@ -13,6 +13,7 @@ export interface SynthesizedClip {
 	engineLabel: string;
 	temporary: boolean;
 	textOnly?: boolean;
+	fallbackReason?: string;
 }
 
 const CLOUD_TTS_TIMEOUT_MS = 20_000;
@@ -96,6 +97,30 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 			},
 		);
 	});
+}
+
+async function readOpenAiErrorBody(
+	response: Response | undefined,
+	signal: AbortSignal,
+): Promise<string> {
+	if (!response) {
+		return '';
+	}
+	const candidate = response as unknown as {
+		text?: () => Promise<string>;
+		arrayBuffer?: () => Promise<ArrayBuffer>;
+		json?: () => Promise<unknown>;
+	};
+	if (typeof candidate.text === 'function') {
+		return await raceAbort(candidate.text(), signal);
+	}
+	if (typeof candidate.arrayBuffer === 'function') {
+		return Buffer.from(await raceAbort(candidate.arrayBuffer(), signal)).toString('utf8');
+	}
+	if (typeof candidate.json === 'function') {
+		return JSON.stringify(await raceAbort(candidate.json(), signal));
+	}
+	return '';
 }
 
 function sleepResolveOnAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -395,6 +420,7 @@ export class RadioVoiceEngine {
 		const providerUsable =
 			provider !== 'system' &&
 			(provider !== 'openai' || Boolean(config.ttsBaseUrl?.trim()));
+		let cloudFallbackReason: string | undefined;
 		if (providerUsable) {
 			try {
 				switch (provider) {
@@ -419,34 +445,55 @@ export class RadioVoiceEngine {
 					'radio-tts',
 					`${label} TTS failed, falling back to system voice: ${errorMessage(error)}`,
 				);
+				cloudFallbackReason = errorMessage(error);
 			}
 		}
 
 		if (this.useWindows()) {
 			try {
-				return await this.synthesizeWindows(text, config, signal);
+				const clip = await this.synthesizeWindows(text, config, signal);
+				return { ...clip, fallbackReason: cloudFallbackReason };
 			} catch (error) {
 				if (signal?.aborted || isAbortError(error)) {
 					throw createAbortError();
 				}
 				diagnostics.warn('radio-tts', `Windows system voice failed: ${errorMessage(error)}`);
-				return { text, engineLabel: '系统文字播报', temporary: false, textOnly: true };
+				return {
+					text,
+					engineLabel: '系统文字播报',
+					temporary: false,
+					textOnly: true,
+					fallbackReason: cloudFallbackReason,
+				};
 			}
 		}
 
 		if (process.platform === 'darwin') {
 			try {
-				return await this.synthesizeMac(text, config, signal);
+				const clip = await this.synthesizeMac(text, config, signal);
+				return { ...clip, fallbackReason: cloudFallbackReason };
 			} catch (error) {
 				if (signal?.aborted || isAbortError(error)) {
 					throw createAbortError();
 				}
 				diagnostics.warn('radio-tts', `macOS say failed: ${errorMessage(error)}`);
-				return { text, engineLabel: '系统文字播报', temporary: false, textOnly: true };
+				return {
+					text,
+					engineLabel: '系统文字播报',
+					temporary: false,
+					textOnly: true,
+					fallbackReason: cloudFallbackReason,
+				};
 			}
 		}
 
-		return { text, engineLabel: '系统文字播报', temporary: false, textOnly: true };
+		return {
+			text,
+			engineLabel: '系统文字播报',
+			temporary: false,
+			textOnly: true,
+			fallbackReason: cloudFallbackReason,
+		};
 	}
 
 	private async postTts(
@@ -681,7 +728,33 @@ export class RadioVoiceEngine {
 				combined,
 			);
 			if (!response || response.ok === false) {
-				throw new Error(`HTTP ${response?.status ?? 0}`);
+				const status = response?.status ?? 0;
+				let detail = '';
+				try {
+					const raw = await readOpenAiErrorBody(response, combined);
+					const trimmed = raw.trim();
+					if (trimmed) {
+						try {
+							const parsed = JSON.parse(trimmed) as {
+								error?: { message?: unknown } | string;
+								message?: unknown;
+							};
+							if (typeof parsed?.error === 'string') {
+								detail = parsed.error;
+							} else if (typeof parsed?.error?.message === 'string') {
+								detail = parsed.error.message;
+							} else if (typeof parsed?.message === 'string') {
+								detail = parsed.message;
+							}
+						} catch {
+							detail = trimmed;
+						}
+					}
+				} catch {
+					// ignore body read failures
+				}
+				detail = detail.replace(/\s+/g, ' ').trim().slice(0, 200);
+				throw new Error(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`);
 			}
 			let buffer: Buffer;
 			if (typeof (response as unknown as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === 'function') {

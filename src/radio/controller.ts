@@ -31,6 +31,7 @@ export interface VoicePreviewEvent {
 	engineLabel?: string;
 	requestedProvider?: RadioTtsProvider;
 	fallbackUsed?: boolean;
+	fallbackReason?: string;
 }
 
 export interface RadioVoiceEngineLike {
@@ -1001,6 +1002,7 @@ export class RadioController {
 				engineLabel: clip.engineLabel,
 				requestedProvider,
 				fallbackUsed,
+				...(fallbackUsed && clip.fallbackReason ? { fallbackReason: clip.fallbackReason } : {}),
 			});
 			try {
 				await this.voiceEngine.play(clip, voiceVol, combined);
@@ -1030,6 +1032,7 @@ export class RadioController {
 					engineLabel: clip?.engineLabel,
 					requestedProvider,
 					fallbackUsed,
+					...(fallbackUsed && clip?.fallbackReason ? { fallbackReason: clip.fallbackReason } : {}),
 				});
 			}
 		}
@@ -1038,6 +1041,7 @@ export class RadioController {
 			engineLabel: clip?.engineLabel,
 			requestedProvider,
 			fallbackUsed,
+			...(fallbackUsed && clip?.fallbackReason ? { fallbackReason: clip.fallbackReason } : {}),
 		};
 	}
 

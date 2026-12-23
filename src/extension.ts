@@ -28,6 +28,7 @@ import { LyricsService } from './lyrics/service';
 import type { AuthState, BackendMode, PlaybackBackend } from './play/backend';
 import { createMusicRuntime, listBackendOptions, type MusicRuntime } from './play/runtime';
 import { RadioController } from './radio/controller';
+import { probeRadioService, type RadioProbeRequest } from './radio/probe';
 import {
 	DEFAULT_RADIO_CONFIG,
 	type RadioConfig,
@@ -2387,6 +2388,7 @@ type InboundMessage =
 	| { type: 'skipRadioSpeech' }
 	| { type: 'testRadioBroadcast'; patch?: RadioConfigPatch }
 	| { type: 'previewRadioVoice'; patch?: RadioConfigPatch }
+	| { type: 'probeRadioService'; request: RadioProbeRequest }
 	| { type: 'stopRadioVoicePreview' }
 	| {
 			type: 'setRadioConfig';
@@ -2661,6 +2663,31 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 					report(e);
 				});
 			return;
+		case 'probeRadioService': {
+			void probeRadioService(message.request, readRadioConfig())
+				.then((result) => {
+					void panel?.webview.postMessage({ type: 'radioProbeResult', result });
+				})
+				.catch((error) => {
+					const msg = error instanceof Error ? error.message : String(error);
+					void panel?.webview.postMessage({
+						type: 'radioProbeResult',
+						result: {
+							target: message.request?.target === 'llm' ? 'llm' : 'tts',
+							provider: message.request?.provider,
+							ok: false,
+							models: [],
+							recommendedModels: [],
+							voices: [],
+							modelsSource: 'none',
+							voicesSource: 'none',
+							summary: `探测失败：${msg}`,
+							error: msg,
+						},
+					});
+				});
+			return;
+		}
 		case 'stopRadioVoicePreview':
 			await radioController?.cancelCurrent(false);
 			void panel?.webview.postMessage({ type: 'radioVoicePreview', state: 'idle' });
