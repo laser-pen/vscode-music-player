@@ -92,6 +92,9 @@ export interface RadioContextInfo {
 	sampleArtists: string[];
 	sampleTitles: string[];
 	isNewContext: boolean;
+	albumArtist?: string;
+	albumYear?: string;
+	albumGenres?: string[];
 }
 
 export interface RadioStatus {

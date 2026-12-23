@@ -11,7 +11,7 @@ import {
 } from './library';
 import type { LibraryProvider } from './provider';
 import type { JsonCache } from '../cache';
-import { AppleMusicCatalogClient } from './catalog';
+import { AppleMusicCatalogClient, type ResolveFullAlbumInput, type ResolvedFullAlbum } from './catalog';
 import type { MetadataLocalizer } from './metadata-localize';
 import { ApiHttpError, apiRequest, TokenManager } from './tokens';
 import {
@@ -776,6 +776,10 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 
 	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
 		return this.requireCatalog().catalogTracksOf(kind, catalogId);
+	}
+
+	async resolveFullAlbum(input: ResolveFullAlbumInput): Promise<ResolvedFullAlbum | undefined> {
+		return this.requireCatalog().resolveFullAlbum(input);
 	}
 
 	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {

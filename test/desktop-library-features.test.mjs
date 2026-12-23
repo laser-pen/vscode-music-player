@@ -1358,6 +1358,7 @@ describe('Webview and browser-mode strict isolation', () => {
 			['loadForYou', 'backend.capabilities.supportsForYou'],
 			['addToLibrary', 'backend.capabilities.supportsLibraryManage'],
 			['removeFromLibrary', 'backend.capabilities.supportsLibraryManage'],
+			['fullAlbumTracks', 'backend.capabilities.supportsCatalogSearch'],
 		];
 		for (const [name, capabilityCheck] of expectations) {
 			const block = extractCaseBlock(source, name);
@@ -1370,6 +1371,11 @@ describe('Webview and browser-mode strict isolation', () => {
 				`Handler '${name}' must bail out on unsupported backends`,
 			);
 		}
+		const playAlbumBlock = extractCaseBlock(source, 'playAlbum');
+		assert.ok(
+			playAlbumBlock.includes("message.scope === 'full' && backend.capabilities.supportsCatalogSearch"),
+			'playAlbum full-album playback must be strictly gated behind supportsCatalogSearch',
+		);
 	});
 
 	it('media/view/main.js passes node --check syntax validation', () => {
@@ -1434,5 +1440,141 @@ describe('Webview and browser-mode strict isolation', () => {
 			manageButtonGuards.length >= 3,
 			`Expected detail action controls to be gated via canManageLibrary(), found ${manageButtonGuards.length}`,
 		);
+
+		// Desktop-only album play scope selector (资料库 / 完整专辑) strictly gated via canSearchCatalog()
+		assert.match(source, /function requestFullAlbumTracks\(album, force = false\) \{\s*if \(!canSearchCatalog\(\)/);
+		assert.match(source, /function promptPlayAlbum\(album, options = \{\}\) \{[\s\S]*?if \(!canSearchCatalog\(\)\)/);
+		assert.match(source, /const desktopScopeEnabled = canSearchCatalog\(\);/);
+		assert.match(source, /if \(desktopScopeEnabled\) \{[\s\S]*?album-scope-seg/);
+	});
+
+	it('resolveFullAlbum() resolves catalog album via albumCatalogId, library relationship, song lookup, and search fallback', async () => {
+		const tokens = createTokens();
+
+		// 1. Direct albumCatalogId on library track
+		{
+			const { calls } = useFetch((record) => {
+				if (record.url.includes('/v1/catalog/jp/albums/901/tracks')) {
+					return jsonResponse(200, {
+						data: [
+							songResource('9011', { name: 'Track One', trackNumber: 1 }),
+							songResource('9012', { name: 'Track Two', trackNumber: 2 }),
+						],
+					});
+				}
+				return jsonResponse(404, {});
+			});
+			const client = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: async () => 'user-token',
+				language: () => 'storefront',
+			});
+			const res = await client.resolveFullAlbum({
+				albumId: 'l.direct',
+				title: 'Direct Album',
+				artist: 'Artist A',
+				libraryTracks: [{ id: 'i.1', title: 'Track One', artist: 'Artist A', album: 'Direct Album', durationMs: 180000, albumCatalogId: '901' }],
+			});
+			assert.ok(res);
+			assert.equal(res.catalogAlbumId, '901');
+			assert.equal(res.tracks.length, 2);
+			assert.equal(res.tracks[0].albumCatalogId, '901');
+			assert.equal(calls.length, 1);
+		}
+
+		// 2. Library album relationship /v1/me/library/albums/l.xxx/catalog
+		{
+			useFetch((record) => {
+				if (record.url.includes('/v1/me/library/albums/l.win1/catalog')) {
+					return jsonResponse(200, {
+						data: [{ id: '902', type: 'albums', attributes: { name: 'Win Album', artistName: 'Win Artist' } }],
+					});
+				}
+				if (record.url.includes('/v1/catalog/jp/albums/902/tracks')) {
+					return jsonResponse(200, {
+						data: [
+							songResource('9021', { name: 'Song 1', trackNumber: 1 }),
+							songResource('9022', { name: 'Song 2', trackNumber: 2 }),
+							songResource('9023', { name: 'Song 3', trackNumber: 3 }),
+						],
+					});
+				}
+				return jsonResponse(404, {});
+			});
+			const client = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: async () => 'user-token',
+				language: () => 'storefront',
+			});
+			const res = await client.resolveFullAlbum({
+				albumId: 'l.win1',
+				title: 'Win Album',
+				artist: 'Win Artist',
+				libraryTracks: [{ id: 'i.w1', title: 'Song 1', artist: 'Win Artist', album: 'Win Album', durationMs: 200000 }],
+			});
+			assert.ok(res);
+			assert.equal(res.catalogAlbumId, '902');
+			assert.equal(res.tracks.length, 3);
+		}
+
+		// 3. macOS local library album (synthetic album id, no catalogId) -> catalog album search scoring
+		{
+			useFetch((record) => {
+				if (record.url.includes('/v1/catalog/jp/search?') && record.url.includes('types=albums')) {
+					return jsonResponse(200, {
+						results: {
+							albums: {
+								data: [
+									{
+										id: '9990',
+										type: 'albums',
+										attributes: {
+											name: 'Midnight Skies - Single',
+											artistName: 'Nova',
+											releaseDate: '2024-05-01',
+											trackCount: 1,
+										},
+									},
+									{
+										id: '9991',
+										type: 'albums',
+										attributes: {
+											name: 'Midnight Skies',
+											artistName: 'Nova',
+											releaseDate: '2024-06-01',
+											trackCount: 12,
+										},
+									},
+								],
+							},
+						},
+					});
+				}
+				if (record.url.includes('/v1/catalog/jp/albums/9991/tracks')) {
+					return jsonResponse(200, {
+						data: [
+							songResource('s1', { name: 'Intro', trackNumber: 1 }),
+							songResource('s2', { name: 'Midnight Skies', trackNumber: 2 }),
+						],
+					});
+				}
+				return jsonResponse(404, {});
+			});
+			const client = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: async () => undefined,
+				language: () => 'storefront',
+			});
+			const res = await client.resolveFullAlbum({
+				albumId: 'mac:album:nova::midnight-skies',
+				title: 'Midnight Skies',
+				artist: 'Nova',
+				year: '2024',
+				libraryTracks: [{ id: 'HEX123', title: 'Midnight Skies', artist: 'Nova', album: 'Midnight Skies', durationMs: 210000 }],
+			});
+			assert.ok(res);
+			assert.equal(res.catalogAlbumId, '9991');
+			assert.equal(res.tracks.length, 2);
+		}
 	});
 });

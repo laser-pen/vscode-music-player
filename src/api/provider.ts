@@ -1,3 +1,4 @@
+import type { ResolveFullAlbumInput, ResolvedFullAlbum } from './catalog';
 import type {
 	CatalogArtistDetail,
 	CatalogSearchResult,
@@ -18,6 +19,7 @@ export interface LibraryProvider {
 	searchCatalog?(query: string, limit?: number): Promise<CatalogSearchResult>;
 	loadForYou?(libraryHint?: Library): Promise<ForYouData>;
 	catalogTracksOf?(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]>;
+	resolveFullAlbum?(input: ResolveFullAlbumInput): Promise<ResolvedFullAlbum | undefined>;
 	catalogArtistDetail?(catalogId: string): Promise<CatalogArtistDetail>;
 	addToLibrary?(kind: 'song' | 'album' | 'playlist', catalogId: string): Promise<{ libraryId?: string }>;
 	removeFromLibrary?(

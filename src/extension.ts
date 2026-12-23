@@ -126,6 +126,7 @@ let library: Library | undefined;
 let lastState: NowPlaying | undefined;
 let backendAuthOk = false;
 let forYouCache: { data: ForYouData; fetchedAt: number } | undefined;
+const fullAlbumCache = new Map<string, { catalogAlbumId: string; tracks: Track[] }>();
 let pendingLibraryRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 const LIBRARY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -460,6 +461,20 @@ function buildRadioContext(
 			break;
 		}
 	}
+	let albumArtist: string | undefined;
+	let albumYear: string | undefined;
+	if (kind === 'album') {
+		const normLabel = label.trim().toLowerCase();
+		const matchedAlbum = (library?.albums ?? []).find(
+			(a) => a.title.trim().toLowerCase() === normLabel,
+		);
+		albumArtist =
+			matchedAlbum?.primaryArtist?.trim() ||
+			matchedAlbum?.artist?.trim() ||
+			sampleArtists[0] ||
+			undefined;
+		albumYear = matchedAlbum?.year?.trim() || undefined;
+	}
 	return {
 		label,
 		kind,
@@ -467,6 +482,8 @@ function buildRadioContext(
 		sampleArtists,
 		sampleTitles,
 		isNewContext,
+		...(albumArtist ? { albumArtist } : {}),
+		...(albumYear ? { albumYear } : {}),
 	};
 }
 
@@ -482,6 +499,7 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 		pendingLibraryRefreshTimer = undefined;
 	}
 	forYouCache = undefined;
+	fullAlbumCache.clear();
 	stopCloudAuthWatcher();
 	cloudAccountConnected = false;
 	unsubBackendPush?.();
@@ -1061,6 +1079,7 @@ async function signOut(): Promise<void> {
 	}
 	library = undefined;
 	forYouCache = undefined;
+	fullAlbumCache.clear();
 	if (pendingLibraryRefreshTimer) {
 		clearTimeout(pendingLibraryRefreshTimer);
 		pendingLibraryRefreshTimer = undefined;
@@ -1244,6 +1263,7 @@ async function disconnectCloudAccount(): Promise<void> {
 	}
 	cloudAccountConnected = false;
 	forYouCache = undefined;
+	fullAlbumCache.clear();
 	await pushAuth();
 	void panel?.webview.postMessage({
 		type: 'cloudAccountResult',
@@ -1531,7 +1551,8 @@ function preferLibraryTrack(track: Track): Track {
 			normalizeMatchText(track.primaryArtist),
 		].filter(Boolean);
 		if (titles.length) {
-			match = songs.find((s) => {
+			const albums = [normalizeMatchText(track.nativeAlbum), normalizeMatchText(track.album)].filter(Boolean);
+			const candidates = songs.filter((s) => {
 				const sTitles = [normalizeMatchText(s.nativeTitle), normalizeMatchText(s.title)].filter(Boolean);
 				const sArtists = [
 					normalizeMatchText(s.nativeArtist),
@@ -1544,6 +1565,15 @@ function preferLibraryTrack(track: Track): Track {
 				}
 				return !artists.length || artists.some((a) => sArtists.includes(a));
 			});
+			if (candidates.length > 1 && albums.length) {
+				match =
+					candidates.find((s) => {
+						const sAlbums = [normalizeMatchText(s.nativeAlbum), normalizeMatchText(s.album)].filter(Boolean);
+						return albums.some((a) => sAlbums.includes(a));
+					}) ?? candidates[0];
+			} else {
+				match = candidates[0];
+			}
 		}
 	}
 	if (!match) {
@@ -1579,6 +1609,72 @@ async function fetchCatalogCollectionTracks(
 		cache.tracks.set(catKey, tracks);
 	}
 	return tracks;
+}
+
+async function resolveFullAlbumTracks(
+	albumId: string,
+	meta?: { title?: string; artist?: string; year?: string },
+): Promise<{ catalogAlbumId: string; tracks: Track[] } | undefined> {
+	if (!backend?.capabilities.supportsCatalogSearch || !source?.resolveFullAlbum) {
+		return undefined;
+	}
+	const lang = currentMetadataLanguage();
+	const cacheKey = `${albumId}:${lang}`;
+	const cached = fullAlbumCache.get(cacheKey);
+	if (cached) {
+		return {
+			catalogAlbumId: cached.catalogAlbumId,
+			tracks: cached.tracks.map((track) => {
+				const preferred = preferLibraryTrack(track);
+				return {
+					...preferred,
+					albumCatalogId: preferred.albumCatalogId ?? cached.catalogAlbumId,
+					trackNumber: preferred.trackNumber ?? track.trackNumber,
+				};
+			}),
+		};
+	}
+	const album = library?.albums.find((a) => a.id === albumId);
+	let libraryTracks: Track[] = source.peekCachedTracks('album', albumId) ?? [];
+	if (!libraryTracks.length) {
+		try {
+			libraryTracks = await source.tracksOf('album', albumId);
+		} catch {
+			libraryTracks = [];
+		}
+	}
+	const title = (meta?.title || album?.title || libraryTracks[0]?.album || '').trim();
+	const artist = (meta?.artist || album?.artist || libraryTracks[0]?.artist || '').trim();
+	const year = meta?.year || album?.year;
+	if (!title && !albumId.startsWith('l.') && !libraryTracks.length) {
+		return undefined;
+	}
+	const resolved = await source.resolveFullAlbum({
+		albumId,
+		title,
+		artist: artist || undefined,
+		year,
+		libraryTracks,
+	});
+	if (!resolved || !resolved.tracks.length) {
+		return undefined;
+	}
+	const mapped = resolved.tracks.map((track) => {
+		const preferred = preferLibraryTrack(track);
+		return {
+			...preferred,
+			albumCatalogId: preferred.albumCatalogId ?? resolved.catalogAlbumId,
+			trackNumber: preferred.trackNumber ?? track.trackNumber,
+		};
+	});
+	fullAlbumCache.set(cacheKey, {
+		catalogAlbumId: resolved.catalogAlbumId,
+		tracks: mapped,
+	});
+	return {
+		catalogAlbumId: resolved.catalogAlbumId,
+		tracks: mapped,
+	};
 }
 
 function applyOptimisticLibraryAdd(track: Track, catalogId: string, libraryId?: string): void {
@@ -2687,7 +2783,8 @@ type InboundMessage =
 	| { type: 'playSongs'; trackId?: string; label: string; shuffled?: boolean }
 	| { type: 'playArtist'; name: string; shuffled?: boolean }
 	| { type: 'playTrack'; trackId: string; tracks: Track[]; label: string }
-	| { type: 'playAlbum'; albumId: string; title: string; shuffled?: boolean }
+	| { type: 'playAlbum'; albumId: string; title: string; shuffled?: boolean; scope?: 'library' | 'full' }
+	| { type: 'fullAlbumTracks'; albumId: string; title?: string; artist?: string; year?: string }
 	| { type: 'tracks'; kind: 'album' | 'playlist'; id: string }
 	| { type: 'playPlaylist'; playlistId: string; title: string; shuffled?: boolean }
 	| { type: 'repeat'; mode: RepeatMode }
@@ -3071,6 +3168,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				.getConfiguration('music')
 				.update('metadataLanguage', nextLanguage, vscode.ConfigurationTarget.Global);
 			forYouCache = undefined;
+			fullAlbumCache.clear();
 			cache?.tracks.clear();
 			void pushAuth();
 			void refreshLibrary();
@@ -3084,6 +3182,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			cache?.metaLocale.clear();
 			cache?.artistLocale.clear();
 			forYouCache = undefined;
+			fullAlbumCache.clear();
 			void pushAuth();
 			return;
 		}
@@ -3357,20 +3456,102 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 					(!!t.catalogId && message.trackId === 'cat:' + t.catalogId),
 			);
 			const label = (message.label || '').trim();
+			const normLabel = label.toLowerCase();
+			const allSameAlbum =
+				tracks.length > 0 &&
+				Boolean(normLabel) &&
+				tracks.every((t) => (t.album || '').trim().toLowerCase() === normLabel);
+			const matchesLibraryAlbum =
+				Boolean(normLabel) &&
+				(library?.albums ?? []).some((a) => a.title.trim().toLowerCase() === normLabel);
 			const kind: RadioContextInfo['kind'] =
 				label.startsWith('搜索') || label.startsWith('Apple Music 搜索')
 					? 'search'
-					: /歌单|播放列表|playlist/i.test(label)
-						? 'playlist'
-						: 'other';
+					: allSameAlbum || matchesLibraryAlbum
+						? 'album'
+						: /歌单|播放列表|playlist/i.test(label)
+							? 'playlist'
+							: 'other';
 			return playContext({ label: message.label, tracks, startIndex: Math.max(0, index) }, false, kind);
 		}
 		case 'playAlbum': {
 			if (!source) {
 				return;
 			}
+			const wantFull = message.scope === 'full' && backend.capabilities.supportsCatalogSearch;
+			if (wantFull) {
+				try {
+					const resolved = await resolveFullAlbumTracks(message.albumId, { title: message.title });
+					if (resolved && resolved.tracks.length > 0) {
+						void panel?.webview.postMessage({
+							type: 'fullAlbumTracksResult',
+							albumId: message.albumId,
+							catalogAlbumId: resolved.catalogAlbumId,
+							tracks: resolved.tracks,
+						});
+						return playContext(
+							{ label: message.title, tracks: resolved.tracks, startIndex: 0 },
+							message.shuffled,
+							'album',
+						);
+					}
+					diagnostics.warn('catalog', `full album not found in catalog for "${message.title}" (${message.albumId}), falling back to library tracks`);
+					void panel?.webview.postMessage({
+						type: 'toast',
+						message: '未在 Apple Music 目录中找到完整专辑，已改为播放资料库中的曲目',
+					});
+				} catch (e) {
+					diagnostics.warn('catalog', `full album playback failed: ${errorMessage(e)}`);
+					void panel?.webview.postMessage({
+						type: 'toast',
+						message: '加载完整专辑失败，已改为播放资料库中的曲目',
+					});
+				}
+			}
 			const tracks = await source.tracksOf('album', message.albumId);
 			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled, 'album');
+		}
+		case 'fullAlbumTracks': {
+			if (!backend.capabilities.supportsCatalogSearch || !source?.resolveFullAlbum) {
+				void panel?.webview.postMessage({
+					type: 'fullAlbumTracksResult',
+					albumId: message.albumId,
+					tracks: [],
+					error: '当前播放模式不支持加载完整专辑',
+				});
+				return;
+			}
+			try {
+				const resolved = await resolveFullAlbumTracks(message.albumId, {
+					title: message.title,
+					artist: message.artist,
+					year: message.year,
+				});
+				if (!resolved || !resolved.tracks.length) {
+					void panel?.webview.postMessage({
+						type: 'fullAlbumTracksResult',
+						albumId: message.albumId,
+						tracks: [],
+						error: '未在 Apple Music 目录中找到该专辑的完整曲目',
+					});
+					return;
+				}
+				void panel?.webview.postMessage({
+					type: 'fullAlbumTracksResult',
+					albumId: message.albumId,
+					catalogAlbumId: resolved.catalogAlbumId,
+					tracks: resolved.tracks,
+				});
+			} catch (e) {
+				diagnostics.warn('catalog', `full album tracks load failed: ${errorMessage(e)}`);
+				void panel?.webview.postMessage({
+					type: 'fullAlbumTracksResult',
+					albumId: message.albumId,
+					tracks: [],
+					error: errorMessage(e),
+				});
+			}
+			return;
 		}
 		case 'playPlaylist': {
 			if (!source) {

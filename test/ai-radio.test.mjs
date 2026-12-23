@@ -5914,11 +5914,13 @@ describe('Run 22 Mufaced Transparent Crystal CD Jewel Case 3D Album Flow', () =>
 
 		const htmlSrc = fs.readFileSync(path.join(ROOT, 'media/view/index.html'), 'utf8');
 		assert.match(htmlSrc, /<symbol id="ic-crystal"/);
-		assert.match(htmlSrc, /data-view="crystal"/);
+		assert.doesNotMatch(htmlSrc, /id="album-view-toggle"/, 'album view switcher should only live in Settings');
+		assert.doesNotMatch(htmlSrc, /id="now-style-toggle"/, 'now playing style switcher should only live in Settings');
 
 		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
 		assert.match(mainSrc, /value: 'crystal', title: '透明 CD 盒'/);
 		assert.match(mainSrc, /view === 'crystal'/);
+		assert.doesNotMatch(mainSrc, /cf-scrubber/, '3D Flow views must not render a bottom scrubber slider');
 	});
 
 	it('replicates Mufaced isometric diagonal staircase geometry, focus pull-out, and opening spread in cfTransform', () => {
@@ -5963,7 +5965,6 @@ describe('Run 22 Mufaced Transparent Crystal CD Jewel Case 3D Album Flow', () =>
 		assert.match(mainSrc, /cf-crystal-box/);
 		assert.match(mainSrc, /cf-crystal-tray/);
 		assert.match(mainSrc, /cf-crystal-disc-overlay/);
-		assert.match(mainSrc, /cf-crystal-disc-rosette/);
 		assert.match(mainSrc, /cf-crystal-wall-top/);
 		assert.match(mainSrc, /cf-crystal-spine-thumb/);
 		assert.match(mainSrc, /cf-crystal-rail/);
@@ -6057,13 +6058,19 @@ describe('Run 23 Windows playback parity fixes and 3D Flow macOS performance opt
 		assert.match(mainSrc, /mzstatic\\\.com/);
 		assert.match(mainSrc, /function getCrystalTextures\(/);
 		assert.match(mainSrc, /scheduleSettledUpdates\(\)/);
-		assert.match(mainSrc, /this\.crystalHalf = Math\.max\(3/);
+		assert.match(mainSrc, /this\.crystalHalf = Math\.max\(4/);
 
 		const cssSrc = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
 		assert.match(cssSrc, /\.cf-ambient-fallback/);
+		assert.match(cssSrc, /\.cf-stage\s*\{\s*position:\s*absolute;\s*inset:\s*0;/);
 		assert.match(cssSrc, /\.main\.is-coverflow\s*\{[\s\S]{0,160}padding:\s*0 !important/);
 		assert.match(cssSrc, /\.main\.is-coverflow \.head\s*\{[\s\S]{0,160}position:\s*absolute/);
 		assert.match(cssSrc, /\.cf-wrap\s*\{[\s\S]{0,160}border-radius:\s*0/);
+		assert.doesNotMatch(
+			cssSrc,
+			/\.hero-crystal-disc\.crystal-cd-fly\s*\{[\s\S]{0,220}filter:\s*drop-shadow/,
+			'Flying spinning CD must use GPU box-shadow instead of filter: drop-shadow',
+		);
 		assert.match(cssSrc, /body\.vscode-light\.is-cf-moving \.bar[\s\S]{0,120}backdrop-filter: none !important/);
 		assert.match(cssSrc, /\.cf-wrap\.is-crystal\.is-moving \.cf-crystal-wall-left/);
 		assert.match(cssSrc, /\.cf-item\.is-pool-hidden/);
@@ -6072,5 +6079,128 @@ describe('Run 23 Windows playback parity fixes and 3D Flow macOS performance opt
 			/\.cf-crystal-disc-sheen[\s\S]{0,600}mix-blend-mode:\s*screen/,
 			'Crystal CD disc overlay must not use mix-blend-mode: screen inside preserve-3d',
 		);
+	});
+});
+
+describe('Run 24 Now Playing z-index fix and structured AI Radio album/playlist curation prompts', () => {
+	it('keeps full-screen .now overlay strictly above .main.is-coverflow .head', () => {
+		const cssSrc = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+		const headMatch = cssSrc.match(/\.main\.is-coverflow \.head\s*\{[\s\S]*?z-index:\s*(\d+)/);
+		const nowMatch = cssSrc.match(/\.now\s*\{\s*position:\s*fixed;[\s\S]*?z-index:\s*(\d+)/);
+		assert.ok(headMatch && nowMatch, 'both .main.is-coverflow .head and .now must define numeric z-index');
+		assert.ok(
+			Number(nowMatch[1]) > Number(headMatch[1]),
+			`expected .now z-index (${nowMatch[1]}) > .main.is-coverflow .head z-index (${headMatch[1]})`,
+		);
+	});
+
+	it('sends album deep-dive prompt for albums and high-level overview + anti-formulaic 3-tier transitions for playlists', async () => {
+		const captured = [];
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = async (_url, init) => {
+			captured.push(JSON.parse(String(init?.body || '{}')));
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									opening: '欢迎收听专辑导赏开场词',
+									transitions: ['重点金曲亮点衔接', '极简呼吸报幕'],
+									closing: '温暖收尾告别语',
+								}),
+							},
+						},
+					],
+				}),
+			};
+		};
+		try {
+			const tracks = [
+				makeTrack('a1', 'Cruel Summer', 'Taylor Swift', 'Lover'),
+				makeTrack('a2', 'Lover', 'Taylor Swift', 'Lover'),
+				makeTrack('a3', 'Paper Rings', 'Taylor Swift', 'Lover'),
+			];
+			const plainGreeting = {
+				needSlotGreeting: false,
+				needDailyBrief: false,
+				slot: 'evening',
+				dateText: '12月23日',
+				weekdayText: '星期三',
+				timeText: '23:00',
+			};
+			await generatePlaylistRadioPlan({
+				key: 'album:lover',
+				config: makeRadioConfig({ llmBaseUrl: 'https://api.example.com/v1', llmApiKey: 'sk-test' }),
+				tracks,
+				context: makeContext({
+					kind: 'album',
+					label: 'Lover',
+					trackCount: 3,
+					albumArtist: 'Taylor Swift',
+					albumYear: '2019',
+				}),
+				greeting: plainGreeting,
+			});
+
+			await generatePlaylistRadioPlan({
+				key: 'playlist:chill',
+				config: makeRadioConfig({ llmBaseUrl: 'https://api.example.com/v1', llmApiKey: 'sk-test' }),
+				tracks,
+				context: makeContext({ kind: 'playlist', label: '深夜放松歌单', trackCount: 3 }),
+				greeting: plainGreeting,
+			});
+
+			assert.equal(captured.length, 2);
+			const albumUserPrompt = captured[0].messages[1].content;
+			const playlistUserPrompt = captured[1].messages[1].content;
+			const systemPrompt = captured[0].messages[0].content;
+
+			assert.match(systemPrompt, /拒绝公式化|节奏错落/);
+			assert.match(albumUserPrompt, /专辑深度导赏开场/);
+			assert.match(albumUserPrompt, /专辑艺人：Taylor Swift/);
+			assert.match(albumUserPrompt, /发行年份：2019/);
+			assert.match(albumUserPrompt, /精选亮点曲目/);
+			assert.match(albumUserPrompt, /极简呼吸报幕/);
+
+			assert.match(playlistUserPrompt, /歌单宏观概览开场/);
+			assert.match(playlistUserPrompt, /high-level overview/);
+			assert.match(playlistUserPrompt, /精选亮点曲目/);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+});
+
+describe('Run 25 Symmetrical and idempotent album detail open/close animations across all styles', () => {
+	it('defines unified ALBUM_MOTION timings and mirrors open/close stages for grid, coverflow, shelf, tape, and crystal', () => {
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		const cssSrc = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+
+		// Unified motion constants
+		assert.match(mainSrc, /const ALBUM_MOTION = Object\.freeze\(\{/);
+		assert.match(mainSrc, /flyMs:\s*420/);
+		assert.match(mainSrc, /shelfFlyMs:\s*380/);
+		assert.match(mainSrc, /shelfCaseMs:\s*420/);
+		assert.match(mainSrc, /caseLidMs:\s*300/);
+		assert.match(mainSrc, /extractLiftMs:\s*260/);
+		assert.match(mainSrc, /extractFlyMs:\s*400/);
+
+		// Idempotent cancellation and shelf symmetrical close guard
+		assert.match(mainSrc, /function cancelActiveAlbumTransitions\(/);
+		assert.match(mainSrc, /function runShelfCloseBeforeNavigate\(/);
+		assert.match(mainSrc, /if \(!album \|\| this\._extracting \|\| this\._returning\)/);
+
+		// CSS durations match JS ALBUM_MOTION exactly
+		assert.match(cssSrc, /\.fly-cover\s*\{[\s\S]*?transform 420ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+		assert.match(cssSrc, /\.hero-disc-wrap\s*\{[\s\S]*?transform 420ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+		assert.match(cssSrc, /\.hero-case\.is-closing \.hero-disc-wrap\s*\{[\s\S]*?transform 420ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+		assert.match(cssSrc, /\.hero-case\.is-open-flourish \.hero-sleeve\s*\{\s*animation:\s*hero-case-open 420ms/);
+		assert.match(cssSrc, /\.hero-case\.is-close-flourish \.hero-sleeve\s*\{\s*animation:\s*hero-case-close 420ms/);
+		assert.match(cssSrc, /\.cf-crystal-lid\s*\{[\s\S]*?transition:\s*transform 300ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+		assert.match(cssSrc, /\.cf-wrap\.is-crystal \.cf-item\s*\{[\s\S]*?transition:\s*transform 300ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+		assert.match(cssSrc, /\.cf-wrap\.is-returning,\s*\.artist-grid\.is-returning,\s*\.grid\.is-returning\s*\{\s*animation:\s*cf-return-in 420ms/);
 	});
 });

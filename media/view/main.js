@@ -130,6 +130,165 @@ const catalogArtistCache = new Map();
 const catalogArtistErrors = new Map();
 const catalogArtistLoading = new Set();
 
+/** Full Apple Music catalog album tracks for library albums (desktop-app only). */
+const fullAlbumTracksCache = new Map();
+const fullAlbumTracksErrors = new Map();
+const fullAlbumTracksLoading = new Set();
+let detailAlbumScope = 'library';
+let activeAlbumPlayMenu = null;
+
+function closeAlbumPlayMenu() {
+	if (!activeAlbumPlayMenu) {
+		return;
+	}
+	const { el: menuEl, onDocClick, onKeyDown, onScroll } = activeAlbumPlayMenu;
+	activeAlbumPlayMenu = null;
+	document.removeEventListener('mousedown', onDocClick, true);
+	document.removeEventListener('keydown', onKeyDown, true);
+	window.removeEventListener('resize', onScroll);
+	const sc = document.getElementById('main');
+	if (sc) {
+		sc.removeEventListener('scroll', onScroll, true);
+	}
+	if (menuEl && menuEl.parentNode) {
+		menuEl.parentNode.removeChild(menuEl);
+	}
+}
+
+function requestFullAlbumTracks(album, force = false) {
+	if (!canSearchCatalog() || !album || !album.id) {
+		return;
+	}
+	const id = String(album.id);
+	if (!force && fullAlbumTracksCache.has(id)) {
+		return;
+	}
+	if (fullAlbumTracksLoading.has(id)) {
+		return;
+	}
+	fullAlbumTracksLoading.add(id);
+	fullAlbumTracksErrors.delete(id);
+	send({
+		type: 'fullAlbumTracks',
+		albumId: id,
+		title: album.title,
+		artist: album.artist,
+		year: album.year,
+	});
+}
+
+function promptPlayAlbum(album, options = {}) {
+	if (!album || !album.id) {
+		return;
+	}
+	const shuffled = !!options.shuffled;
+	const beforePlay = typeof options.beforePlay === 'function' ? options.beforePlay : null;
+	if (!canSearchCatalog()) {
+		if (beforePlay) {
+			beforePlay();
+		}
+		send({ type: 'playAlbum', albumId: album.id, title: album.title, shuffled });
+		return;
+	}
+	const anchor = options.anchor || null;
+	if (activeAlbumPlayMenu && activeAlbumPlayMenu.anchor === anchor && activeAlbumPlayMenu.albumId === album.id) {
+		closeAlbumPlayMenu();
+		return;
+	}
+	closeAlbumPlayMenu();
+
+	const cachedLib = tracksCache.get(`album:${album.id}`);
+	const libCount = Array.isArray(cachedLib) && cachedLib.length
+		? cachedLib.length
+		: Number(album.trackCount || 0);
+	const cachedFull = fullAlbumTracksCache.get(String(album.id));
+	const fullCount = cachedFull && Array.isArray(cachedFull.tracks) ? cachedFull.tracks.length : 0;
+
+	const menu = document.createElement('div');
+	menu.className = 'album-play-menu';
+	menu.setAttribute('role', 'menu');
+	const libTitle = shuffled ? '随机播放资料库曲目' : '播放资料库中的曲目';
+	const fullTitle = shuffled ? '随机播放完整专辑' : '播放完整专辑';
+	const libSub = libCount > 0 ? `仅播放资料库中的 ${libCount} 首歌曲` : '仅播放已加入资料库的歌曲';
+	const fullSub = fullCount > 0 ? `Apple Music 完整曲目 · ${fullCount} 首` : '从 Apple Music 播放整张专辑';
+	menu.innerHTML = `
+		<div class="album-play-menu-head">${escapeHtml(album.title || '播放专辑')}</div>
+		<button class="album-play-menu-item" type="button" role="menuitem" data-scope="library">
+			<span class="album-play-menu-ic">${svgUse(shuffled ? 'ic-shuffle' : 'ic-play')}</span>
+			<span class="album-play-menu-copy">
+				<span class="album-play-menu-title">${libTitle}</span>
+				<span class="album-play-menu-sub">${libSub}</span>
+			</span>
+		</button>
+		<button class="album-play-menu-item is-accent" type="button" role="menuitem" data-scope="full">
+			<span class="album-play-menu-ic">${svgUse('ic-albums')}</span>
+			<span class="album-play-menu-copy">
+				<span class="album-play-menu-title">${fullTitle}</span>
+				<span class="album-play-menu-sub">${fullSub}</span>
+			</span>
+		</button>`;
+
+	menu.addEventListener('click', (event) => {
+		event.stopPropagation();
+		const btn = event.target && event.target.closest ? event.target.closest('[data-scope]') : null;
+		if (!btn) {
+			return;
+		}
+		const scope = btn.dataset.scope === 'full' ? 'full' : 'library';
+		closeAlbumPlayMenu();
+		if (beforePlay) {
+			beforePlay();
+		}
+		send({
+			type: 'playAlbum',
+			albumId: album.id,
+			title: album.title,
+			shuffled,
+			scope,
+		});
+	});
+
+	document.body.appendChild(menu);
+	const vw = window.innerWidth;
+	const vh = window.innerHeight;
+	const rect = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+	const menuRect = menu.getBoundingClientRect();
+	let left = rect ? rect.left + rect.width / 2 - menuRect.width / 2 : vw / 2 - menuRect.width / 2;
+	let top = rect ? rect.bottom + 8 : vh / 2 - menuRect.height / 2;
+	if (left + menuRect.width > vw - 12) {
+		left = vw - menuRect.width - 12;
+	}
+	if (left < 12) {
+		left = 12;
+	}
+	if (top + menuRect.height > vh - 84) {
+		top = rect ? Math.max(12, rect.top - menuRect.height - 8) : Math.max(12, vh - menuRect.height - 84);
+	}
+	menu.style.left = `${Math.round(left)}px`;
+	menu.style.top = `${Math.round(top)}px`;
+
+	const onDocClick = (ev) => {
+		if (menu.contains(ev.target) || (anchor && anchor.contains && anchor.contains(ev.target))) {
+			return;
+		}
+		closeAlbumPlayMenu();
+	};
+	const onKeyDown = (ev) => {
+		if (ev.key === 'Escape') {
+			closeAlbumPlayMenu();
+		}
+	};
+	const onScroll = () => closeAlbumPlayMenu();
+	document.addEventListener('mousedown', onDocClick, true);
+	document.addEventListener('keydown', onKeyDown, true);
+	window.addEventListener('resize', onScroll);
+	const sc = document.getElementById('main');
+	if (sc) {
+		sc.addEventListener('scroll', onScroll, true);
+	}
+	activeAlbumPlayMenu = { el: menu, anchor, albumId: album.id, onDocClick, onKeyDown, onScroll };
+}
+
 /** Fast library membership indexes + in-flight mutation keys. */
 const libByCatalogId = new Map();
 const libByNormKey = new Map();
@@ -234,9 +393,6 @@ function applyNowStyle() {
 	const nowEl = el('now');
 	nowEl.classList.toggle('is-cd', style === 'cd');
 	nowEl.classList.toggle('is-tape', style === 'tape');
-	for (const btn of document.querySelectorAll('#now-style-toggle .now-style-btn')) {
-		btn.classList.toggle('is-active', btn.dataset.style === style);
-	}
 }
 
 function is3dAlbumView(view = effectiveAlbumView()) {
@@ -665,6 +821,10 @@ window.addEventListener('message', (event) => {
 		if (!prevCanSearch && canSearchCatalog()) {
 			searchScope = 'catalog';
 		}
+		if (!canSearchCatalog()) {
+			detailAlbumScope = 'library';
+			closeAlbumPlayMenu();
+		}
 		const backendChanged = !!(
 			prevBackendId &&
 			settings &&
@@ -686,6 +846,11 @@ window.addEventListener('message', (event) => {
 			}
 			catalogSearchSeq += 1;
 			addedCollections.clear();
+			fullAlbumTracksCache.clear();
+			fullAlbumTracksErrors.clear();
+			fullAlbumTracksLoading.clear();
+			detailAlbumScope = 'library';
+			closeAlbumPlayMenu();
 		}
 		syncDesktopCapabilitiesUi();
 		applyAuth();
@@ -701,8 +866,8 @@ window.addEventListener('message', (event) => {
 			page !== previousPage ||
 			detail !== previousDetail ||
 			(page === 'settings' && !radioSettingsProtected) ||
-			(capsChanged && (page === 'search' || page === 'forYou')) ||
-			(backendChanged && (page === 'search' || page === 'forYou')) ||
+			(capsChanged && (page === 'search' || page === 'forYou' || (detail && detail.kind === 'album'))) ||
+			(backendChanged && (page === 'search' || page === 'forYou' || (detail && detail.kind === 'album'))) ||
 			(cloudChanged && page === 'forYou' && !detail) ||
 			(viewChanged && page === 'albums' && !detail)
 		) {
@@ -803,6 +968,32 @@ window.addEventListener('message', (event) => {
 	if (message.type === 'cloudAccountResult') {
 		if (message.message) {
 			showToast(String(message.message), !!message.error);
+		}
+		return;
+	}
+	if (message.type === 'toast') {
+		if (message.message) {
+			showToast(String(message.message), !!message.error);
+		}
+		return;
+	}
+	if (message.type === 'fullAlbumTracksResult') {
+		const albumId = String(message.albumId ?? '');
+		fullAlbumTracksLoading.delete(albumId);
+		if (message.error) {
+			fullAlbumTracksErrors.set(albumId, String(message.error));
+		} else {
+			fullAlbumTracksErrors.delete(albumId);
+			fullAlbumTracksCache.set(albumId, {
+				catalogAlbumId: message.catalogAlbumId ? String(message.catalogAlbumId) : '',
+				tracks: Array.isArray(message.tracks) ? message.tracks : [],
+			});
+		}
+		if (detail && detail.kind === 'album' && String(detail.id) === albumId) {
+			const album = library && (library.albums || []).find((a) => a.id === albumId);
+			if (album) {
+				syncAlbumDetailScopeUi(album);
+			}
 		}
 		return;
 	}
@@ -1382,6 +1573,20 @@ function navigateTo(nextPage) {
 	if (nextPage === 'forYou' && !canShowForYou()) {
 		nextPage = 'songs';
 	}
+	if (
+		detail &&
+		detail.kind === 'album' &&
+		nextPage === 'albums' &&
+		effectiveAlbumView() === 'shelf' &&
+		runShelfCloseBeforeNavigate(() => completeNavigateTo(nextPage))
+	) {
+		return;
+	}
+	completeNavigateTo(nextPage);
+}
+
+function completeNavigateTo(nextPage) {
+	cancelActiveAlbumTransitions();
 	if (detail && detail.kind === 'album' && nextPage === 'albums') {
 		pendingReturnFly = captureDetailFlyOrigin(detail);
 	} else if (detail && detail.kind === 'artist' && nextPage === 'artists') {
@@ -1490,21 +1695,6 @@ el('album-sort').addEventListener('change', (event) => {
 		render();
 	}
 });
-
-// Segmented Grid / Cover Flow / Record Shelf / Cassette Tape / Crystal CD switcher directly on the Albums header (per-window)
-for (const btn of document.querySelectorAll('#album-view-toggle .seg-btn')) {
-	btn.addEventListener('click', () => {
-		const view = btn.dataset.view;
-		if (view !== 'grid' && view !== 'coverflow' && view !== 'shelf' && view !== 'tape' && view !== 'crystal') {
-			return;
-		}
-		albumViewOverride = view;
-		saveUiState(true);
-		if (page === 'albums' && !detail) {
-			render();
-		}
-	});
-}
 
 // ---------------------------------------------------------------- player bar & controls
 
@@ -1826,19 +2016,6 @@ el('now-lyrics-toggle').addEventListener('click', () => {
 	saveUiState(true);
 });
 
-for (const btn of document.querySelectorAll('#now-style-toggle .now-style-btn')) {
-	btn.addEventListener('click', () => {
-		const style = btn.dataset.style;
-		if (style !== 'cover' && style !== 'cd' && style !== 'tape') {
-			return;
-		}
-		nowStyleOverride = style;
-		applyNowStyle();
-		saveUiState(true);
-		send({ type: 'setNowPlayingStyle', value: style });
-	});
-}
-
 el('now-toggle').addEventListener('click', optimisticToggle);
 el('now-next').addEventListener('click', () => optimisticSkip(1));
 el('now-prev').addEventListener('click', () => optimisticSkip(-1));
@@ -2088,14 +2265,18 @@ function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate 
 	}
 	const key = `${url}|${brightness}|${saturate}`;
 	container.dataset.ambientKey = key;
-	let fallbackEl = container.querySelector('.cf-ambient-fallback');
 	if (!url) {
 		const ctx = canvas.getContext('2d');
 		if (ctx) {
 			ctx.clearRect(0, 0, canvas.width, canvas.height);
 		}
-		if (fallbackEl) {
-			fallbackEl.style.backgroundImage = '';
+		if (container._ambientSlots) {
+			for (const s of container._ambientSlots) {
+				s.dataset.src = '';
+				s.style.backgroundImage = '';
+				s.style.opacity = '0';
+			}
+			container._ambientActiveIdx = -1;
 		}
 		container.style.opacity = '0';
 		return;
@@ -2104,18 +2285,68 @@ function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate 
 		if (container.dataset.ambientKey !== key) {
 			return;
 		}
-		// Render blurred backdrop on a tiny 96x96 element scaled by GPU transform instead of
-		// blurring a full-viewport Retina layer (500x less GPU fill work during 3D Flow!).
-		if (!fallbackEl) {
-			fallbackEl = document.createElement('div');
-			fallbackEl.className = 'cf-ambient-fallback';
-			container.appendChild(fallbackEl);
+		// Dual-layer A/B crossfade on tiny 96x96 GPU-scaled elements (500x less GPU fill work
+		// than full-screen blur, with zero mid-transition luminance dip!).
+		let slots = container._ambientSlots;
+		if (!slots || slots.length !== 2) {
+			const a = document.createElement('div');
+			a.className = 'cf-ambient-fallback';
+			const b = document.createElement('div');
+			b.className = 'cf-ambient-fallback';
+			container.append(a, b);
+			slots = [a, b];
+			container._ambientSlots = slots;
+			container._ambientActiveIdx = -1;
 		}
 		container.classList.add('has-lowres-fallback');
 		container.classList.remove('has-canvas');
 		container.style.backgroundImage = '';
-		fallbackEl.style.backgroundImage = `url("${url}")`;
 		container.style.opacity = '';
+
+		const activeIdx = container._ambientActiveIdx;
+		if (activeIdx >= 0 && slots[activeIdx].dataset.src === url) {
+			return;
+		}
+		if (activeIdx < 0) {
+			// First paint: show immediately with no fade-in flash
+			const first = slots[0];
+			first.dataset.src = url;
+			first.style.transition = 'none';
+			first.style.zIndex = '2';
+			first.style.backgroundImage = `url("${url}")`;
+			first.style.opacity = '1';
+			slots[1].style.transition = 'none';
+			slots[1].style.zIndex = '1';
+			slots[1].style.opacity = '0';
+			container._ambientActiveIdx = 0;
+			return;
+		}
+
+		const nextIdx = activeIdx === 0 ? 1 : 0;
+		const outgoing = slots[activeIdx];
+		const incoming = slots[nextIdx];
+
+		// Keep outgoing solid at opacity 1 underneath while incoming dissolves 0 -> 1 on top:
+		// guarantees constant 1.0 alpha with zero dark dip during color transitions!
+		outgoing.style.transition = 'none';
+		outgoing.style.zIndex = '1';
+		outgoing.style.opacity = '1';
+
+		incoming.dataset.src = url;
+		incoming.style.transition = 'none';
+		incoming.style.zIndex = '2';
+		incoming.style.backgroundImage = `url("${url}")`;
+		incoming.style.opacity = '0';
+		void incoming.offsetWidth;
+
+		requestAnimationFrame(() => {
+			if (container.dataset.ambientKey !== key) {
+				return;
+			}
+			incoming.style.transition = 'opacity 760ms cubic-bezier(0.22, 1, 0.36, 1)';
+			incoming.style.opacity = '1';
+		});
+		container._ambientActiveIdx = nextIdx;
 	};
 
 	// Apple Music mzstatic.com CDN does not emit CORS headers, so crossOrigin='anonymous'
@@ -2826,19 +3057,16 @@ class CoverFlow {
 			track.appendChild(node);
 		}
 
-		// Footer metadata + metallic scrubber bar
+		// Footer metadata (no bottom scrubber bar in any 3D Flow mode)
 		const footer = document.createElement('div');
 		footer.className = 'cf-footer';
 		footer.innerHTML = `
 			<div class="cf-title" title="点击进入专辑页"></div>
-			<div class="cf-artist"></div>
-			<div class="cf-scrubber-wrap">
-				<input class="cf-scrubber" type="range" min="0" max="${Math.max(0, this.albums.length - 1)}" step="1" value="${Math.round(this.pos)}" aria-label="专辑滑块">
-			</div>`;
+			<div class="cf-artist"></div>`;
 		wrap.appendChild(footer);
 		this.titleEl = footer.querySelector('.cf-title');
 		this.artistEl = footer.querySelector('.cf-artist');
-		this.scrubber = footer.querySelector('.cf-scrubber');
+		this.scrubber = null;
 
 		this.titleEl.addEventListener('click', () => {
 			const idx = Math.round(this.pos);
@@ -2851,15 +3079,6 @@ class CoverFlow {
 			if (album && (album.primaryArtist || album.artist)) {
 				jumpToArtist(album.primaryArtist || album.artist);
 			}
-		});
-
-		this.scrubber.addEventListener('input', (event) => {
-			this.unflip();
-			this.openingIndex = null;
-			const idx = Number(event.target.value);
-			this.target = idx;
-			this.startLoop();
-			this.flashHudFor(idx);
 		});
 
 		this.bindInput(stage);
@@ -2896,7 +3115,7 @@ class CoverFlow {
 			const chamberW = W - spineW - railW;
 			const discSide = Math.floor(Math.min(H * 0.9, chamberW * 0.92));
 			this.coverSize = H;
-			this.crystalHalf = Math.max(3, Math.min(5, Math.ceil(Math.max(w / (H * 0.78), h / (H * 0.68)))));
+			this.crystalHalf = Math.max(4, Math.min(6, Math.ceil(Math.max(w / (H * 0.72), h / (H * 0.62)))));
 			this.stage.style.setProperty('--cf-size', `${H}px`);
 			this.stage.style.setProperty('--cf-crystal-h', `${H}px`);
 			this.stage.style.setProperty('--cf-crystal-w', `${W}px`);
@@ -2908,15 +3127,15 @@ class CoverFlow {
 			this.wrap?.classList.toggle('is-narrow-crystal', isNarrow);
 			if (this.crystalInfoEl && !isNarrow) {
 				// Anchor editorial 3D info right beside the pulled-out focused case's bottom-right corner
-				// with comfortable Apple Music breathing room clear of the right acrylic wall.
+				// with comfortable Apple Music breathing room clear of the right acrylic wall and player bar.
 				const stageCx = w * 0.44;
-				const stageCy = h * 0.52;
+				const stageCy = h * 0.48;
 				const focusCx = stageCx + H * 0.33;
 				const focusCy = stageCy + H * 0.21;
 				const desiredLeft = focusCx + W * 0.48;
 				const maxInfoW = Math.max(180, Math.min(280, w - desiredLeft - 24));
 				const infoLeft = Math.min(w - maxInfoW - 20, Math.max(desiredLeft, w * 0.58));
-				const infoBottom = Math.max(30, h - (focusCy + H * 0.52));
+				const infoBottom = Math.max(108, h - (focusCy + H * 0.5));
 				this.crystalInfoEl.style.left = `${Math.round(infoLeft)}px`;
 				this.crystalInfoEl.style.bottom = `${Math.round(infoBottom)}px`;
 				this.crystalInfoEl.style.width = `${Math.round(maxInfoW)}px`;
@@ -3133,9 +3352,9 @@ class CoverFlow {
 			}
 			const act = actBtn.dataset.act;
 			if (act === 'play') {
-				send({ type: 'playAlbum', albumId: album.id, title: album.title });
+				promptPlayAlbum(album, { shuffled: false, anchor: actBtn });
 			} else if (act === 'shuffle') {
-				send({ type: 'playAlbum', albumId: album.id, title: album.title, shuffled: true });
+				promptPlayAlbum(album, { shuffled: true, anchor: actBtn });
 			} else if (act === 'flip') {
 				this.unflip();
 			} else if (act === 'open') {
@@ -3158,19 +3377,20 @@ class CoverFlow {
 
 	openAlbumAt(index, node) {
 		const album = this.albums[index];
-		if (!album || this._extracting) {
+		if (!album || this._extracting || this._returning) {
 			return;
 		}
 		if (this.mode === 'crystal' && node) {
 			const imgSrc = album.artworkUrl ? artSize(album.artworkUrl, 600) : '';
 			this._extracting = true;
 			this.openingIndex = index;
+			document.body.classList.add('is-cf-moving');
+			this.wrap?.classList.add('is-extracting');
 			this.paint();
 			node.classList.add('is-case-open');
 
-			// Stage 2: after acrylic front lid swings open to -115deg & diagonal neighbors spread,
-			// lift a spinning full-face printed holographic CD cleanly out of the open tray
-			setTimeout(() => {
+			// Stage 2: extract spinning printed CD cleanly out of open tray (symmetrical with return Stage 2)
+			trackTransitionTimer(() => {
 				const discEl = node.querySelector('.cf-crystal-disc');
 				const discRect = discEl ? discEl.getBoundingClientRect() : node.getBoundingClientRect();
 				const discSize = Math.max(120, Math.round(Math.min(discRect.width, discRect.height) || this.coverSize * 0.86));
@@ -3180,22 +3400,23 @@ class CoverFlow {
 				const wrap = document.createElement('div');
 				wrap.innerHTML = buildCrystalDiscHtml(imgSrc, album.title, 'crystal-cd-fly is-spinning');
 				const cdGhost = wrap.firstElementChild;
+				activeAlbumGhost = cdGhost;
 				cdGhost.style.left = `${originLeft}px`;
 				cdGhost.style.top = `${originTop}px`;
 				cdGhost.style.width = `${discSize}px`;
 				cdGhost.style.height = `${discSize}px`;
-				cdGhost.style.transition = 'transform 310ms cubic-bezier(0.22, 1, 0.36, 1)';
+				cdGhost.style.transition = `transform ${ALBUM_MOTION.extractLiftMs}ms ${ALBUM_MOTION.ease}`;
 				cdGhost.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
 				document.body.appendChild(cdGhost);
 
 				node.classList.add('is-disc-lifted');
 				void cdGhost.offsetWidth;
 				requestAnimationFrame(() => {
-					cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.08)';
+					cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.1)';
 				});
 
-				// Stage 3: glide the spinning printed CD directly into Album Detail hero disc slot
-				setTimeout(() => {
+				// Stage 3: glide spinning CD into Album Detail hero disc slot (symmetrical with return Stage 1)
+				trackTransitionTimer(() => {
 					this._extracting = false;
 					openDetail(
 						{ kind: 'album', id: album.id, label: album.title },
@@ -3210,8 +3431,8 @@ class CoverFlow {
 							cdEl: cdGhost,
 						},
 					);
-				}, 290);
-			}, 340);
+				}, ALBUM_MOTION.extractLiftMs);
+			}, ALBUM_MOTION.caseLidMs);
 			return;
 		}
 		if (this.mode === 'tape' && node) {
@@ -3230,8 +3451,8 @@ class CoverFlow {
 			this.paint();
 			node.classList.add('is-case-open');
 
-			// Step 2: after front lid swings open & neighbors move aside, lift tape smoothly out of case
-			setTimeout(() => {
+			// Stage 2: after front lid swings open & neighbors move aside, lift tape smoothly out of case
+			trackTransitionTimer(() => {
 				const insideEl = node.querySelector('.cf-case-inside') || cardEl;
 				const insideRect = insideEl.getBoundingClientRect();
 				const cx = insideRect.left + insideRect.width / 2;
@@ -3242,9 +3463,10 @@ class CoverFlow {
 				const wrap = document.createElement('div');
 				wrap.innerHTML = buildTapeShellHtml(imgSrc, album.title, album.artist, 'tape-extract-fly');
 				const tapeGhost = wrap.firstElementChild;
+				activeAlbumGhost = tapeGhost;
 				tapeGhost.style.left = `${originLeft}px`;
 				tapeGhost.style.top = `${originTop}px`;
-				tapeGhost.style.transition = 'transform 360ms cubic-bezier(0.32, 0.04, 0.24, 1)';
+				tapeGhost.style.transition = `transform ${ALBUM_MOTION.extractLiftMs}ms ${ALBUM_MOTION.ease}`;
 				tapeGhost.style.transform = `translate3d(0px, 0px, 0px) rotateZ(-90deg) scale(${innerScale.toFixed(4)})`;
 				document.body.appendChild(tapeGhost);
 
@@ -3257,8 +3479,8 @@ class CoverFlow {
 					tapeGhost.style.transform = `translate3d(0px, -124px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
 				});
 
-				// Step 3: rotate horizontal & glide smoothly to exact 280x178 detail hero-tape
-				setTimeout(() => {
+				// Stage 3: rotate horizontal & glide smoothly to exact 280x178 detail hero-tape
+				trackTransitionTimer(() => {
 					this._extracting = false;
 					openDetail(
 						{ kind: 'album', id: album.id, label: album.title },
@@ -3271,17 +3493,20 @@ class CoverFlow {
 							tapeEl: tapeGhost,
 						},
 					);
-				}, 340);
-			}, 340);
+				}, ALBUM_MOTION.extractLiftMs);
+			}, ALBUM_MOTION.caseLidMs);
 			return;
 		}
 		const artEl = node ? node.querySelector('.cf-art') : null;
 		const fromRect = artEl ? artEl.getBoundingClientRect() : null;
 		const radius = this.mode === 'shelf' ? '2px' : '5px';
+		const durationMs = this.mode === 'shelf' ? ALBUM_MOTION.shelfFlyMs : ALBUM_MOTION.flyMs;
 		openDetail(
 			{ kind: 'album', id: album.id, label: album.title },
 			'albums',
-			fromRect && album.artworkUrl ? { rect: fromRect, src: artSize(album.artworkUrl, 600), radius } : null,
+			fromRect && album.artworkUrl
+				? { rect: fromRect, src: artSize(album.artworkUrl, 600), radius, durationMs }
+				: null,
 		);
 	}
 
@@ -3484,7 +3709,7 @@ class CoverFlow {
 			if (!this.dragging && !this.raf) {
 				this.applyAmbientFor(centre);
 			}
-		}, 120);
+		}, 30);
 	}
 
 	applyAmbientFor(centre) {
@@ -3688,6 +3913,11 @@ class CoverFlow {
 			} else {
 				clearTimeout(this.prewarmTimer);
 				clearTimeout(this.ambientTimer);
+				// Soft 180ms trailing crossfade so gentle browsing melts colors smoothly in motion
+				// without churning during rapid flicks.
+				this.ambientTimer = setTimeout(() => {
+					this.applyAmbientFor(Math.round(this.pos));
+				}, 180);
 			}
 			el('count').textContent = `${centre + 1} / ${this.albums.length} 张`;
 			const subText = current ? [current.artist, current.year].filter(Boolean).join(' · ') : '';
@@ -3732,9 +3962,11 @@ class CoverFlow {
 			st.op = opStr;
 		}
 
+		// Keep constant perspective(12000px) on .cf-item so Chromium never falls back to CPU matrix
+		// decomposition when transitioning to open state; lid itself carries crisp 1600px perspective.
 		const tx =
 			this.mode === 'crystal'
-				? `perspective(${t.perspective}px) translate3d(${t.x.toFixed(1)}px, ${t.y.toFixed(1)}px, ${t.z.toFixed(1)}px) ` +
+				? `perspective(12000px) translate3d(${t.x.toFixed(1)}px, ${t.y.toFixed(1)}px, ${t.z.toFixed(1)}px) ` +
 					`rotateX(${t.rx.toFixed(2)}deg) rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`
 				: `translate3d(${t.x.toFixed(1)}px, 0px, ${t.z.toFixed(1)}px) ` +
 					`rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`;
@@ -4651,7 +4883,7 @@ function paintSearchResults(box) {
 						album.title,
 						album.artist,
 						(fly) => openDetail({ kind: 'album', id: album.id, label: album.title }, 'search', fly),
-						() => send({ type: 'playAlbum', albumId: album.id, title: album.title }),
+						(ev) => promptPlayAlbum(album, { anchor: ev && ev.currentTarget }),
 					),
 				);
 			}
@@ -4725,9 +4957,11 @@ function paintSearchResults(box) {
 						recordSearch(q);
 						openDetail({ kind: 'album', id: album.id, label: album.title }, 'search', fly);
 					},
-					() => {
-						recordSearch(q);
-						send({ type: 'playAlbum', albumId: album.id, title: album.title });
+					(ev) => {
+						promptPlayAlbum(album, {
+							anchor: ev && ev.currentTarget,
+							beforePlay: () => recordSearch(q),
+						});
 					},
 				),
 			);
@@ -5223,7 +5457,7 @@ function renderCatalogTopResultCard(top, q) {
 	box.addEventListener('click', onOpen);
 	box.querySelector('.top-result-play').addEventListener('click', (e) => {
 		e.stopPropagation();
-		onPlay();
+		onPlay(e);
 	});
 	return box;
 }
@@ -5262,9 +5496,11 @@ function renderTopResultCard(top, q) {
 			recordSearch(q);
 			openDetail({ kind: 'album', id: item.id, label: item.title }, 'search');
 		};
-		onPlay = () => {
-			recordSearch(q);
-			send({ type: 'playAlbum', albumId: item.id, title: item.title });
+		onPlay = (ev) => {
+			promptPlayAlbum(item, {
+				anchor: ev && ev.currentTarget,
+				beforePlay: () => recordSearch(q),
+			});
 		};
 	} else if (kind === 'playlist') {
 		kindLabel = '歌单';
@@ -5305,7 +5541,7 @@ function renderTopResultCard(top, q) {
 	box.addEventListener('click', onOpen);
 	box.querySelector('.top-result-play').addEventListener('click', (e) => {
 		e.stopPropagation();
-		onPlay();
+		onPlay(e);
 	});
 	return box;
 }
@@ -5386,6 +5622,90 @@ const navStack = [];
 /** Remembers list scrollTop when entering a detail page so returning restores position seamlessly. */
 const savedListScroll = {};
 
+/** Unified symmetrical motion durations across all album view styles. */
+const ALBUM_MOTION = Object.freeze({
+	ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+	// Single-stage direct cover flight (grid, coverflow, artist): 420ms open <-> 420ms close
+	flyMs: 420,
+	// 2-stage physical CD jewel case (shelf): 380 + 420 = 800ms open <-> 420 + 380 = 800ms close
+	shelfFlyMs: 380,
+	shelfCaseMs: 420,
+	// 3-stage physical extraction (tape & crystal): 300 + 260 + 400 = 960ms open <-> 400 + 260 + 300 = 960ms close
+	caseLidMs: 300,
+	extractLiftMs: 260,
+	extractFlyMs: 400,
+});
+
+let activeShelfCloseTimer = null;
+let activeAlbumGhost = null;
+const activeTransitionTimers = new Set();
+
+function trackTransitionTimer(fn, ms) {
+	const id = setTimeout(() => {
+		activeTransitionTimers.delete(id);
+		fn();
+	}, ms);
+	activeTransitionTimers.add(id);
+	return id;
+}
+
+function cancelActiveAlbumTransitions(keepGhost = null) {
+	if (activeShelfCloseTimer) {
+		clearTimeout(activeShelfCloseTimer);
+		activeShelfCloseTimer = null;
+	}
+	for (const id of activeTransitionTimers) {
+		clearTimeout(id);
+	}
+	activeTransitionTimers.clear();
+	if (activeAlbumGhost && activeAlbumGhost !== keepGhost) {
+		activeAlbumGhost.remove();
+		activeAlbumGhost = null;
+	}
+	document.querySelectorAll('.fly-cover, .tape-extract-fly, .crystal-cd-fly').forEach((n) => {
+		if (n !== keepGhost) {
+			n.remove();
+		}
+	});
+	document.querySelectorAll('.is-flying-target').forEach((n) => n.classList.remove('is-flying-target'));
+	document.querySelectorAll('.is-fly-landing').forEach((n) => n.classList.remove('is-fly-landing'));
+	document.querySelectorAll('.is-returning').forEach((n) => n.classList.remove('is-returning'));
+	if (!keepGhost) {
+		document.body.classList.remove('is-cf-moving');
+	}
+	if (coverFlow) {
+		coverFlow._extracting = false;
+		coverFlow._returning = false;
+	}
+}
+
+/**
+ * Symmetrical close stage for physical CD shelf mode: retracts the disc back into
+ * the jewel case with a matching lid flourish (420ms) before flying the closed case
+ * back to the shelf (380ms). Idempotent on rapid repeat clicks.
+ */
+function runShelfCloseBeforeNavigate(onComplete) {
+	if (activeShelfCloseTimer) {
+		return true;
+	}
+	const caseEl = document.querySelector('.hero-case.is-opened');
+	if (!caseEl) {
+		return false;
+	}
+	const rect = caseEl.getBoundingClientRect();
+	if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= window.innerHeight) {
+		return false;
+	}
+	caseEl.classList.remove('is-opened', 'is-open-flourish');
+	void caseEl.offsetWidth;
+	caseEl.classList.add('is-closing', 'is-close-flourish');
+	activeShelfCloseTimer = setTimeout(() => {
+		activeShelfCloseTimer = null;
+		onComplete();
+	}, ALBUM_MOTION.shelfCaseMs);
+	return true;
+}
+
 function captureDetailFlyOrigin(currentDetail) {
 	if (!currentDetail) {
 		return null;
@@ -5394,7 +5714,9 @@ function captureDetailFlyOrigin(currentDetail) {
 	const heroImg = document.querySelector(
 		isArtist ? '.artist-hero-avatar' : '.hero-crystal-disc .hero-crystal-disc-img, .hero-tape .hero-tape-art, .hero-art',
 	);
-	const boxEl = !isArtist ? document.querySelector('.hero-crystal-disc, .hero-tape, .hero-art') : heroImg;
+	const boxEl = !isArtist
+		? document.querySelector('.hero-crystal-disc, .hero-tape, .hero-case .hero-sleeve, .hero-art')
+		: heroImg;
 	if (!heroImg || !boxEl) {
 		return null;
 	}
@@ -5408,13 +5730,16 @@ function captureDetailFlyOrigin(currentDetail) {
 	}
 	const isTape = !isArtist && boxEl.classList.contains('hero-tape');
 	const isCrystalCd = !isArtist && boxEl.classList.contains('hero-crystal-disc');
+	const isShelf = !isArtist && boxEl.classList.contains('hero-sleeve');
 	return {
 		kind: currentDetail.kind,
 		rect,
 		src,
-		radius: isArtist || isCrystalCd ? '50%' : '10px',
+		radius: isArtist || isCrystalCd ? '50%' : isShelf ? '2px 7px 7px 2px' : '10px',
+		durationMs: isShelf ? ALBUM_MOTION.shelfFlyMs : ALBUM_MOTION.flyMs,
 		isTape,
 		isCrystalCd,
+		isShelf,
 		tapeTitle: isTape || isCrystalCd ? boxEl.dataset.albumTitle || currentDetail.label || '' : '',
 		tapeSubtitle: isTape ? document.querySelector('.hero-sub')?.textContent || '' : '',
 		albumId: currentDetail.kind === 'album' ? currentDetail.id || null : null,
@@ -5429,6 +5754,7 @@ function runFlyCoverTransition(
 	landingNode = null,
 	fadeWrap = null,
 	onFinish = null,
+	durationOverrideMs = null,
 ) {
 	const customEl = origin?.tapeEl || origin?.cdEl || null;
 	if (!origin || !origin.rect || (!origin.src && !customEl)) {
@@ -5478,19 +5804,27 @@ function runFlyCoverTransition(
 	if (fadeWrap) {
 		fadeWrap.classList.add('is-returning');
 	}
+	const flyMs = Number(durationOverrideMs || origin.durationMs || ALBUM_MOTION.flyMs);
 	const ghost = customEl || document.createElement('img');
 	if (!customEl) {
 		ghost.className = 'fly-cover';
 		ghost.src = origin.src;
-		ghost.style.left = `${origin.rect.left}px`;
-		ghost.style.top = `${origin.rect.top}px`;
-		ghost.style.width = `${origin.rect.width}px`;
-		ghost.style.height = `${origin.rect.height}px`;
+		ghost.style.left = `${toRect.left}px`;
+		ghost.style.top = `${toRect.top}px`;
+		ghost.style.width = `${toRect.width}px`;
+		ghost.style.height = `${toRect.height}px`;
 		ghost.style.borderRadius = origin.radius || '8px';
+		const dx = origin.rect.left - toRect.left;
+		const dy = origin.rect.top - toRect.top;
+		const sx = origin.rect.width / toRect.width;
+		const sy = origin.rect.height / toRect.height;
+		ghost.style.transition = 'none';
+		ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
 		document.body.appendChild(ghost);
 	}
+	activeAlbumGhost = ghost;
 
-	// Force layout before animating to destination rect; double-rAF lets detail DOM paint frame 1 cleanly
+	// Force layout before animating to destination rect
 	void ghost.offsetWidth;
 	let finished = false;
 	const finish = () => {
@@ -5513,6 +5847,9 @@ function runFlyCoverTransition(
 		}
 		// Keep ghost painted for 1 frame after target becomes visible so there is zero 1-frame flash
 		requestAnimationFrame(() => {
+			if (activeAlbumGhost === ghost) {
+				activeAlbumGhost = null;
+			}
 			ghost.remove();
 		});
 	};
@@ -5522,30 +5859,30 @@ function runFlyCoverTransition(
 		const onEnd = (ev) => {
 			if (flightStarted && ev.target === ghost && ev.propertyName === 'transform') {
 				ghost.removeEventListener('transitionend', onEnd);
+				document.body.classList.remove('is-cf-moving');
 				finish();
 			}
 		};
 		requestAnimationFrame(() => {
-			requestAnimationFrame(() => {
-				ghost.style.transition = 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)';
-				void ghost.offsetWidth;
-				flightStarted = true;
-				ghost.addEventListener('transitionend', onEnd);
-				const baseSize = origin.originSize || origin.rect.width || 180;
-				const toCx = toRect.left + toRect.width / 2;
-				const toCy = toRect.top + toRect.height / 2;
-				const fromCx = origin.originLeft + baseSize / 2;
-				const fromCy = origin.originTop + baseSize / 2;
-				const dx = toCx - fromCx;
-				const dy = toCy - fromCy;
-				const s = toRect.width / baseSize;
-				ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(4)})`;
-			});
+			ghost.style.transition = `transform ${ALBUM_MOTION.extractFlyMs}ms ${ALBUM_MOTION.ease}`;
+			void ghost.offsetWidth;
+			flightStarted = true;
+			ghost.addEventListener('transitionend', onEnd);
+			const baseSize = origin.originSize || origin.rect.width || 180;
+			const toCx = toRect.left + toRect.width / 2;
+			const toCy = toRect.top + toRect.height / 2;
+			const fromCx = origin.originLeft + baseSize / 2;
+			const fromCy = origin.originTop + baseSize / 2;
+			const dx = toCx - fromCx;
+			const dy = toCy - fromCy;
+			const s = toRect.width / baseSize;
+			ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(4)})`;
 		});
-		setTimeout(() => {
+		trackTransitionTimer(() => {
 			ghost.removeEventListener('transitionend', onEnd);
+			document.body.classList.remove('is-cf-moving');
 			finish();
-		}, 660);
+		}, ALBUM_MOTION.extractFlyMs + 90);
 	} else if (origin.tapeEl) {
 		let flightStarted = false;
 		const onEnd = (ev) => {
@@ -5555,45 +5892,53 @@ function runFlyCoverTransition(
 			}
 		};
 		requestAnimationFrame(() => {
-			requestAnimationFrame(() => {
-				ghost.style.transition = 'transform 680ms cubic-bezier(0.38, 0.04, 0.2, 1)';
-				void ghost.offsetWidth;
-				flightStarted = true;
-				ghost.addEventListener('transitionend', onEnd);
-				const dx = toRect.left - origin.originLeft;
-				const dy = toRect.top - origin.originTop;
-				const sx = toRect.width / 280;
-				const sy = toRect.height / 178;
-				ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) rotateZ(0deg) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
-			});
+			ghost.style.transition = `transform ${ALBUM_MOTION.extractFlyMs}ms ${ALBUM_MOTION.ease}`;
+			void ghost.offsetWidth;
+			flightStarted = true;
+			ghost.addEventListener('transitionend', onEnd);
+			const dx = toRect.left - origin.originLeft;
+			const dy = toRect.top - origin.originTop;
+			const sx = toRect.width / 280;
+			const sy = toRect.height / 178;
+			ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) rotateZ(0deg) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
 		});
-		setTimeout(() => {
+		trackTransitionTimer(() => {
 			ghost.removeEventListener('transitionend', onEnd);
 			finish();
-		}, 820);
+		}, ALBUM_MOTION.extractFlyMs + 90);
 	} else {
+		let flightStarted = false;
+		const onEnd = (ev) => {
+			if (flightStarted && ev.target === ghost && ev.propertyName === 'transform') {
+				ghost.removeEventListener('transitionend', onEnd);
+				finish();
+			}
+		};
 		requestAnimationFrame(() => {
-			ghost.style.left = `${toRect.left}px`;
-			ghost.style.top = `${toRect.top}px`;
-			ghost.style.width = `${toRect.width}px`;
-			ghost.style.height = `${toRect.height}px`;
+			ghost.style.transition = `transform ${flyMs}ms ${ALBUM_MOTION.ease}, border-radius ${flyMs}ms ${ALBUM_MOTION.ease}`;
+			void ghost.offsetWidth;
+			flightStarted = true;
+			ghost.addEventListener('transitionend', onEnd);
+			ghost.style.transform = 'translate3d(0px, 0px, 0px) scale(1, 1)';
 			ghost.style.borderRadius = targetRadius;
 		});
-		setTimeout(finish, 380);
+		trackTransitionTimer(() => {
+			ghost.removeEventListener('transitionend', onEnd);
+			finish();
+		}, flyMs + 90);
 	}
 }
 
 /**
- * Symmetrical return animation for cassette tape mode: flies the 280x178 physical
- * tape from album detail back over the open cassette case while rotating vertical,
- * slides it straight down into the open tray, closes the acrylic lid, then rotates
- * the case smoothly back to its spine-first resting slot.
+ * Symmetrical 3-stage return animation for cassette tape mode (400 + 260 + 300 = 960ms):
+ * exact reverse mirror of openAlbumAt() (300 + 260 + 400 = 960ms).
  */
 function runTapeReturnTransition(origin, flow) {
 	if (!origin || !origin.rect || !flow) {
 		return;
 	}
 	const centerIdx = Math.round(flow.pos);
+	flow._returning = true;
 	flow.wrap?.classList.add('is-moving');
 	flow.turnedIndex = centerIdx;
 	flow.openingIndex = centerIdx;
@@ -5602,6 +5947,7 @@ function runTapeReturnTransition(origin, flow) {
 	const targetNode = flow.nodeForIndex(centerIdx);
 	const cardEl = targetNode ? targetNode.querySelector('.cf-flipper') || targetNode : null;
 	if (!cardEl) {
+		flow._returning = false;
 		flow.openingIndex = null;
 		flow.turnedIndex = null;
 		flow.wrap?.classList.remove('is-moving');
@@ -5611,6 +5957,7 @@ function runTapeReturnTransition(origin, flow) {
 
 	const boxRect = cardEl.getBoundingClientRect();
 	if (!boxRect.width || !boxRect.height) {
+		flow._returning = false;
 		flow.openingIndex = null;
 		flow.turnedIndex = null;
 		flow.wrap?.classList.remove('is-moving');
@@ -5640,6 +5987,7 @@ function runTapeReturnTransition(origin, flow) {
 	const wrap = document.createElement('div');
 	wrap.innerHTML = buildTapeShellHtml(origin.src || '', origin.tapeTitle || '', origin.tapeSubtitle || '', 'tape-extract-fly');
 	const tapeGhost = wrap.firstElementChild;
+	activeAlbumGhost = tapeGhost;
 	tapeGhost.style.left = `${originLeft}px`;
 	tapeGhost.style.top = `${originTop}px`;
 	tapeGhost.style.transform = `translate3d(${startDx.toFixed(1)}px, ${startDy.toFixed(1)}px, 0px) rotateZ(0deg) scale(${startSx.toFixed(4)}, ${startSy.toFixed(4)})`;
@@ -5647,55 +5995,62 @@ function runTapeReturnTransition(origin, flow) {
 
 	void tapeGhost.offsetWidth;
 
-	// Step 1: fly from detail hero-tape to above open case while rotating vertical
-	tapeGhost.style.transition = 'transform 600ms cubic-bezier(0.38, 0.04, 0.2, 1)';
+	// Stage 1 (400ms): fly from detail hero-tape to above open case while rotating vertical
+	tapeGhost.style.transition = `transform ${ALBUM_MOTION.extractFlyMs}ms ${ALBUM_MOTION.ease}`;
 	requestAnimationFrame(() => {
 		flow.wrap?.classList.remove('is-moving');
 		tapeGhost.style.transform = `translate3d(0px, -124px, 0px) rotateZ(-90deg) scale(${liftScale.toFixed(4)})`;
 	});
 
-	// Step 2: lower vertically into the open case tray
-	setTimeout(() => {
-		tapeGhost.style.transition = 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)';
+	// Stage 2 (260ms): lower vertically into the open case tray
+	trackTransitionTimer(() => {
+		tapeGhost.style.transition = `transform ${ALBUM_MOTION.extractLiftMs}ms ${ALBUM_MOTION.ease}`;
 		tapeGhost.style.transform = `translate3d(0px, 0px, 0px) rotateZ(-90deg) scale(${innerScale.toFixed(4)})`;
-		// Step 3: hand off to inner tape, close lid, then rotate case back to spine-first
-		setTimeout(() => {
+
+		// Stage 3 (300ms): seat tape, swing lid shut & restore neighbors simultaneously (exact mirror of Stage 1 open)
+		trackTransitionTimer(() => {
 			if (innerSlot) {
 				innerSlot.classList.remove('is-lifted');
 			}
 			requestAnimationFrame(() => {
+				if (activeAlbumGhost === tapeGhost) {
+					activeAlbumGhost = null;
+				}
 				tapeGhost.remove();
 			});
 			targetNode.classList.remove('is-case-open');
-			setTimeout(() => {
-				flow.openingIndex = null;
-				flow.turnedIndex = null;
-				flow.paint();
-			}, 340);
-		}, 320);
-	}, 580);
+			flow.openingIndex = null;
+			flow.turnedIndex = null;
+			flow.paint();
+			trackTransitionTimer(() => {
+				flow._returning = false;
+			}, ALBUM_MOTION.caseLidMs);
+		}, ALBUM_MOTION.extractLiftMs);
+	}, ALBUM_MOTION.extractFlyMs);
 }
 
 /**
- * Symmetrical 3-stage return choreography for Transparent Crystal CD Flow:
- * opens the focused crystal case with disc hidden, flies the spinning full-face printed CD
- * from Album Detail back above the open tray, seats it cleanly onto the spindle hub,
- * swings the hinged acrylic lid shut, then brings the diagonal stack and 3D editorial info back.
+ * Symmetrical 3-stage return choreography for Transparent Crystal CD Flow (400 + 260 + 300 = 960ms):
+ * exact reverse mirror of openAlbumAt() (300 + 260 + 400 = 960ms).
  */
 function runCrystalCdReturnTransition(origin, flow) {
 	if (!origin || !origin.rect || !flow) {
 		return;
 	}
 	const centerIdx = Math.round(flow.pos);
-	flow.wrap?.classList.add('is-moving');
+	flow._returning = true;
+	document.body.classList.add('is-cf-moving');
+	flow.wrap?.classList.add('is-moving', 'is-extracting');
 	flow.openingIndex = centerIdx;
 	flow.paint();
 
 	const targetNode = flow.nodeForIndex(centerIdx);
 	const discEl = targetNode ? targetNode.querySelector('.cf-crystal-disc') : null;
 	if (!targetNode || !discEl) {
+		flow._returning = false;
 		flow.openingIndex = null;
-		flow.wrap?.classList.remove('is-moving');
+		flow.wrap?.classList.remove('is-moving', 'is-extracting');
+		document.body.classList.remove('is-cf-moving');
 		flow.paint();
 		return;
 	}
@@ -5704,8 +6059,10 @@ function runCrystalCdReturnTransition(origin, flow) {
 	const discRect = discEl.getBoundingClientRect();
 	if (!discRect.width || !discRect.height) {
 		targetNode.classList.remove('is-case-open', 'is-disc-lifted');
+		flow._returning = false;
 		flow.openingIndex = null;
-		flow.wrap?.classList.remove('is-moving');
+		flow.wrap?.classList.remove('is-moving', 'is-extracting');
+		document.body.classList.remove('is-cf-moving');
 		flow.paint();
 		return;
 	}
@@ -5724,6 +6081,7 @@ function runCrystalCdReturnTransition(origin, flow) {
 	const wrap = document.createElement('div');
 	wrap.innerHTML = buildCrystalDiscHtml(origin.src || '', origin.tapeTitle || '', 'crystal-cd-fly is-spinning');
 	const cdGhost = wrap.firstElementChild;
+	activeAlbumGhost = cdGhost;
 	cdGhost.style.left = `${originLeft}px`;
 	cdGhost.style.top = `${originTop}px`;
 	cdGhost.style.width = `${discSize}px`;
@@ -5733,34 +6091,45 @@ function runCrystalCdReturnTransition(origin, flow) {
 
 	void cdGhost.offsetWidth;
 
-	// Stage 1: fly spinning CD from detail hero back above the open crystal tray
-	cdGhost.style.transition = 'transform 460ms cubic-bezier(0.22, 1, 0.36, 1)';
+	// Stage 1 (400ms): fly spinning CD from detail hero back above the open crystal tray
+	cdGhost.style.transition = `transform ${ALBUM_MOTION.extractFlyMs}ms ${ALBUM_MOTION.ease}`;
 	requestAnimationFrame(() => {
 		flow.wrap?.classList.remove('is-moving');
-		cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.08)';
+		cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.1)';
 	});
 
-	// Stage 2: drop disc cleanly onto the molded spindle rosette
-	setTimeout(() => {
-		cdGhost.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+	// Stage 2 (260ms): seat spinning CD smoothly onto the molded spindle rosette
+	trackTransitionTimer(() => {
+		cdGhost.style.transition = `transform ${ALBUM_MOTION.extractLiftMs}ms ${ALBUM_MOTION.ease}`;
 		cdGhost.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
 
-		// Stage 3: hand off to inner tray disc, swing crystal lid shut, restore diagonal showcase
-		setTimeout(() => {
+		// Stage 3 (300ms): seat disc, swing crystal lid shut & restore diagonal stack simultaneously (exact mirror of Stage 1 open)
+		trackTransitionTimer(() => {
 			targetNode.classList.remove('is-disc-lifted');
 			requestAnimationFrame(() => {
+				if (activeAlbumGhost === cdGhost) {
+					activeAlbumGhost = null;
+				}
 				cdGhost.remove();
 			});
 			targetNode.classList.remove('is-case-open');
-			setTimeout(() => {
-				flow.openingIndex = null;
-				flow.paint();
-			}, 330);
-		}, 250);
-	}, 450);
+			flow.openingIndex = null;
+			flow.wrap?.classList.remove('is-extracting');
+			flow.paint();
+			trackTransitionTimer(() => {
+				flow._returning = false;
+				document.body.classList.remove('is-cf-moving');
+			}, ALBUM_MOTION.caseLidMs);
+		}, ALBUM_MOTION.extractLiftMs);
+	}, ALBUM_MOTION.extractFlyMs);
 }
 
 function openDetail(next, from, flyOrigin = null) {
+	closeAlbumPlayMenu();
+	cancelActiveAlbumTransitions(flyOrigin?.cdEl || flyOrigin?.tapeEl || null);
+	if (!detail || detail.kind !== next.kind || detail.id !== next.id) {
+		detailAlbumScope = 'library';
+	}
 	if (detail) {
 		navStack.push({
 			page,
@@ -5800,6 +6169,26 @@ function openDetail(next, from, flyOrigin = null) {
 }
 
 function closeDetail() {
+	closeAlbumPlayMenu();
+	const returningToAlbums =
+		detail &&
+		detail.kind === 'album' &&
+		(navStack.length > 0
+			? navStack[navStack.length - 1].page === 'albums' && !navStack[navStack.length - 1].detail
+			: detailFrom === 'albums');
+	if (
+		returningToAlbums &&
+		effectiveAlbumView() === 'shelf' &&
+		runShelfCloseBeforeNavigate(() => completeCloseDetail())
+	) {
+		return;
+	}
+	completeCloseDetail();
+}
+
+function completeCloseDetail() {
+	cancelActiveAlbumTransitions();
+	detailAlbumScope = 'library';
 	if (navStack.length > 0) {
 		const prev = navStack.pop();
 		if (detail && detail.kind === 'album' && prev.page === 'albums' && !prev.detail) {
@@ -5841,15 +6230,11 @@ function closeDetail() {
 
 function buildCrystalDiscHtml(imgSrc, title, extraClass = '') {
 	const cls = extraClass ? `hero-crystal-disc ${extraClass}` : 'hero-crystal-disc';
+	const tex = getCrystalTextures(isLightTheme());
 	return `<div class="${cls}" data-album-title="${escapeHtml(title ?? '')}">
 				<div class="hero-crystal-disc-spin">
 					${imgSrc ? `<img class="hero-crystal-disc-img" src="${imgSrc}" alt="">` : '<div class="hero-crystal-disc-img is-broken"></div>'}
-					<div class="cf-crystal-disc-sheen" aria-hidden="true"></div>
-					<div class="cf-crystal-disc-grooves" aria-hidden="true"></div>
-					<div class="cf-crystal-disc-hub" aria-hidden="true">
-						<div class="cf-crystal-disc-rosette"></div>
-						<div class="cf-crystal-disc-hole"></div>
-					</div>
+					<div class="cf-crystal-disc-overlay" style="background-image:url(&quot;${tex.discOverlay}&quot;)" aria-hidden="true"></div>
 				</div>
 			</div>`;
 }
@@ -5991,6 +6376,114 @@ function sectionTitle(text, count) {
 	return head;
 }
 
+function renderFullAlbumError(album, message) {
+	const box = document.createElement('div');
+	box.className = 'album-full-error';
+	box.innerHTML = `
+		<div class="album-full-error-msg">${escapeHtml(message || '无法加载完整专辑曲目')}</div>
+		<div class="album-full-error-actions">
+			<button class="am-pill" type="button" data-act="retry">重试</button>
+			<button class="am-pill" type="button" data-act="back-lib">查看资料库曲目</button>
+		</div>`;
+	box.querySelector('[data-act="retry"]').addEventListener('click', () => {
+		fullAlbumTracksErrors.delete(String(album.id));
+		requestFullAlbumTracks(album, true);
+		syncAlbumDetailScopeUi(album);
+	});
+	box.querySelector('[data-act="back-lib"]').addEventListener('click', () => {
+		detailAlbumScope = 'library';
+		syncAlbumDetailScopeUi(album);
+	});
+	return box;
+}
+
+function syncAlbumDetailScopeUi(album) {
+	if (!album || !detail || detail.kind !== 'album' || detail.id !== album.id) {
+		return;
+	}
+	const desktopMode = canSearchCatalog();
+	if (!desktopMode) {
+		detailAlbumScope = 'library';
+	}
+	const scope = desktopMode && detailAlbumScope === 'full' ? 'full' : 'library';
+	const id = String(album.id);
+	const cachedFull = fullAlbumTracksCache.get(id);
+	const fullTracks = cachedFull && Array.isArray(cachedFull.tracks) ? cachedFull.tracks : null;
+	const fullErr = fullAlbumTracksErrors.get(id) || null;
+	const fullLoading = fullAlbumTracksLoading.has(id);
+	const libCount = Array.isArray(detailTracks)
+		? detailTracks.length
+		: Number(album.trackCount || 0);
+
+	const seg = document.querySelector('.detail .album-scope-seg');
+	if (seg) {
+		const libBtn = seg.querySelector('[data-scope="library"]');
+		const fullBtn = seg.querySelector('[data-scope="full"]');
+		if (libBtn) {
+			libBtn.classList.toggle('is-active', scope === 'library');
+			libBtn.setAttribute('aria-pressed', String(scope === 'library'));
+			libBtn.textContent = libCount > 0 ? `资料库 · ${libCount}` : '资料库';
+		}
+		if (fullBtn) {
+			fullBtn.classList.toggle('is-active', scope === 'full');
+			fullBtn.setAttribute('aria-pressed', String(scope === 'full'));
+			fullBtn.textContent = fullTracks ? `完整专辑 · ${fullTracks.length}` : '完整专辑';
+		}
+	}
+
+	const playBtn = document.querySelector('.detail .hero-actions .am-btn-primary');
+	if (playBtn && desktopMode) {
+		const playLabel = scope === 'full' ? '播放完整专辑' : '播放资料库';
+		playBtn.title = playLabel;
+		const span = playBtn.querySelector('span');
+		if (span) {
+			span.textContent = playLabel;
+		}
+	}
+	const shuffleBtn = document.querySelector('.detail .hero-actions .am-btn:not(.am-btn-primary)');
+	if (shuffleBtn && desktopMode) {
+		shuffleBtn.title = scope === 'full' ? '随机播放完整专辑' : '随机播放资料库';
+	}
+
+	const line = document.querySelector('.detail .hero-line');
+	if (line) {
+		if (scope === 'full') {
+			const parts = [album.year, '完整专辑'];
+			if (fullTracks) {
+				parts.push(`${fullTracks.length} 首歌曲`);
+			}
+			line.textContent = parts.filter(Boolean).join(' · ');
+		} else {
+			line.textContent = [
+				album.year,
+				libCount > 0 ? `${libCount} 首歌曲` : '',
+			]
+				.filter(Boolean)
+				.join(' · ');
+		}
+	}
+
+	const slot = document.getElementById('detail-tracks-slot');
+	if (!slot) {
+		return;
+	}
+	if (scope === 'full') {
+		if (fullErr) {
+			slot.replaceChildren(renderFullAlbumError(album, fullErr));
+		} else if (fullTracks) {
+			slot.replaceChildren(trackList(fullTracks, album.title));
+			primeLazyImages(slot);
+			markPlayingRow();
+		} else {
+			slot.replaceChildren(empty(fullLoading ? '正在从 Apple Music 加载完整专辑…' : '正在加载完整专辑…'));
+			requestFullAlbumTracks(album);
+		}
+		return;
+	}
+	slot.replaceChildren(detailTracks === null ? empty('正在读取曲目…') : trackList(detailTracks, album.title));
+	markPlayingRow();
+}
+
 function updateDetailTracksInPlace(kind, id, rows) {
 	const slot = document.getElementById('detail-tracks-slot');
 	if (!slot) {
@@ -6001,9 +6494,17 @@ function updateDetailTracksInPlace(kind, id, rows) {
 		if (!album) {
 			return false;
 		}
+		if (canSearchCatalog() && detailAlbumScope === 'full') {
+			syncAlbumDetailScopeUi(album);
+			return true;
+		}
 		const line = document.querySelector('.detail .hero-line');
 		if (line) {
 			line.textContent = [album.year, `${rows.length} 首歌曲`].filter(Boolean).join(' · ');
+		}
+		const libScopeBtn = document.querySelector('.detail .album-scope-seg [data-scope="library"]');
+		if (libScopeBtn) {
+			libScopeBtn.textContent = rows.length > 0 ? `资料库 · ${rows.length}` : '资料库';
 		}
 		slot.replaceChildren(trackList(rows, album.title));
 		markPlayingRow();
@@ -6212,7 +6713,6 @@ function renderCatalogArtistDetailPage() {
 function renderCatalogDetail() {
 	el('play-all').style.display = 'none';
 	el('shuffle-all').style.display = 'none';
-	el('album-view-toggle').hidden = true;
 	el('album-sort').hidden = true;
 	el('count').textContent = '';
 	scroller().onscroll = null;
@@ -6310,7 +6810,6 @@ function renderCatalogDetail() {
 function renderDetail() {
 	el('play-all').style.display = 'none';
 	el('shuffle-all').style.display = 'none';
-	el('album-view-toggle').hidden = true;
 	el('album-sort').hidden = true;
 	el('count').textContent = '';
 	scroller().onscroll = null;
@@ -6367,7 +6866,7 @@ function renderDetail() {
 						album.title,
 						album.year || album.artist,
 						(fly) => openDetail({ kind: 'album', id: album.id, label: album.title }, 'artists', fly),
-						() => send({ type: 'playAlbum', albumId: album.id, title: album.title }),
+						(ev) => promptPlayAlbum(album, { anchor: ev && ev.currentTarget }),
 					),
 				);
 			}
@@ -6399,7 +6898,18 @@ function renderDetail() {
 		}
 		el('title').textContent = album.title;
 
-		const metaParts = [album.year, detailTracks ? `${detailTracks.length} 首歌曲` : album.trackCount ? `${album.trackCount} 首歌曲` : ''].filter(Boolean);
+		const desktopScopeEnabled = canSearchCatalog();
+		if (!desktopScopeEnabled) {
+			detailAlbumScope = 'library';
+		}
+		const activeScope = desktopScopeEnabled && detailAlbumScope === 'full' ? 'full' : 'library';
+		const cachedFull = desktopScopeEnabled ? fullAlbumTracksCache.get(String(album.id)) : null;
+		const fullTracks = cachedFull && Array.isArray(cachedFull.tracks) ? cachedFull.tracks : null;
+		const libCount = detailTracks ? detailTracks.length : Number(album.trackCount || 0);
+		const metaParts =
+			activeScope === 'full'
+				? [album.year, '完整专辑', fullTracks ? `${fullTracks.length} 首歌曲` : ''].filter(Boolean)
+				: [album.year, libCount ? `${libCount} 首歌曲` : ''].filter(Boolean);
 		const artistName = (album.artist || '').trim();
 		const targetArtist = (album.primaryArtist || artistName).trim();
 		const hasArtist = targetArtist && (library.artists || []).some((a) => a.name === targetArtist);
@@ -6412,24 +6922,90 @@ function renderDetail() {
 		const viewMode = effectiveAlbumView();
 		const caseStyle =
 			viewMode === 'shelf' ? 'cd' : viewMode === 'tape' ? 'tape' : viewMode === 'crystal' ? 'crystal-cd' : 'plain';
-		banner.appendChild(
-			hero(
-				album.artworkUrl,
-				album.title,
-				album.artist,
-				metaParts.join(' · '),
-				heroActions(
-					() => send({ type: 'playAlbum', albumId: album.id, title: album.title }),
-					() => send({ type: 'playAlbum', albumId: album.id, title: album.title, shuffled: true }),
-				),
-				hasArtist ? () => openDetail({ kind: 'artist', name: targetArtist, label: targetArtist }, detailFrom) : null,
-				{ caseStyle },
+		const playScopeOf = () => (canSearchCatalog() && detailAlbumScope === 'full' ? 'full' : 'library');
+		const albumHeroEl = hero(
+			album.artworkUrl,
+			album.title,
+			album.artist,
+			metaParts.join(' · '),
+			heroActions(
+				() =>
+					send({
+						type: 'playAlbum',
+						albumId: album.id,
+						title: album.title,
+						...(canSearchCatalog() ? { scope: playScopeOf() } : {}),
+					}),
+				() =>
+					send({
+						type: 'playAlbum',
+						albumId: album.id,
+						title: album.title,
+						shuffled: true,
+						...(canSearchCatalog() ? { scope: playScopeOf() } : {}),
+					}),
 			),
+			hasArtist ? () => openDetail({ kind: 'artist', name: targetArtist, label: targetArtist }, detailFrom) : null,
+			{ caseStyle },
 		);
+		if (desktopScopeEnabled) {
+			const actionsRow = albumHeroEl.querySelector('.hero-actions');
+			if (actionsRow) {
+				const primaryBtn = actionsRow.querySelector('.am-btn-primary');
+				if (primaryBtn) {
+					const labelText = activeScope === 'full' ? '播放完整专辑' : '播放资料库';
+					primaryBtn.title = labelText;
+					const span = primaryBtn.querySelector('span');
+					if (span) {
+						span.textContent = labelText;
+					}
+				}
+				const shuffleBtn = actionsRow.querySelector('.am-btn:not(.am-btn-primary)');
+				if (shuffleBtn) {
+					shuffleBtn.title = activeScope === 'full' ? '随机播放完整专辑' : '随机播放资料库';
+				}
+				const seg = document.createElement('div');
+				seg.className = 'album-scope-seg';
+				seg.setAttribute('role', 'group');
+				seg.setAttribute('aria-label', '专辑播放范围');
+				seg.innerHTML = `
+					<button class="album-scope-btn${activeScope === 'library' ? ' is-active' : ''}" type="button" data-scope="library" aria-pressed="${activeScope === 'library'}">${libCount > 0 ? `资料库 · ${libCount}` : '资料库'}</button>
+					<button class="album-scope-btn${activeScope === 'full' ? ' is-active' : ''}" type="button" data-scope="full" aria-pressed="${activeScope === 'full'}">${fullTracks ? `完整专辑 · ${fullTracks.length}` : '完整专辑'}</button>`;
+				seg.addEventListener('click', (ev) => {
+					const btn = ev.target && ev.target.closest ? ev.target.closest('[data-scope]') : null;
+					if (!btn || !canSearchCatalog()) {
+						return;
+					}
+					const nextScope = btn.dataset.scope === 'full' ? 'full' : 'library';
+					if (detailAlbumScope === nextScope) {
+						return;
+					}
+					detailAlbumScope = nextScope;
+					if (nextScope === 'full') {
+						requestFullAlbumTracks(album);
+					}
+					syncAlbumDetailScopeUi(album);
+				});
+				actionsRow.appendChild(seg);
+			}
+		}
+		banner.appendChild(albumHeroEl);
 		container.appendChild(banner);
 		const albumSlot = document.createElement('div');
 		albumSlot.id = 'detail-tracks-slot';
-		albumSlot.appendChild(detailTracks === null ? empty('正在读取曲目…') : trackList(detailTracks, album.title));
+		if (activeScope === 'full') {
+			const fullErr = fullAlbumTracksErrors.get(String(album.id)) || null;
+			if (fullErr) {
+				albumSlot.appendChild(renderFullAlbumError(album, fullErr));
+			} else if (fullTracks) {
+				albumSlot.appendChild(trackList(fullTracks, album.title));
+			} else {
+				albumSlot.appendChild(empty('正在从 Apple Music 加载完整专辑…'));
+				requestFullAlbumTracks(album);
+			}
+		} else {
+			albumSlot.appendChild(detailTracks === null ? empty('正在读取曲目…') : trackList(detailTracks, album.title));
+		}
 		container.appendChild(albumSlot);
 		content.replaceChildren(container);
 		const caseEl = container.querySelector('.hero-case');
@@ -6454,7 +7030,15 @@ function renderDetail() {
 					caseEl.classList.add('is-flying-prep');
 				}
 				const targetSleeve = container.querySelector('.hero-sleeve');
-				runFlyCoverTransition(fly, targetSleeve, '2px 7px 7px 2px', null, null, triggerOpenAlbum);
+				runFlyCoverTransition(
+					fly,
+					targetSleeve,
+					'2px 7px 7px 2px',
+					null,
+					null,
+					triggerOpenAlbum,
+					ALBUM_MOTION.shelfFlyMs,
+				);
 			} else {
 				requestAnimationFrame(() => requestAnimationFrame(triggerOpenAlbum));
 			}
@@ -7150,6 +7734,13 @@ function makeForYouCard(item) {
 	const playBtn = cardEl.querySelector('.fy-card-play');
 	playBtn.addEventListener('click', (event) => {
 		event.stopPropagation();
+		if (item.kind === 'album' && item.isLibrary && canSearchCatalog()) {
+			promptPlayAlbum(
+				{ id: String(item.id), title: item.title, artist: item.subtitle },
+				{ anchor: playBtn },
+			);
+			return;
+		}
 		send({
 			type: 'playCatalogCollection',
 			kind: item.kind,
@@ -7311,7 +7902,6 @@ function renderForYou() {
 	}
 	el('play-all').style.display = 'none';
 	el('shuffle-all').style.display = 'none';
-	el('album-view-toggle').hidden = true;
 	el('album-sort').hidden = true;
 	scroller().onscroll = null;
 
@@ -7476,7 +8066,6 @@ function render() {
 		el('title').textContent = '设置';
 		el('play-all').style.display = 'none';
 		el('shuffle-all').style.display = 'none';
-		el('album-view-toggle').hidden = true;
 		el('album-sort').hidden = true;
 		el('count').textContent = '';
 		scroller().onscroll = null;
@@ -7488,7 +8077,6 @@ function render() {
 	if (!library) {
 		el('play-all').style.display = 'none';
 		el('shuffle-all').style.display = 'none';
-		el('album-view-toggle').hidden = true;
 		el('album-sort').hidden = true;
 		content.replaceChildren(empty(auth && auth.authorized ? '正在读取资料库…' : '请先登录'));
 		el('count').textContent = '';
@@ -7512,14 +8100,9 @@ function render() {
 	el('title').textContent = titles[page] ?? '歌曲';
 	el('play-all').style.display = page === 'songs' ? '' : 'none';
 	el('shuffle-all').style.display = page === 'songs' ? '' : 'none';
-	el('album-view-toggle').hidden = page !== 'albums';
 	el('album-sort').hidden = page !== 'albums';
 	if (page === 'albums') {
 		el('album-sort').value = albumSort;
-		const activeView = effectiveAlbumView();
-		for (const btn of document.querySelectorAll('#album-view-toggle .seg-btn')) {
-			btn.classList.toggle('is-active', btn.dataset.view === activeView);
-		}
 	}
 	if (page === 'forYou' && !forYouData && !forYouLoading && !forYouError) {
 		forYouLoading = true;
@@ -7741,6 +8324,8 @@ function renderAlbums() {
 					viewMode === 'crystal' ? '50%' : viewMode === 'shelf' ? '2px' : '5px',
 					targetNode,
 					coverFlow.wrap,
+					null,
+					viewMode === 'shelf' ? ALBUM_MOTION.shelfFlyMs : ALBUM_MOTION.flyMs,
 				);
 			}
 		}
@@ -7754,7 +8339,7 @@ function renderAlbums() {
 			album.title,
 			album.artist,
 			(fly) => openDetail({ kind: 'album', id: album.id, label: album.title }, 'albums', fly),
-			() => send({ type: 'playAlbum', albumId: album.id, title: album.title }),
+			(ev) => promptPlayAlbum(album, { anchor: ev && ev.currentTarget }),
 		);
 		cardEl.dataset.albumId = album.id;
 		grid.appendChild(cardEl);
@@ -7851,7 +8436,7 @@ function card(artworkUrl, title, subtitle, onOpen, onPlay) {
 	});
 	wrapper.querySelector('.card-play').addEventListener('click', (event) => {
 		event.stopPropagation();
-		onPlay();
+		onPlay(event);
 	});
 	wrapper.querySelector('.card-more').addEventListener('click', (event) => {
 		event.stopPropagation();

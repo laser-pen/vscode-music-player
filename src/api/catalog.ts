@@ -27,6 +27,21 @@ export interface CatalogClientOptions {
 	localizer?: MetadataLocalizer;
 }
 
+export interface ResolveFullAlbumInput {
+	albumId?: string;
+	title: string;
+	artist?: string;
+	year?: string;
+	libraryTracks?: Track[];
+}
+
+export interface ResolvedFullAlbum {
+	catalogAlbumId: string;
+	title?: string;
+	artist?: string;
+	tracks: Track[];
+}
+
 interface Artwork {
 	url?: string;
 }
@@ -221,6 +236,94 @@ function mapCatalogPlaylist(r: Resource): CatalogPlaylist | undefined {
 
 function normText(value: string | undefined): string {
 	return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ').normalize('NFKC');
+}
+
+function stripAlbumEdition(value: string | undefined): string {
+	return normText(value)
+		.replace(/\s*[\[(][^\]()]*\b(deluxe|remaster(?:ed)?|expanded|special|bonus|anniversary|edition|version|explicit|clean|single|ep|live|acoustic|soundtrack|feat\.?|ft\.?)[^\]()]*[\])]\s*/gi, ' ')
+		.replace(/\s*-\s*(single|ep)\s*$/i, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function isVariousArtist(artist: string | undefined): boolean {
+	const n = normText(artist);
+	return !n || n === 'various artists' || n === 'various' || n === '群星' || n === 'va';
+}
+
+function scoreCatalogAlbumCandidate(
+	candidate: CatalogAlbum,
+	targetTitles: string[],
+	targetArtists: string[],
+	year?: string,
+	minTrackCount?: number,
+): number {
+	const candTitle = normText(candidate.title);
+	const candStripped = stripAlbumEdition(candidate.title);
+	const candArtist = normText(candidate.artist);
+	if (!candTitle) {
+		return -100;
+	}
+	let titleScore = 0;
+	for (const rawTarget of targetTitles) {
+		const target = normText(rawTarget);
+		if (!target) {
+			continue;
+		}
+		if (candTitle === target) {
+			titleScore = Math.max(titleScore, 12);
+			continue;
+		}
+		const targetStripped = stripAlbumEdition(target);
+		if (targetStripped && candStripped === targetStripped) {
+			titleScore = Math.max(titleScore, 9);
+			continue;
+		}
+		if (
+			(targetStripped && candStripped && (candStripped.includes(targetStripped) || targetStripped.includes(candStripped))) ||
+			candTitle.includes(target) ||
+			target.includes(candTitle)
+		) {
+			titleScore = Math.max(titleScore, 5);
+		}
+	}
+	if (titleScore === 0) {
+		return -10;
+	}
+
+	let artistScore = 0;
+	const concreteArtists = targetArtists.map(normText).filter((a) => !isVariousArtist(a));
+	if (concreteArtists.length === 0) {
+		artistScore = isVariousArtist(candArtist) ? 3 : 1;
+	} else if (candArtist) {
+		for (const targetArtist of concreteArtists) {
+			if (candArtist === targetArtist) {
+				artistScore = Math.max(artistScore, 7);
+			} else if (candArtist.includes(targetArtist) || targetArtist.includes(candArtist)) {
+				artistScore = Math.max(artistScore, 4);
+			}
+		}
+		if (artistScore === 0 && !isVariousArtist(candArtist)) {
+			artistScore = -4;
+		}
+	}
+
+	let bonus = 0;
+	if (year && candidate.year && candidate.year === year) {
+		bonus += 2;
+	}
+	if (minTrackCount && candidate.trackCount) {
+		if (candidate.trackCount >= minTrackCount) {
+			bonus += 2;
+		} else {
+			bonus -= 2;
+		}
+	}
+	const targetLooksLikeSingle = targetTitles.some((t) => /\s-\s*single$/i.test(t.trim()));
+	if (!targetLooksLikeSingle && /\s-\s*single$/i.test(candidate.title.trim())) {
+		bonus -= 4;
+	}
+	return titleScore + artistScore + bonus;
 }
 
 function chartOf(entry: ChartEntry | ChartEntry[] | undefined): ChartEntry | undefined {
@@ -510,41 +613,333 @@ export class AppleMusicCatalogClient {
 			: kind === 'album'
 				? `/v1/catalog/${this.storefront}/albums/${encodedId}/tracks?limit=100`
 				: `/v1/catalog/${this.storefront}/playlists/${encodedId}/tracks?limit=100`;
-		const tracks = await this.withOptionalUser(async (dev, user) => {
-			if (isLibraryId && !user) {
-				return [];
-			}
-			const out: Track[] = [];
-			let next: string | undefined = withLanguage(basePath, lang);
-			for (let pageIndex = 0; pageIndex < 2 && next; pageIndex += 1) {
-				const reqPath = pathOf(next);
-				const page: PagedResources | undefined = user
-					? await this.requestApiThenAmp<PagedResources>(reqPath, dev, user)
-					: await apiRequest<PagedResources>({
-							path: reqPath,
-							developer: dev,
-							method: 'GET',
-							host: 'api',
-						});
-				for (const row of page?.data ?? []) {
-					const track = mapCatalogSong(row);
-					if (track) {
-						out.push(track);
-					}
-					if (out.length >= 200) {
-						return out;
-					}
+		let rawTracks: Track[] = [];
+		try {
+			const tracks = await this.withOptionalUser(async (dev, user) => {
+				if (isLibraryId && !user) {
+					return [];
 				}
-				next = page?.next ? pathOf(page.next) : undefined;
+				const out: Track[] = [];
+				let next: string | undefined = withLanguage(basePath, lang);
+				for (let pageIndex = 0; pageIndex < 2 && next; pageIndex += 1) {
+					const reqPath = pathOf(next);
+					const page: PagedResources | undefined = user
+						? await this.requestApiThenAmp<PagedResources>(reqPath, dev, user)
+						: await apiRequest<PagedResources>({
+								path: reqPath,
+								developer: dev,
+								method: 'GET',
+								host: 'api',
+							});
+					for (const row of page?.data ?? []) {
+						const track = mapCatalogSong(row);
+						if (track) {
+							if (kind === 'album' && !isLibraryId && !track.albumCatalogId) {
+								track.albumCatalogId = catalogId;
+							}
+							out.push(track);
+						}
+						if (out.length >= 200) {
+							return out;
+						}
+					}
+					next = page?.next ? pathOf(page.next) : undefined;
+				}
+				return out;
+			});
+			rawTracks = tracks ?? [];
+		} catch (err) {
+			if (kind === 'album' && !isLibraryId && /^\d+$/.test(catalogId)) {
+				diagnostics.warn(
+					'catalog',
+					`catalog album tracks API failed for ${catalogId}, falling back to iTunes lookup: ${err instanceof Error ? err.message : String(err)}`,
+				);
+				rawTracks = await this.fetchItunesAlbumTracks(catalogId);
+			} else {
+				throw err;
 			}
-			return out;
-		});
-		const rawTracks = tracks ?? [];
+		}
 		const mode = normalizeMetadataLanguage(this.language());
 		if (mode === 'storefront' || rawTracks.length === 0) {
 			return rawTracks;
 		}
 		return (await this.localizer.localizeTracks(rawTracks, mode)).tracks;
+	}
+
+	private async fetchItunesAlbumTracks(collectionId: string): Promise<Track[]> {
+		const params = new URLSearchParams({
+			id: collectionId,
+			entity: 'song',
+			country: this.storefront || 'us',
+		});
+		try {
+			const res = await fetch(`https://itunes.apple.com/lookup?${params.toString()}`);
+			if (!res.ok) {
+				return [];
+			}
+			const body = (await res.json()) as {
+				results?: {
+					wrapperType?: string;
+					kind?: string;
+					trackId?: number;
+					trackName?: string;
+					artistName?: string;
+					collectionName?: string;
+					collectionId?: number;
+					trackTimeMillis?: number;
+					trackNumber?: number;
+					discNumber?: number;
+					artworkUrl100?: string;
+				}[];
+			};
+			const songs: { track: Track; sortKey: number }[] = [];
+			for (const item of body.results ?? []) {
+				if (item.wrapperType !== 'track' || item.trackId === undefined || !item.trackName) {
+					continue;
+				}
+				const catalogId = String(item.trackId);
+				const disc = item.discNumber ?? 1;
+				const trackNumber = item.trackNumber;
+				songs.push({
+					sortKey: disc * 10000 + (trackNumber ?? 9999),
+					track: {
+						id: `cat:${catalogId}`,
+						catalogId,
+						albumCatalogId: item.collectionId !== undefined ? String(item.collectionId) : collectionId,
+						title: item.trackName,
+						artist: item.artistName ?? '',
+						album: item.collectionName ?? '',
+						durationMs: item.trackTimeMillis ?? 0,
+						artworkUrl: normalizeArtwork(item.artworkUrl100),
+						trackNumber,
+					},
+				});
+			}
+			songs.sort((a, b) => a.sortKey - b.sortKey);
+			return songs.map((s) => s.track);
+		} catch {
+			return [];
+		}
+	}
+
+	private async searchCatalogAlbums(query: string, limit = 10): Promise<CatalogAlbum[]> {
+		const q = query.trim();
+		if (!q) {
+			return [];
+		}
+		const lang = this.language();
+		const hasLang = !!lang && lang !== 'storefront';
+		const basePath = `/v1/catalog/${this.storefront}/search?term=${encodeURIComponent(q)}&types=albums&limit=${limit}`;
+		const fetchAlbums = async (p: string) =>
+			this.withDev((dev) =>
+				apiRequest<{ results?: { albums?: { data?: Resource[] } } }>({
+					path: p,
+					developer: dev,
+					method: 'GET',
+					host: 'api',
+				}),
+			);
+		try {
+			let body = await fetchAlbums(withLanguage(basePath, lang));
+			let rows = body?.results?.albums?.data ?? [];
+			if (!rows.length && hasLang) {
+				body = await fetchAlbums(basePath);
+				rows = body?.results?.albums?.data ?? [];
+			}
+			return rows.map(mapCatalogAlbum).filter((a): a is CatalogAlbum => !!a);
+		} catch (err) {
+			diagnostics.warn(
+				'catalog',
+				`catalog album search failed, falling back to iTunes search: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			const params = new URLSearchParams({
+				term: q,
+				country: this.storefront || 'us',
+				entity: 'album',
+				limit: String(limit),
+			});
+			try {
+				const res = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+				if (!res.ok) {
+					return [];
+				}
+				const body = (await res.json()) as {
+					results?: {
+						collectionId?: number;
+						collectionName?: string;
+						artistName?: string;
+						artworkUrl100?: string;
+						releaseDate?: string;
+						trackCount?: number;
+					}[];
+				};
+				const out: CatalogAlbum[] = [];
+				for (const item of body.results ?? []) {
+					if (item.collectionId === undefined || !item.collectionName) {
+						continue;
+					}
+					out.push({
+						id: String(item.collectionId),
+						title: item.collectionName,
+						artist: item.artistName ?? '',
+						artworkUrl: normalizeArtwork(item.artworkUrl100),
+						year: item.releaseDate?.slice(0, 4),
+						trackCount: item.trackCount,
+					});
+				}
+				return out;
+			} catch {
+				return [];
+			}
+		}
+	}
+
+	async resolveFullAlbum(input: ResolveFullAlbumInput): Promise<ResolvedFullAlbum | undefined> {
+		const libraryTracks = input.libraryTracks ?? [];
+		const tryLoadAlbumId = async (
+			catalogAlbumId: string | undefined,
+			meta?: { title?: string; artist?: string },
+		): Promise<ResolvedFullAlbum | undefined> => {
+			if (!catalogAlbumId || catalogAlbumId.startsWith('l.')) {
+				return undefined;
+			}
+			try {
+				const tracks = await this.catalogTracksOf('album', catalogAlbumId);
+				if (tracks.length > 0) {
+					return {
+						catalogAlbumId,
+						title: meta?.title,
+						artist: meta?.artist,
+						tracks,
+					};
+				}
+			} catch (err) {
+				diagnostics.warn(
+					'catalog',
+					`failed loading full album ${catalogAlbumId}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+			return undefined;
+		};
+
+		// 1. Direct albumCatalogId already present on one of the library tracks.
+		const directAlbumCatalogId = libraryTracks.find(
+			(t) => t.albumCatalogId && !t.albumCatalogId.startsWith('l.'),
+		)?.albumCatalogId;
+		if (directAlbumCatalogId) {
+			const hit = await tryLoadAlbumId(directAlbumCatalogId);
+			if (hit) {
+				return hit;
+			}
+		}
+
+		// 2. Library album id (l.xxx) -> exact catalog album via Apple Music library relationship.
+		if (input.albumId && input.albumId.startsWith('l.')) {
+			try {
+				const relPath = `/v1/me/library/albums/${encodeURIComponent(input.albumId)}/catalog`;
+				const rel = await this.withOptionalUser(async (dev, user) => {
+					if (!user) {
+						return undefined;
+					}
+					return await this.requestApiThenAmp<PagedResources>(relPath, dev, user);
+				});
+				const first = rel?.data?.[0];
+				if (first?.id) {
+					const hit = await tryLoadAlbumId(String(first.id), {
+						title: first.attributes?.name,
+						artist: first.attributes?.artistName,
+					});
+					if (hit) {
+						return hit;
+					}
+				}
+			} catch (err) {
+				diagnostics.warn(
+					'catalog',
+					`library album catalog relationship failed for ${input.albumId}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+
+		// 3. Library song catalogId -> parent catalog album via ?include=albums.
+		const sampleSongCatalogId = libraryTracks.find((t) => t.catalogId)?.catalogId;
+		if (sampleSongCatalogId) {
+			try {
+				const songPath = `/v1/catalog/${this.storefront}/songs/${encodeURIComponent(sampleSongCatalogId)}?include=albums`;
+				const body = await this.withDev((dev) =>
+					apiRequest<PagedResources>({ path: songPath, developer: dev, method: 'GET', host: 'api' }),
+				);
+				const songRow = body?.data?.[0];
+				const resolvedAlbumId = songRow ? albumCatalogIdOf(songRow) : undefined;
+				if (resolvedAlbumId) {
+					const hit = await tryLoadAlbumId(resolvedAlbumId);
+					if (hit) {
+						return hit;
+					}
+				}
+			} catch (err) {
+				diagnostics.warn(
+					'catalog',
+					`catalog song album lookup failed for ${sampleSongCatalogId}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+
+		// 4. Catalog album search + scoring (covers macOS local Music.app library & fallback cases).
+		const nativeAlbum = libraryTracks.find((t) => t.nativeAlbum)?.nativeAlbum;
+		const nativeArtist = libraryTracks.find((t) => t.nativeArtist)?.nativeArtist;
+		const targetTitles = [...new Set([nativeAlbum, input.title, libraryTracks[0]?.album].filter((v): v is string => !!v?.trim()))];
+		const targetArtists = [...new Set([nativeArtist, input.artist, libraryTracks[0]?.primaryArtist, libraryTracks[0]?.artist].filter((v): v is string => !!v?.trim()))];
+		if (!targetTitles.length) {
+			return undefined;
+		}
+		const queries: string[] = [];
+		const pushQuery = (q: string) => {
+			const trimmed = q.trim();
+			if (trimmed && !queries.includes(trimmed)) {
+				queries.push(trimmed);
+			}
+		};
+		if (nativeAlbum) {
+			pushQuery(isVariousArtist(nativeArtist) ? nativeAlbum : `${nativeAlbum} ${nativeArtist ?? ''}`);
+		}
+		if (input.title) {
+			pushQuery(isVariousArtist(input.artist) ? input.title : `${input.title} ${input.artist ?? ''}`);
+			pushQuery(input.title);
+		}
+
+		let bestAlbum: CatalogAlbum | undefined;
+		let bestScore = -Infinity;
+		for (const q of queries.slice(0, 3)) {
+			const candidates = await this.searchCatalogAlbums(q, 10);
+			for (const candidate of candidates) {
+				const score = scoreCatalogAlbumCandidate(
+					candidate,
+					targetTitles,
+					targetArtists,
+					input.year,
+					libraryTracks.length || undefined,
+				);
+				if (score > bestScore) {
+					bestScore = score;
+					bestAlbum = candidate;
+				}
+			}
+			if (bestScore >= 16) {
+				break;
+			}
+		}
+
+		if (bestAlbum && bestScore >= 8) {
+			const hit = await tryLoadAlbumId(bestAlbum.id, {
+				title: bestAlbum.title,
+				artist: bestAlbum.artist,
+			});
+			if (hit) {
+				return hit;
+			}
+		}
+		return undefined;
 	}
 
 	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {

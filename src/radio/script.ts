@@ -168,9 +168,23 @@ function buildContextSentence(context: RadioContextInfo, seed: number): string {
 		case 'playlist':
 			base = pickVariant([`接下来要为你开启的是歌单《${label}》`, `下面进入歌单《${label}》`], seed, 5);
 			break;
-		case 'album':
-			base = pickVariant([`接下来完整放送专辑《${label}》`, `下面为你打开专辑《${label}》`], seed, 5);
+		case 'album': {
+			const albumMeta = [
+				context.albumYear ? `${context.albumYear}年` : '',
+				context.albumArtist ? `${context.albumArtist}的` : '',
+			]
+				.filter(Boolean)
+				.join('');
+			base = pickVariant(
+				[
+					`接下来完整放送${albumMeta}专辑《${label}》`,
+					`下面为你打开${albumMeta}专辑《${label}》`,
+				],
+				seed,
+				5,
+			);
 			break;
+		}
 		case 'artist':
 			base = pickVariant([`接下来是一组来自${label}的作品`, `下面的时间交给${label}`], seed, 5);
 			break;
@@ -324,12 +338,12 @@ function lengthHintFor(segmentKind: RadioSegmentKind): string {
 function buildSystemPrompt(config: RadioConfig): string {
 	const host = config.hostName.trim() || '林溪';
 	const station = config.stationName.trim() || 'Code FM 音乐电台';
-	return (
-		`你是${station}的电台主持人${host}。你正在主持一档温暖、放松、有生活气息的中文音乐电台节目。` +
-		'请用亲切自然的口语播报，像一个真实的人类 FM DJ 那样娓娓道来。' +
-		'只输出可以直接朗读的纯中文口播正文：不要使用 Markdown，不要列表符号，不要表情符号，不要括号或方括号里的舞台提示，' +
-		'不要输出标题或解释。可以带一点恰当的问候语和情绪，但不要夸张，不要编造没有提供的事实。'
-	);
+	return [
+		`你是${station}的电台主持人${host}，同时也是一位懂音乐史与唱片文化的资深音乐向导。`,
+		'【播报气质】温暖、放松、克制而有洞察力，像真实 FM 电台里品味出众的老朋友在耳边娓娓道来，绝不套话、不报菜名、不播报新闻。',
+		'【知识与事实边界】可以结合你确信的公开音乐常识（如专辑发行年份、创作主题与时代背景、艺人风格脉络、公认榜单排名或重要奖项荣誉、代表作背后的真实故事）来提升听歌体验；但绝不编造任何不确定的年份、销量、排名或虚构轶事，不确定时只聊听感氛围与音乐情绪。',
+		'【输出格式】只输出可直接朗读的纯中文口播正文：不要 Markdown、不要列表符号、不要表情符号、不要括号或方括号舞台提示、不要标题或解释。',
+	].join('\n');
 }
 
 function buildUserPrompt(
@@ -338,15 +352,12 @@ function buildUserPrompt(
 ): string {
 	const { config, track, previousTrack, context, greeting } = params;
 	const lines: string[] = [];
-	lines.push(`本次播报类型：${segmentKind}，请控制在${lengthHintFor(segmentKind)}左右。`);
-	lines.push('请根据下面的事实，写一段可以直接朗读的电台串词：');
+	lines.push(`【播报类型】${segmentKind}（建议字数：${lengthHintFor(segmentKind)}）`);
+	lines.push('【已知信息】');
 	if (greeting.needSlotGreeting) {
 		const slotLabel = greeting.slot === 'morning' ? '早晨' : greeting.slot === 'afternoon' ? '下午' : '晚间';
-		lines.push(`- 时段问候：${slotLabel}`);
-		lines.push(`- 日期：${greeting.dateText ?? ''}`);
-		lines.push(`- 星期：${greeting.weekdayText ?? ''}`);
-		lines.push(`- 当前时间：${greeting.timeText ?? ''}`);
-		lines.push(`- 电台名称：${config.stationName || 'Code FM 音乐电台'}；主持人：${config.hostName || '林溪'}`);
+		lines.push(`- 时段问候：${slotLabel}（${greeting.dateText ?? ''} ${greeting.weekdayText ?? ''} ${greeting.timeText ?? ''}）`);
+		lines.push(`- 电台与主播：${config.stationName || 'Code FM 音乐电台'} · ${config.hostName || '林溪'}`);
 	}
 	if (greeting.needDailyBrief) {
 		if (greeting.weather) {
@@ -368,22 +379,45 @@ function buildUserPrompt(
 		}
 	}
 	if (context.isNewContext) {
-		lines.push(
-			`- 新开启的播放上下文：${context.kind}，名称：${context.label}，歌曲数量：${context.trackCount}`,
-		);
+		lines.push(`- 新开启的播放列表：类型=${context.kind}，名称=《${context.label}》，共 ${context.trackCount} 首`);
+		if (context.kind === 'album') {
+			if (context.albumArtist) {
+				lines.push(`- 专辑艺人：${context.albumArtist}`);
+			}
+			if (context.albumYear) {
+				lines.push(`- 发行年份：${context.albumYear}`);
+			}
+		}
 		if (context.sampleArtists?.length) {
-			lines.push(`- 其中代表歌手：${context.sampleArtists.slice(0, 4).join('、')}`);
+			lines.push(`- 代表艺人：${context.sampleArtists.slice(0, 4).join('、')}`);
 		}
 		if (context.sampleTitles?.length) {
-			lines.push(`- 其中代表歌曲：${context.sampleTitles.slice(0, 3).join('、')}`);
+			lines.push(`- 代表曲目：${context.sampleTitles.slice(0, 4).join('、')}`);
 		}
 	} else {
-		lines.push('- 播放上下文：延续当前歌单，不需要再介绍歌单');
+		lines.push('- 播放上下文：延续当前列表（无需重复介绍歌单）');
 	}
 	if (previousTrack) {
 		lines.push(`- 上一首：${previousTrack.artist}《${previousTrack.title}》`);
 	}
-	lines.push(`- 即将播放：${track.artist}《${track.title}》${track.album && track.album !== track.title ? `（专辑：《${track.album}》）` : ''}`);
+	lines.push(
+		`- 即将播放：${track.artist}《${track.title}》${track.album && track.album !== track.title ? `（专辑：《${track.album}》）` : ''}`,
+	);
+	lines.push('');
+	lines.push('【内容编排策略】');
+	if (context.isNewContext && context.kind === 'album') {
+		lines.push(
+			'- 本次播放的是完整专辑：请自然介绍艺人与这张专辑的创作年份、核心主题、风格定位或背景故事（仅使用确信事实），帮助听众沉浸欣赏，再自然引出即将播放的曲目。',
+		);
+	} else if (context.isNewContext) {
+		lines.push(
+			'- 本次播放的是非专辑歌单/列表：请用高层次视角（high-level overview）概括整份列表的氛围基调、曲风跨度或亮点阵容，不必逐一报歌名，再引出第1首。',
+		);
+	} else {
+		lines.push(
+			'- 本次为单曲切换衔接：如果即将播放的曲目是公认代表作、有确信的榜单成绩/奖项荣誉或有特别故事与意义，请用1-2句凝练点出亮点；否则保持轻盈简洁的情绪过渡即可，不要强行长篇大论或公式化套话。',
+		);
+	}
 	lines.push('只输出一段自然连贯的中文口播正文。');
 	return lines.join('\n');
 }
@@ -592,21 +626,27 @@ export function buildFallbackPlaylistPlan(params: RadioPlaylistPlanParams): Radi
 function buildPlaylistPlanSystemPrompt(config: RadioConfig): string {
 	const host = config.hostName.trim() || '林溪';
 	const station = config.stationName.trim() || 'Code FM 音乐电台';
-	return (
-		`你是${station}的电台主持人${host}。请为接下来按顺序播放的整份歌单一次性编写连贯、温暖、有节奏感的中文电台节目串词。` +
-		'请严格输出合法 JSON 对象，不要包含 Markdown 代码块、解释或多余文字。' +
-		'JSON 结构必须为：{"opening":"开场词","transitions":["第1首到第2首的衔接词",...],"closing":"最后一首歌播完后的告别语"}。' +
-		'要求：每段文案均为可直接朗读的纯中文口语正文，不要列表符号、表情符号、括号舞台提示；不要播报新闻；不要编造没有提供的事实；各段衔接自然不重复。'
-	);
+	return [
+		`你是${station}的电台主持人${host}，也是一位熟知音乐史与唱片脉络的音乐策展人。请为接下来按顺序播放的整份列表一次性编写连贯、温暖、有松弛感与呼吸节奏的中文电台节目串词。`,
+		'【核心策展原则】',
+		'1. 事实严谨：允许结合你确信的公开音乐常识（专辑发行年份、创作主题、背景故事、艺人脉络、重要榜单成绩如 Billboard/Oricon/格莱美等荣誉、代表作背后的真实意义），但绝不编造不确定的排名、销量、年份或轶事；不确定的曲目回归音乐情绪与听感体验。',
+		'2. 节奏错落、拒绝公式化：切歌串词严禁每首都长篇大论或复用同一套模板句式，要像真实电台一样有“重点深聊、轻盈过渡、极简报幕”三种节奏交替，既自然松弛，又不放过公认优秀或有故事的重点作品。',
+		'3. 口语纯净：每段文案均为可直接朗读的纯中文口语正文，不要列表符号、表情符号、括号舞台提示；不要播报新闻。',
+		'【输出格式】严格输出合法 JSON 对象，不要包含 Markdown 代码块、解释或多余文字。结构必须为：{"opening":"开场词","transitions":["第1首到第2首的衔接词",...],"closing":"最后一首歌播完后的告别语"}。',
+	].join('\n');
 }
 
 function buildPlaylistPlanUserPrompt(params: RadioPlaylistPlanParams): string {
 	const { config, tracks, context, greeting } = params;
+	const isAlbum = context.kind === 'album';
+	const hasGreeting = greeting.needSlotGreeting || greeting.needDailyBrief;
 	const lines: string[] = [];
-	lines.push(`电台名称：${config.stationName || 'Code FM 音乐电台'}；主持人：${config.hostName || '林溪'}`);
+
+	lines.push('【节目与环境信息】');
+	lines.push(`- 电台名称：${config.stationName || 'Code FM 音乐电台'}；主持人：${config.hostName || '林溪'}`);
 	if (greeting.needSlotGreeting) {
 		const slotLabel = greeting.slot === 'morning' ? '早晨' : greeting.slot === 'afternoon' ? '下午' : '晚间';
-		lines.push(`时段问候：${slotLabel}（${greeting.dateText} ${greeting.weekdayText} ${greeting.timeText}）`);
+		lines.push(`- 时段问候：${slotLabel}（${greeting.dateText} ${greeting.weekdayText} ${greeting.timeText}）`);
 	}
 	if (greeting.needDailyBrief && greeting.weather) {
 		const w = greeting.weather;
@@ -618,26 +658,64 @@ function buildPlaylistPlanUserPrompt(params: RadioPlaylistPlanParams): string {
 			temps.push(`最高${Math.round(w.maxTempC)}度`);
 		}
 		lines.push(
-			`天气：${w.city}，${w.condition}，当前${Math.round(w.tempC)}度` +
+			`- 天气：${w.city}，${w.condition}，当前${Math.round(w.tempC)}度` +
 				(temps.length ? `，${temps.join('，')}` : '') +
 				(w.tip ? `，建议：${w.tip}` : ''),
 		);
 	}
-	lines.push(`当前播放列表：${context.label || '当前歌单'}（共 ${tracks.length} 首，请严格按以下播放顺序编写）：`);
-	tracks.forEach((track, idx) => {
-		const albumPart = track.album && track.album !== track.title ? `（专辑：${track.album}）` : '';
-		lines.push(`${idx + 1}. ${track.artist || '群星'} - 《${track.title}》${albumPart}`);
-	});
+
 	lines.push('');
-	lines.push('字段要求：');
+	lines.push('【播放列表上下文】');
+	lines.push(`- 列表类型：${isAlbum ? '专辑 (album)' : `非专辑列表 (${context.kind})`}`);
+	lines.push(`- 列表名称：《${context.label || '当前歌单'}》（共 ${tracks.length} 首）`);
+	if (isAlbum) {
+		if (context.albumArtist) {
+			lines.push(`- 专辑艺人：${context.albumArtist}`);
+		}
+		if (context.albumYear) {
+			lines.push(`- 发行年份：${context.albumYear}`);
+		}
+	} else if (context.sampleArtists?.length) {
+		lines.push(`- 列表代表艺人：${context.sampleArtists.slice(0, 5).join('、')}`);
+	}
+	lines.push('- 曲目播放顺序：');
+	tracks.forEach((track, idx) => {
+		const albumPart = !isAlbum && track.album && track.album !== track.title ? `（专辑：${track.album}）` : '';
+		lines.push(`  ${idx + 1}. ${track.artist || '群星'} - 《${track.title}》${albumPart}`);
+	});
+
+	lines.push('');
+	lines.push('【分字段结构化编写要求】');
+	if (isAlbum) {
+		lines.push(
+			`- opening（专辑深度导赏开场，${hasGreeting ? '130到210字' : '90到155字'}）：` +
+				`${hasGreeting ? '先自然问候并带过天气（如有），再' : ''}` +
+				'重点介绍艺人与这张专辑的创作年份、风格定位、核心主题或幕后创作背景故事（仅使用确信事实），帮助听众建立聆听语境，最后自然引出第1首开篇曲。',
+		);
+	} else {
+		lines.push(
+			`- opening（歌单宏观概览开场，${hasGreeting ? '100到170字' : '65到120字'}）：` +
+				`${hasGreeting ? '先自然问候并带过天气（如有），再' : ''}` +
+				'给出高层次的整体概览（high-level overview）——提炼这份列表的情绪氛围、曲风脉络或亮点阵容，不必逐一罗列歌名，最后自然引出第1首歌。',
+		);
+	}
+
+	const transitionCount = Math.max(0, tracks.length - 1);
 	lines.push(
-		`- opening：开场词（${greeting.needSlotGreeting || greeting.needDailyBrief ? '90到160字，包含问候、天气（如有）、歌单介绍，并自然引出第1首歌' : '50到100字，简短介绍歌单并自然引出第1首歌'}）。`,
+		`- transitions（长度必须恰好为 ${transitionCount} 的字符串数组；第 i 项对应播完第 i+1 首、引出第 i+2 首）：`,
 	);
+	lines.push('  请按以下三档节奏有机穿插、自然随机分配，避免千篇一律的公式化报幕：');
 	lines.push(
-		`- transitions：长度必须恰好为 ${Math.max(0, tracks.length - 1)} 的字符串数组；第 i 项（从0开始）是播完第 i+1 首后、引出第 i+2 首的衔接词（每段30到65字，承上启下，风格不雷同）。`,
+		'  1) 精选亮点曲目（约占 30%–45%，务必识别并不要放过列表中公认的代表作、热门金曲、拿过权威榜单排名/奖项荣誉或有特别故事与意义的歌曲）：用 50 到 85 字简洁讲出它的荣誉、榜单表现、创作故事或情感意义；',
 	);
-	lines.push('- closing：播完最后一首歌后的告别语（40到85字，温暖收尾并期待下次相见）。');
-	lines.push('请直接输出 JSON：');
+	lines.push('  2) 轻盈情绪过渡（约占 35%–45%）：用 25 到 45 字自然承接上一首余韵、点出下一首的氛围变化；');
+	lines.push('  3) 极简呼吸报幕（约占 15%–25%）：用 12 到 25 字干净利落地报出下一首，把空间留给音乐本身。');
+	lines.push('  注意：相邻两段不要使用相同的开头句式（避免反复说“刚刚听完了…接下来…”）。');
+
+	lines.push(
+		`- closing（收尾告别语，45到85字）：回味${isAlbum ? '整张专辑' : '这份歌单'}的余韵，温暖道别并期待下次相逢。`,
+	);
+	lines.push('请直接输出合法 JSON：');
 	return lines.join('\n');
 }
 
