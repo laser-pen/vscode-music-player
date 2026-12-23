@@ -74,43 +74,68 @@ return JSON.stringify({ running: true, playerState: ps, position: pos, volume: v
 `;
 
 const JXA_PLAY_TRACK = `
-const targetId = argv[0];
+const targetId = argv[0] || "";
 const fallbackTitle = argv[1] || "";
 const fallbackArtist = argv[2] || "";
+const nativeTitle = argv[3] || "";
+const nativeArtist = argv[4] || "";
 const app = Application("Music");
 const lib = app.libraryPlaylists[0];
 let track = null;
-if (targetId) {
+function findByIdIn(playlist) {
 	try {
-		const matches = lib.tracks.whose({ persistentID: targetId })();
+		const matches = playlist.tracks.whose({ persistentID: targetId })();
 		if (matches && matches.length > 0) {
-			track = matches[0];
+			return matches[0];
 		}
 	} catch (e) {}
+	return null;
 }
-if (!track && targetId) {
+function findByNameIn(playlist, name, artist) {
+	if (!name) { return null; }
 	try {
-		const pls = app.subscriptionPlaylists();
-		for (let i = 0; i < pls.length; i++) {
-			try {
-				const matches = pls[i].tracks.whose({ persistentID: targetId })();
-				if (matches && matches.length > 0) {
-					track = matches[0];
-					break;
+		const matches = artist
+			? playlist.tracks.whose({ name: name, artist: artist })()
+			: playlist.tracks.whose({ name: name })();
+		if (matches && matches.length > 0) {
+			return matches[0];
+		}
+	} catch (e) {}
+	return null;
+}
+if (targetId && !targetId.startsWith("cat:")) {
+	track = findByIdIn(lib);
+	if (!track) {
+		try {
+			const pls = app.playlists();
+			for (let i = 0; i < pls.length; i++) {
+				const cls = String(pls[i].class() || "");
+				if (cls !== "subscriptionPlaylist" && cls !== "userPlaylist") { continue; }
+				track = findByIdIn(pls[i]);
+				if (track) { break; }
+			}
+		} catch (e) {}
+	}
+}
+const titlePairs = [];
+if (nativeTitle) { titlePairs.push([nativeTitle, nativeArtist || fallbackArtist]); }
+if (fallbackTitle && fallbackTitle !== nativeTitle) { titlePairs.push([fallbackTitle, fallbackArtist]); }
+if (!track && titlePairs.length > 0) {
+	for (let p = 0; p < titlePairs.length && !track; p++) {
+		track = findByNameIn(lib, titlePairs[p][0], titlePairs[p][1]);
+	}
+	if (!track) {
+		try {
+			const pls = app.playlists();
+			for (let i = 0; i < pls.length && !track; i++) {
+				const cls = String(pls[i].class() || "");
+				if (cls !== "subscriptionPlaylist" && cls !== "userPlaylist") { continue; }
+				for (let p = 0; p < titlePairs.length && !track; p++) {
+					track = findByNameIn(pls[i], titlePairs[p][0], titlePairs[p][1]);
 				}
-			} catch (e) {}
-		}
-	} catch (e) {}
-}
-if (!track && fallbackTitle) {
-	try {
-		const matches = fallbackArtist
-			? lib.tracks.whose({ name: fallbackTitle, artist: fallbackArtist })()
-			: lib.tracks.whose({ name: fallbackTitle })();
-		if (matches && matches.length > 0) {
-			track = matches[0];
-		}
-	} catch (e) {}
+			}
+		} catch (e) {}
+	}
 }
 if (!track) {
 	return JSON.stringify({ ok: false, error: "track-not-found" });
@@ -122,18 +147,35 @@ return JSON.stringify({ ok: true, id: String(track.persistentID()) });
 const JXA_OPEN_CATALOG_SONG = `
 const url = argv[0] || "";
 const app = Application("Music");
+let beforeId = "";
+try {
+	if (String(app.playerState() || "") !== "stopped") {
+		beforeId = String(app.currentTrack.persistentID() || "");
+	}
+} catch (e) {}
 try {
 	app.openLocation(url);
 } catch (e) {
 	return JSON.stringify({ ok: false, error: String(e) });
 }
-try { delay(0.45); } catch (e) {}
+let switched = false;
 let ps = "";
-try { ps = String(app.playerState() || ""); } catch (e) {}
-if (ps !== "playing") {
+let afterId = beforeId;
+for (let attempt = 0; attempt < 8; attempt++) {
+	try { delay(0.25); } catch (e) {}
+	try { ps = String(app.playerState() || ""); } catch (e) { ps = ""; }
+	try {
+		afterId = ps !== "stopped" ? String(app.currentTrack.persistentID() || "") : "";
+	} catch (e) { afterId = ""; }
+	if (afterId && afterId !== beforeId) {
+		switched = true;
+		break;
+	}
+}
+if (switched && ps !== "playing") {
 	try { app.play(); } catch (e) {}
 }
-return JSON.stringify({ ok: true, playerState: ps });
+return JSON.stringify({ ok: switched, openedPageOnly: !switched, playerState: ps, id: afterId });
 `;
 
 const JXA_CHECK_AUTH = `
@@ -603,7 +645,7 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		this.previousTrackId = this.activeTrackId;
 		this.currentIndex = index;
 		this.activeTrackId = track.id;
-		this.activeTrackTitle = track.title;
+		this.activeTrackTitle = track.nativeTitle || track.title;
 		this.lastCommandAt = Date.now();
 		this.completionInFlightUntil = 0;
 		this.userPaused = false;
@@ -611,12 +653,24 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		const res = this.nativeBridge
 			? await this.nativeBridge.call<{ ok: boolean; id?: string; error?: string }>(
 					'playTrack',
-					{ trackId: track.id, title: track.title, artist: track.artist },
+					{
+						trackId: track.id,
+						title: track.title,
+						artist: track.artist,
+						nativeTitle: track.nativeTitle || '',
+						nativeArtist: track.nativeArtist || '',
+					},
 					12_000,
 				)
 			: await runJxaJson<{ ok: boolean; id?: string; error?: string }>(
 					JXA_PLAY_TRACK,
-					[track.id, track.title, track.artist],
+					[
+						track.id,
+						track.title,
+						track.artist,
+						track.nativeTitle || '',
+						track.nativeArtist || '',
+					],
 					12_000,
 				);
 		if (seq !== this.navSeq) {
@@ -625,10 +679,18 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		let openedInCatalog = false;
 		if (!res?.ok) {
 			if (!track.catalogId) {
+				diagnostics.error(
+					'macos-music',
+					`playTrack failed (not in library/playlists, no catalogId): title="${track.title}" id=${track.id}`,
+				);
 				throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
 			}
 			const url = `music://music.apple.com/${this.storefront}/song/${track.catalogId}`;
-			const opened = await runJxaJson<{ ok?: boolean; error?: string }>(
+			diagnostics.info(
+				'macos-music',
+				`track not in local Music.app library, opening catalog URL: title="${track.title}" catalogId=${track.catalogId}`,
+			);
+			const opened = await runJxaJson<{ ok?: boolean; openedPageOnly?: boolean; id?: string; error?: string }>(
 				JXA_OPEN_CATALOG_SONG,
 				[url],
 				12_000,
@@ -637,7 +699,13 @@ export class MacMusicAppBackend implements PlaybackBackend {
 				return;
 			}
 			if (!opened?.ok) {
-				throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
+				diagnostics.error(
+					'macos-music',
+					`catalog URL did not start playback in Music.app (openedPageOnly=${Boolean(opened?.openedPageOnly)}): title="${track.title}" catalogId=${track.catalogId}`,
+				);
+				throw new Error(
+					`「${track.title}」尚未同步到 macOS「音乐」资料库，已在「音乐」App 打开页面；可直接添加到资料库或在设置中切换网页引擎 (Browser CDP) 播放未入库曲目`,
+				);
 			}
 			openedInCatalog = true;
 		}

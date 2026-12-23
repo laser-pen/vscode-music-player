@@ -27,14 +27,29 @@ import type { Lyrics } from './lyrics/lrc';
 import { LyricsService } from './lyrics/service';
 import type { AuthState, BackendMode, PlaybackBackend } from './play/backend';
 import { createMusicRuntime, listBackendOptions, type MusicRuntime } from './play/runtime';
+import { isValidTtsProvider } from './radio/tts-providers';
 import { RadioController } from './radio/controller';
 import { probeRadioService, type RadioProbeRequest } from './radio/probe';
+import {
+	inferLlmProviderName,
+	inferTtsProviderName,
+	mergeLlmProvidersPatch,
+	mergeTtsProvidersPatch,
+	normalizeLlmProviders,
+	normalizeTtsProviders,
+	testLlmConnection,
+	type RadioLlmProviderPatch,
+	type RadioLlmTestRequest,
+	type RadioTtsProviderPatch,
+} from './radio/script';
 import {
 	DEFAULT_RADIO_CONFIG,
 	type RadioConfig,
 	type RadioContextInfo,
+	type RadioLlmProvider,
 	type RadioStatus,
 	type RadioTtsProvider,
+	type RadioTtsProviderProfile,
 } from './radio/types';
 import {
 	readJsonFile,
@@ -83,7 +98,7 @@ interface SavedViewState {
 	scrollTop?: number;
 	cfPos?: number;
 	albumSort?: 'title' | 'artist' | 'year';
-	albumView?: 'grid' | 'coverflow' | 'shelf' | 'tape' | null;
+	albumView?: 'grid' | 'coverflow' | 'shelf' | 'tape' | 'crystal' | null;
 	nowStyle?: 'cover' | 'cd' | null;
 	navCollapsed?: boolean;
 	nowVisible?: boolean;
@@ -117,6 +132,8 @@ const LIBRARY_TTL_MS = 24 * 60 * 60 * 1000;
 const FOR_YOU_TTL_MS = 10 * 60_000;
 let needsRefreshOnOpen = false;
 let authWatcher: ReturnType<typeof setInterval> | undefined;
+let cloudAuthWatcher: ReturnType<typeof setInterval> | undefined;
+let cloudAccountConnected = false;
 let resumePromise: Promise<void> | undefined;
 let sharedCacheDir = '';
 let session: SharedSession = {};
@@ -274,16 +291,28 @@ function readRadioConfig(): RadioConfig {
 				? 'serial'
 				: DEFAULT_RADIO_CONFIG.transitionStyle;
 	const rawProvider = config.get<string>('radio.ttsProvider');
-	const ttsProvider: RadioTtsProvider =
-		rawProvider === 'edge' ||
-		rawProvider === 'azure' ||
-		rawProvider === 'google' ||
-		rawProvider === 'dashscope' ||
-		rawProvider === 'openai' ||
-		rawProvider === 'system'
-			? rawProvider
-			: (DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge');
+	const ttsProvider: RadioTtsProvider = isValidTtsProvider(rawProvider)
+		? rawProvider
+		: (DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge');
 	const feeds = config.get<string[]>('radio.newsFeeds');
+	const llmProviders = normalizeLlmProviders(config.get<unknown>('radio.llmProviders'));
+	const storedActiveId = readString('activeLlmProviderId', '');
+	const activeProvider: RadioLlmProvider | undefined =
+		llmProviders.find((item) => item.id === storedActiveId) ?? llmProviders[0];
+	const legacyBaseUrl = readString('llmBaseUrl', DEFAULT_RADIO_CONFIG.llmBaseUrl);
+	const legacyApiKey = readString('llmApiKey', DEFAULT_RADIO_CONFIG.llmApiKey);
+	const legacyModel = readString('llmModel', DEFAULT_RADIO_CONFIG.llmModel);
+
+	const ttsProviders = normalizeTtsProviders(config.get<unknown>('radio.ttsProviders'));
+	const storedActiveTtsId = readString('activeTtsProviderId', '');
+	const activeTtsProvider: RadioTtsProviderProfile | undefined =
+		ttsProviders.find((item) => item.id === storedActiveTtsId) ?? ttsProviders[0];
+	const legacyTtsRegion = readString('ttsRegion', DEFAULT_RADIO_CONFIG.ttsRegion ?? 'eastasia');
+	const legacyTtsStyle = readString('ttsStyle', DEFAULT_RADIO_CONFIG.ttsStyle ?? '');
+	const legacyTtsBaseUrl = readString('ttsBaseUrl', DEFAULT_RADIO_CONFIG.ttsBaseUrl);
+	const legacyTtsApiKey = readString('ttsApiKey', DEFAULT_RADIO_CONFIG.ttsApiKey);
+	const legacyTtsModel = readString('ttsModel', DEFAULT_RADIO_CONFIG.ttsModel);
+	const legacyTtsVoice = readString('ttsVoice', DEFAULT_RADIO_CONFIG.ttsVoice);
 	return {
 		enabled: readBoolean('enabled', DEFAULT_RADIO_CONFIG.enabled),
 		transitionStyle,
@@ -295,16 +324,20 @@ function readRadioConfig(): RadioConfig {
 			Array.isArray(feeds) && feeds.length
 				? feeds.filter((feed): feed is string => typeof feed === 'string' && !!feed.trim())
 				: DEFAULT_RADIO_CONFIG.newsFeeds,
-		llmBaseUrl: readString('llmBaseUrl', DEFAULT_RADIO_CONFIG.llmBaseUrl),
-		llmApiKey: readString('llmApiKey', DEFAULT_RADIO_CONFIG.llmApiKey),
-		llmModel: readString('llmModel', DEFAULT_RADIO_CONFIG.llmModel),
-		ttsProvider,
-		ttsRegion: readString('ttsRegion', DEFAULT_RADIO_CONFIG.ttsRegion ?? 'eastasia'),
-		ttsStyle: readString('ttsStyle', DEFAULT_RADIO_CONFIG.ttsStyle ?? ''),
-		ttsBaseUrl: readString('ttsBaseUrl', DEFAULT_RADIO_CONFIG.ttsBaseUrl),
-		ttsApiKey: readString('ttsApiKey', DEFAULT_RADIO_CONFIG.ttsApiKey),
-		ttsModel: readString('ttsModel', DEFAULT_RADIO_CONFIG.ttsModel),
-		ttsVoice: readString('ttsVoice', DEFAULT_RADIO_CONFIG.ttsVoice),
+		llmBaseUrl: activeProvider ? activeProvider.baseUrl : legacyBaseUrl,
+		llmApiKey: activeProvider ? activeProvider.apiKey : legacyApiKey,
+		llmModel: activeProvider ? activeProvider.model || DEFAULT_RADIO_CONFIG.llmModel : legacyModel,
+		llmProviders,
+		activeLlmProviderId: activeProvider ? activeProvider.id : '',
+		ttsProvider: activeTtsProvider ? activeTtsProvider.provider : ttsProvider,
+		ttsRegion: activeTtsProvider ? activeTtsProvider.region || 'eastasia' : legacyTtsRegion,
+		ttsStyle: activeTtsProvider ? activeTtsProvider.style : legacyTtsStyle,
+		ttsBaseUrl: activeTtsProvider ? activeTtsProvider.baseUrl : legacyTtsBaseUrl,
+		ttsApiKey: activeTtsProvider ? activeTtsProvider.apiKey : legacyTtsApiKey,
+		ttsModel: activeTtsProvider ? activeTtsProvider.model || DEFAULT_RADIO_CONFIG.ttsModel : legacyTtsModel,
+		ttsVoice: activeTtsProvider ? activeTtsProvider.voice : legacyTtsVoice,
+		ttsProviders,
+		activeTtsProviderId: activeTtsProvider ? activeTtsProvider.id : '',
 		ttsSpeed: readNumber('ttsSpeed', DEFAULT_RADIO_CONFIG.ttsSpeed),
 		voiceVolume: readNumber('voiceVolume', DEFAULT_RADIO_CONFIG.voiceVolume),
 	};
@@ -312,6 +345,65 @@ function readRadioConfig(): RadioConfig {
 
 function radioSettingsSnapshot(): SettingsSnapshot['radio'] {
 	const cfg = readRadioConfig();
+	const rawProviders = cfg.llmProviders ?? [];
+	const llmProviders =
+		rawProviders.length > 0
+			? rawProviders.map((item) => ({
+					id: item.id,
+					name: item.name,
+					baseUrl: item.baseUrl,
+					model: item.model,
+					hasApiKey: !!item.apiKey,
+				}))
+			: cfg.llmBaseUrl || cfg.llmApiKey
+				? [
+						{
+							id: 'default',
+							name: inferLlmProviderName(cfg.llmBaseUrl),
+							baseUrl: cfg.llmBaseUrl,
+							model: cfg.llmModel,
+							hasApiKey: !!cfg.llmApiKey,
+						},
+					]
+				: [];
+	const activeLlmProviderId =
+		rawProviders.length > 0
+			? cfg.activeLlmProviderId || rawProviders[0].id
+			: llmProviders.length > 0
+				? 'default'
+				: '';
+	const rawTtsProviders = cfg.ttsProviders ?? [];
+	const resolvedTtsKind = cfg.ttsProvider ?? DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge';
+	const ttsProviders =
+		rawTtsProviders.length > 0
+			? rawTtsProviders.map((item) => ({
+					id: item.id,
+					name: item.name,
+					provider: item.provider,
+					baseUrl: item.baseUrl,
+					region: item.region,
+					model: item.model,
+					voice: item.voice,
+					style: item.style,
+					hasApiKey: !!item.apiKey,
+				}))
+			: [
+					{
+						id: 'default-tts',
+						name: inferTtsProviderName(resolvedTtsKind, cfg.ttsBaseUrl),
+						provider: resolvedTtsKind,
+						baseUrl: cfg.ttsBaseUrl,
+						region: cfg.ttsRegion ?? 'eastasia',
+						model: cfg.ttsModel,
+						voice: cfg.ttsVoice,
+						style: cfg.ttsStyle ?? '',
+						hasApiKey: !!cfg.ttsApiKey,
+					},
+				];
+	const activeTtsProviderId =
+		rawTtsProviders.length > 0
+			? cfg.activeTtsProviderId || rawTtsProviders[0].id
+			: 'default-tts';
 	return {
 		enabled: cfg.enabled,
 		transitionStyle: cfg.transitionStyle,
@@ -322,12 +414,16 @@ function radioSettingsSnapshot(): SettingsSnapshot['radio'] {
 		llmBaseUrl: cfg.llmBaseUrl,
 		llmModel: cfg.llmModel,
 		hasLlmApiKey: !!cfg.llmApiKey,
-		ttsProvider: cfg.ttsProvider ?? DEFAULT_RADIO_CONFIG.ttsProvider ?? 'edge',
+		llmProviders,
+		activeLlmProviderId,
+		ttsProvider: resolvedTtsKind,
 		ttsRegion: cfg.ttsRegion ?? DEFAULT_RADIO_CONFIG.ttsRegion ?? 'eastasia',
 		ttsStyle: cfg.ttsStyle ?? DEFAULT_RADIO_CONFIG.ttsStyle ?? '',
 		ttsBaseUrl: cfg.ttsBaseUrl,
 		ttsModel: cfg.ttsModel,
 		ttsVoice: cfg.ttsVoice,
+		ttsProviders,
+		activeTtsProviderId,
 		ttsSpeed: cfg.ttsSpeed,
 		voiceVolume: cfg.voiceVolume,
 		hasTtsApiKey: !!cfg.ttsApiKey,
@@ -386,6 +482,8 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 		pendingLibraryRefreshTimer = undefined;
 	}
 	forYouCache = undefined;
+	stopCloudAuthWatcher();
+	cloudAccountConnected = false;
 	unsubBackendPush?.();
 	unsubBackendPush = undefined;
 	unsubQueueSync?.();
@@ -459,6 +557,17 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	source = nextRuntime.libraryProvider;
 	tokens = nextRuntime.tokens;
 	session = readJsonFile<SharedSession>(sessionFile()) ?? {};
+	if (nextRuntime.cloudAuth) {
+		void nextRuntime.cloudAuth
+			.isConnected()
+			.then((connected) => {
+				if (runtime === nextRuntime && cloudAccountConnected !== connected) {
+					cloudAccountConnected = connected;
+					void pushAuth();
+				}
+			})
+			.catch(() => undefined);
+	}
 
 	diagnostics.info('runtime', `initialized backend=${nextRuntime.id} (configured=${mode})`);
 
@@ -475,6 +584,11 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 
 	unsubQueueSync = backend.onQueueSync?.((clientTracks, currentIndex, meta) => {
 		if (runtime !== nextRuntime) {
+			return;
+		}
+		if (radioController?.isTransitioning()) {
+			// Never let a stale Windows daemon queue broadcast overwrite a newly selected playlist
+			// while AI Radio is speaking its intro before startMusic() updates the daemon queue.
 			return;
 		}
 		if (meta?.origin === 'extension') {
@@ -666,6 +780,9 @@ export function activate(context: vscode.ExtensionContext): void {
 			await advanceToTrackIndex(nextIdx, previousTrack);
 		},
 	});
+	if (readRadioConfig().enabled) {
+		radioController.warmUp();
+	}
 	diagnostics.info(
 		'cache',
 		`shared dir ${sharedCacheDir}; lyrics ${cache.lyrics.size}, tracks ${cache.tracks.size}, covers ${cache.covers.size}`,
@@ -752,6 +869,15 @@ export function activate(context: vscode.ExtensionContext): void {
 				.update('radio.enabled', nextEnabled, vscode.ConfigurationTarget.Global);
 			if (!nextEnabled) {
 				await radioController?.cancelCurrent(true);
+				radioController?.invalidatePrefetch();
+			} else {
+				radioController?.warmUp({
+					queueItems: queue.items,
+					queueIndex: queue.currentIndex,
+					repeatMode: queue.repeatMode,
+					contextLabel: currentContextMeta?.label,
+					currentTrack: queue.current,
+				});
 			}
 			void vscode.window.showInformationMessage(nextEnabled ? 'AI 电台模式已开启' : 'AI 电台模式已关闭');
 			await pushAuth();
@@ -800,6 +926,7 @@ function reviveLibrary(
 
 export function deactivate(): void {
 	stopAuthWatcher();
+	stopCloudAuthWatcher();
 	stopMarquee();
 	stopPlayingWatchdog();
 	if (pendingSkipTimer) {
@@ -998,6 +1125,133 @@ function stopAuthWatcher(): void {
 	}
 }
 
+function stopCloudAuthWatcher(): void {
+	if (cloudAuthWatcher) {
+		clearInterval(cloudAuthWatcher);
+		cloudAuthWatcher = undefined;
+	}
+}
+
+async function connectCloudAccount(): Promise<void> {
+	const cloudAuth = runtime?.cloudAuth;
+	if (!cloudAuth) {
+		return;
+	}
+	if (cloudAuthWatcher) {
+		void pushAuth();
+		return;
+	}
+	try {
+		void panel?.webview.postMessage({
+			type: 'cloudAccountResult',
+			connected: cloudAccountConnected,
+			message: '正在打开 Apple Music 登录窗口…',
+		});
+		await cloudAuth.signIn();
+		watchCloudAuth();
+		void pushAuth();
+	} catch (e) {
+		stopCloudAuthWatcher();
+		void pushAuth();
+		void panel?.webview.postMessage({
+			type: 'cloudAccountResult',
+			connected: cloudAccountConnected,
+			error: true,
+			message: `无法打开 Apple Music 登录窗口：${errorMessage(e)}`,
+		});
+		report(e);
+	}
+}
+
+function watchCloudAuth(): void {
+	if (cloudAuthWatcher || !runtime?.cloudAuth) {
+		return;
+	}
+	const activeRuntime = runtime;
+	const startedAt = Date.now();
+	const deadline = startedAt + 5 * 60_000;
+	let inFlight = false;
+	cloudAuthWatcher = setInterval(() => {
+		if (inFlight) {
+			return;
+		}
+		inFlight = true;
+		void (async () => {
+			try {
+				if (runtime !== activeRuntime || !activeRuntime.cloudAuth) {
+					stopCloudAuthWatcher();
+					return;
+				}
+				const state = await activeRuntime.cloudAuth.pollAuth();
+				if (state.authorized) {
+					stopCloudAuthWatcher();
+					cloudAccountConnected = true;
+					forYouCache = undefined;
+					saveSession({
+						storefront: state.storefront ?? session.storefront,
+						avatarUrl: state.avatarUrl ?? session.avatarUrl,
+					});
+					await activeRuntime.cloudAuth.closeWindow();
+					await pushAuth();
+					void panel?.webview.postMessage({
+						type: 'cloudAccountResult',
+						connected: true,
+						message: '已绑定 Apple Music 账号，正在同步专属推荐…',
+					});
+					if (backend?.capabilities.supportsForYou && source?.loadForYou) {
+						try {
+							const data = await source.loadForYou(library);
+							forYouCache = { data, fetchedAt: Date.now() };
+							void panel?.webview.postMessage({ type: 'forYouData', data });
+						} catch (err) {
+							diagnostics.warn('catalog', `For You refresh after cloud sign-in failed: ${errorMessage(err)}`);
+						}
+					}
+					return;
+				}
+				if (!state.running && Date.now() - startedAt > 12_000) {
+					stopCloudAuthWatcher();
+					await pushAuth();
+					void panel?.webview.postMessage({
+						type: 'cloudAccountResult',
+						connected: cloudAccountConnected,
+						message: '登录窗口已关闭，未完成绑定',
+					});
+					return;
+				}
+				if (Date.now() > deadline) {
+					stopCloudAuthWatcher();
+					await activeRuntime.cloudAuth.closeWindow();
+					await pushAuth();
+					void panel?.webview.postMessage({
+						type: 'cloudAccountResult',
+						connected: cloudAccountConnected,
+						error: true,
+						message: '等待登录超时，请重试',
+					});
+				}
+			} finally {
+				inFlight = false;
+			}
+		})();
+	}, 1500);
+}
+
+async function disconnectCloudAccount(): Promise<void> {
+	stopCloudAuthWatcher();
+	if (runtime?.cloudAuth) {
+		await runtime.cloudAuth.signOut().catch(() => undefined);
+	}
+	cloudAccountConnected = false;
+	forYouCache = undefined;
+	await pushAuth();
+	void panel?.webview.postMessage({
+		type: 'cloudAccountResult',
+		connected: false,
+		message: '已解绑 Apple Music 网页账号',
+	});
+}
+
 async function refreshLibrary(): Promise<Library | undefined> {
 	if (!source) {
 		return undefined;
@@ -1035,6 +1289,9 @@ function scheduleLibraryRefresh(delayMs = 3500): void {
 }
 
 async function pushAuth(): Promise<void> {
+	if (runtime?.cloudAuth) {
+		cloudAccountConnected = await runtime.cloudAuth.isConnected().catch(() => cloudAccountConnected);
+	}
 	const live: AuthState = (await backend?.authState()) ?? { authorized: false, running: false };
 	if (live.running && live.authorized) {
 		backendAuthOk = true;
@@ -1070,8 +1327,10 @@ async function pushAuth(): Promise<void> {
 function settingsSnapshot(): SettingsSnapshot {
 	const config = vscode.workspace.getConfiguration('music');
 	const rawAlbumView = config.get<string>('albumView', 'grid');
-	const albumView: 'grid' | 'coverflow' | 'shelf' | 'tape' =
-		rawAlbumView === 'coverflow' || rawAlbumView === 'shelf' || rawAlbumView === 'tape' ? rawAlbumView : 'grid';
+	const albumView: 'grid' | 'coverflow' | 'shelf' | 'tape' | 'crystal' =
+		rawAlbumView === 'coverflow' || rawAlbumView === 'shelf' || rawAlbumView === 'tape' || rawAlbumView === 'crystal'
+			? rawAlbumView
+			: 'grid';
 	const rawNowStyle = config.get<string>('nowPlayingStyle', 'cover');
 	const nowPlayingStyle: 'cover' | 'cd' | 'tape' =
 		rawNowStyle === 'cd' || rawNowStyle === 'tape' ? rawNowStyle : 'cover';
@@ -1090,6 +1349,11 @@ function settingsSnapshot(): SettingsSnapshot {
 			libraryManage: !!backend?.capabilities.supportsLibraryManage,
 			catalogSearch: !!backend?.capabilities.supportsCatalogSearch,
 			forYou: !!backend?.capabilities.supportsForYou,
+		},
+		cloudAccount: {
+			supported: !!runtime?.cloudAuth,
+			connected: !!runtime?.cloudAuth && cloudAccountConnected,
+			connecting: !!runtime?.cloudAuth && !!cloudAuthWatcher,
 		},
 		backendOptions: [
 			{
@@ -1135,7 +1399,7 @@ interface SettingsSnapshot {
 	storefront: string;
 	metadataLanguage: string;
 	showStatusBar: boolean;
-	albumView: 'grid' | 'coverflow' | 'shelf' | 'tape';
+	albumView: 'grid' | 'coverflow' | 'shelf' | 'tape' | 'crystal';
 	nowPlayingStyle: 'cover' | 'cd' | 'tape';
 	debugPort: number;
 	origin: string;
@@ -1145,6 +1409,11 @@ interface SettingsSnapshot {
 		libraryManage: boolean;
 		catalogSearch: boolean;
 		forYou: boolean;
+	};
+	cloudAccount?: {
+		supported: boolean;
+		connected: boolean;
+		connecting: boolean;
 	};
 	backendOptions: { value: BackendMode; label: string; available?: boolean }[];
 	radio: {
@@ -1157,12 +1426,32 @@ interface SettingsSnapshot {
 		llmBaseUrl: string;
 		llmModel: string;
 		hasLlmApiKey: boolean;
+		llmProviders: {
+			id: string;
+			name: string;
+			baseUrl: string;
+			model: string;
+			hasApiKey: boolean;
+		}[];
+		activeLlmProviderId: string;
 		ttsProvider: RadioTtsProvider;
 		ttsRegion: string;
 		ttsStyle: string;
 		ttsBaseUrl: string;
 		ttsModel: string;
 		ttsVoice: string;
+		ttsProviders: {
+			id: string;
+			name: string;
+			provider: RadioTtsProvider;
+			baseUrl: string;
+			region: string;
+			model: string;
+			voice: string;
+			style: string;
+			hasApiKey: boolean;
+		}[];
+		activeTtsProviderId: string;
 		ttsSpeed: number;
 		voiceVolume: number;
 		hasTtsApiKey: boolean;
@@ -1235,12 +1524,26 @@ function preferLibraryTrack(track: Track): Track {
 	const catalogId = track.catalogId ?? (track.id.startsWith('cat:') ? track.id.slice(4) : undefined);
 	let match = catalogId ? songs.find((s) => s.catalogId === catalogId) : undefined;
 	if (!match) {
-		const title = normalizeMatchText(track.title);
-		const artist = normalizeMatchText(track.artist);
-		if (title) {
-			match = songs.find(
-				(s) => normalizeMatchText(s.title) === title && normalizeMatchText(s.artist) === artist,
-			);
+		const titles = [normalizeMatchText(track.nativeTitle), normalizeMatchText(track.title)].filter(Boolean);
+		const artists = [
+			normalizeMatchText(track.nativeArtist),
+			normalizeMatchText(track.artist),
+			normalizeMatchText(track.primaryArtist),
+		].filter(Boolean);
+		if (titles.length) {
+			match = songs.find((s) => {
+				const sTitles = [normalizeMatchText(s.nativeTitle), normalizeMatchText(s.title)].filter(Boolean);
+				const sArtists = [
+					normalizeMatchText(s.nativeArtist),
+					normalizeMatchText(s.artist),
+					normalizeMatchText(s.primaryArtist),
+				].filter(Boolean);
+				const titleHit = titles.some((t) => sTitles.includes(t));
+				if (!titleHit) {
+					return false;
+				}
+				return !artists.length || artists.some((a) => sArtists.includes(a));
+			});
 		}
 	}
 	if (!match) {
@@ -1576,12 +1879,14 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 
 	// Ignore stale push frames for the previous track during a user-initiated skip.
 	// On windows-app, WindowsMusicBackend already suppresses bridge events while `navigating > 0`,
-	// so any non-loading state pushed after navigation settles is authoritative and must not be dropped.
+	// so any non-loading state pushed after navigation settles is authoritative — except while
+	// AI Radio is actively transitioning (speaking intro before startMusic() calls setQueue).
+	const radioTransitioning = Boolean(radioController?.isTransitioning());
 	if (optimisticTarget) {
 		if (
 			Date.now() > optimisticTarget.until ||
 			state?.trackId === optimisticTarget.trackId ||
-			(runtime?.id === 'windows-app' && !!state && !state.loading)
+			(runtime?.id === 'windows-app' && !radioTransitioning && !!state && !state.loading)
 		) {
 			optimisticTarget = undefined;
 		} else if (state?.trackId && state.trackId !== optimisticTarget.trackId) {
@@ -1593,6 +1898,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 	// while PlayQueue still has more songs, seamlessly continue into the next window.
 	// On windows-app the shared daemon handles auto-advance atomically for all windows.
 	if (
+		!radioTransitioning &&
 		runtime?.id !== 'windows-app' &&
 		mkPlaybackState === 10 &&
 		!autoRedirecting &&
@@ -1645,6 +1951,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 	// the old upcoming order. The moment MusicKit auto-advances to another track,
 	// redirect playback immediately to our reordered PlayQueue's true next track!
 	if (
+		!radioTransitioning &&
 		runtime?.id !== 'windows-app' &&
 		queueResyncPending &&
 		!autoRedirecting &&
@@ -1714,7 +2021,7 @@ function applyIncomingState(rawState: NowPlaying | undefined, mkPlaybackState?: 
 	lastState = state;
 	lastStateAt = Date.now();
 	lastMkState = mkPlaybackState;
-	if (state?.trackId) {
+	if (state?.trackId && !radioTransitioning) {
 		const reloaded = reloadSharedQueueIfNewerFromDisk();
 		if (reloaded) {
 			backend?.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
@@ -1800,11 +2107,14 @@ async function advanceToTrackIndex(nextIdx: number, previousTrack?: Track): Prom
 	queueResyncPending = false;
 	persistQueueSnapshot();
 	const wasPlaying = lastState ? !lastState.paused : true;
+	const targetTracks = [...queue.items];
+	const targetOriginal = [...queue.originalItems()];
 	const startMusic = async () => {
+		queue.jump(nextIdx);
 		emitOptimisticTrack(track, nextIdx);
-		await backend?.setQueue([...queue.items], nextIdx, {
+		await backend?.setQueue(targetTracks, nextIdx, {
 			shuffled: queue.isShuffled,
-			original: [...queue.originalItems()],
+			original: targetOriginal,
 			repeat: queue.repeatMode,
 		});
 		if (runtime?.id !== 'windows-app') {
@@ -1826,6 +2136,8 @@ async function advanceToTrackIndex(nextIdx: number, previousTrack?: Track): Prom
 				),
 				wasPlaying,
 				startMusic,
+				queueTracks: queue.items,
+				trackIndex: nextIdx,
 			});
 		} catch (e) {
 			optimisticTarget = undefined;
@@ -1864,6 +2176,7 @@ async function playContext(
 	};
 	const radio = radioController;
 	if (!radio || !radio.isEnabled()) {
+		radio?.invalidatePrefetch();
 		emitOptimisticTrack(first, queue.currentIndex);
 		try {
 			await backend?.setQueue([...queue.items], queue.currentIndex, {
@@ -1882,11 +2195,21 @@ async function playContext(
 		}
 		return;
 	}
+	const targetIndex = queue.currentIndex;
+	const targetTracks = [...queue.items];
+	const targetOriginal = [...queue.originalItems()];
+	const targetShuffled = queue.isShuffled;
+	pushQueue();
+	diagnostics.info(
+		'playback',
+		`playContext("${context.label}", kind=${contextKind}, tracks=${targetTracks.length}, startIndex=${targetIndex}, first="${first.title}" id=${first.id})`,
+	);
 	const startMusic = async () => {
-		emitOptimisticTrack(first, queue.currentIndex);
-		await backend?.setQueue([...queue.items], queue.currentIndex, {
-			shuffled: queue.isShuffled,
-			original: [...queue.originalItems()],
+		queue.jump(targetIndex);
+		emitOptimisticTrack(first, targetIndex);
+		await backend?.setQueue(targetTracks, targetIndex, {
+			shuffled: targetShuffled,
+			original: targetOriginal,
 			repeat: queue.repeatMode,
 		});
 		if (runtime?.id !== 'windows-app') {
@@ -1895,12 +2218,15 @@ async function playContext(
 		pushQueue();
 	};
 	try {
+		radio.invalidatePrefetch();
 		await radio.transitionToTrack({
 			track: first,
 			previousTrack,
-			context: buildRadioContext(context.label, contextKind, queue.items, true),
+			context: buildRadioContext(context.label, contextKind, targetTracks, true),
 			wasPlaying,
 			startMusic,
+			queueTracks: targetTracks,
+			trackIndex: targetIndex,
 		});
 	} catch (e) {
 		optimisticTarget = undefined;
@@ -2048,6 +2374,7 @@ async function skip(delta: 1 | -1): Promise<void> {
 			return;
 		}
 		const activeTrack = queue.items[idx];
+		const targetTracks = [...queue.items];
 		const activeRadio = radioController;
 		if (activeRadio?.isEnabled() && activeTrack) {
 			void activeRadio
@@ -2057,15 +2384,18 @@ async function skip(delta: 1 | -1): Promise<void> {
 					context: buildRadioContext(
 						currentContextMeta?.label || '当前播放列表',
 						currentContextMeta?.kind || 'other',
-						queue.items,
+						targetTracks,
 						false,
 					),
 					wasPlaying,
 					startMusic: async () => {
+						queue.jump(idx);
 						emitOptimisticTrack(activeTrack, idx);
-						await backend?.jump(idx, [...queue.items]);
+						await backend?.jump(idx, targetTracks);
 						queueResyncPending = false;
 					},
+					queueTracks: targetTracks,
+					trackIndex: idx,
 				})
 				.catch((e) => {
 					optimisticTarget = undefined;
@@ -2316,6 +2646,8 @@ type RadioConfigPatch = {
 	llmBaseUrl?: string;
 	llmApiKey?: string;
 	llmModel?: string;
+	llmProviders?: RadioLlmProviderPatch[];
+	activeLlmProviderId?: string;
 	ttsProvider?: RadioTtsProvider;
 	ttsRegion?: string;
 	ttsStyle?: string;
@@ -2323,6 +2655,8 @@ type RadioConfigPatch = {
 	ttsApiKey?: string;
 	ttsModel?: string;
 	ttsVoice?: string;
+	ttsProviders?: RadioTtsProviderPatch[];
+	activeTtsProviderId?: string;
 	ttsSpeed?: number;
 	voiceVolume?: number;
 	clearLlmApiKey?: boolean;
@@ -2334,9 +2668,11 @@ type InboundMessage =
 	| { type: 'refresh' }
 	| { type: 'signIn' }
 	| { type: 'signOut' }
+	| { type: 'connectCloudAccount' }
+	| { type: 'disconnectCloudAccount' }
 	| { type: 'setStatusBar'; value: boolean }
 	| { type: 'setBackend'; value: BackendMode }
-	| { type: 'setAlbumView'; value: 'grid' | 'coverflow' | 'shelf' | 'tape' }
+	| { type: 'setAlbumView'; value: 'grid' | 'coverflow' | 'shelf' | 'tape' | 'crystal' }
 	| { type: 'setNowPlayingStyle'; value: 'cover' | 'cd' | 'tape' }
 	| { type: 'setMetadataLanguage'; value: 'zh-en' | 'en-US' | 'storefront' }
 	| { type: 'clearCache' }
@@ -2388,9 +2724,10 @@ type InboundMessage =
 	| { type: 'toggleRadio'; enabled?: boolean }
 	| { type: 'skipRadioSpeech' }
 	| { type: 'testRadioBroadcast'; patch?: RadioConfigPatch }
-	| { type: 'previewRadioVoice'; patch?: RadioConfigPatch }
+	| { type: 'previewRadioVoice'; patch?: RadioConfigPatch; providerId?: string }
 	| { type: 'probeRadioService'; request: RadioProbeRequest }
 	| { type: 'stopRadioVoicePreview' }
+	| { type: 'testRadioLlm'; request: RadioLlmTestRequest }
 	| {
 			type: 'setRadioConfig';
 			patch: RadioConfigPatch;
@@ -2417,36 +2754,95 @@ async function applyRadioConfigPatch(patch: RadioConfigPatch): Promise<void> {
 	if (typeof patch.includeNews === 'boolean') {
 		updates.push(['radio.includeNews', patch.includeNews]);
 	}
-	if (typeof patch.llmBaseUrl === 'string') {
-		updates.push(['radio.llmBaseUrl', patch.llmBaseUrl]);
+	const hasProviderPatch =
+		Array.isArray(patch.llmProviders) || typeof patch.activeLlmProviderId === 'string';
+	const hasAnyLlmPatch =
+		hasProviderPatch ||
+		typeof patch.llmBaseUrl === 'string' ||
+		typeof patch.llmModel === 'string' ||
+		patch.llmApiKey !== undefined ||
+		!!patch.clearLlmApiKey;
+	if (hasProviderPatch) {
+		const cur = readRadioConfig();
+		const merged = mergeLlmProvidersPatch(
+			{
+				llmProviders: cur.llmProviders ?? [],
+				activeLlmProviderId: cur.activeLlmProviderId ?? '',
+				llmBaseUrl: cur.llmBaseUrl,
+				llmApiKey: cur.llmApiKey,
+				llmModel: cur.llmModel,
+			},
+			patch,
+		);
+		updates.push(['radio.llmProviders', merged.llmProviders]);
+		updates.push(['radio.activeLlmProviderId', merged.activeLlmProviderId]);
+		updates.push(['radio.llmBaseUrl', merged.llmBaseUrl]);
+		updates.push(['radio.llmApiKey', merged.llmApiKey]);
+		updates.push(['radio.llmModel', merged.llmModel]);
+	} else {
+		if (typeof patch.llmBaseUrl === 'string') {
+			updates.push(['radio.llmBaseUrl', patch.llmBaseUrl]);
+		}
+		if (typeof patch.llmModel === 'string') {
+			updates.push(['radio.llmModel', patch.llmModel]);
+		}
 	}
-	if (typeof patch.llmModel === 'string') {
-		updates.push(['radio.llmModel', patch.llmModel]);
-	}
-	if (
-		patch.ttsProvider === 'edge' ||
-		patch.ttsProvider === 'azure' ||
-		patch.ttsProvider === 'google' ||
-		patch.ttsProvider === 'dashscope' ||
-		patch.ttsProvider === 'openai' ||
-		patch.ttsProvider === 'system'
-	) {
-		updates.push(['radio.ttsProvider', patch.ttsProvider]);
-	}
-	if (typeof patch.ttsRegion === 'string') {
-		updates.push(['radio.ttsRegion', patch.ttsRegion]);
-	}
-	if (typeof patch.ttsStyle === 'string') {
-		updates.push(['radio.ttsStyle', patch.ttsStyle]);
-	}
-	if (typeof patch.ttsBaseUrl === 'string') {
-		updates.push(['radio.ttsBaseUrl', patch.ttsBaseUrl]);
-	}
-	if (typeof patch.ttsModel === 'string') {
-		updates.push(['radio.ttsModel', patch.ttsModel]);
-	}
-	if (typeof patch.ttsVoice === 'string') {
-		updates.push(['radio.ttsVoice', patch.ttsVoice]);
+	const hasTtsProviderPatch =
+		Array.isArray(patch.ttsProviders) || typeof patch.activeTtsProviderId === 'string';
+	const hasAnyTtsPatch =
+		hasTtsProviderPatch ||
+		patch.ttsProvider !== undefined ||
+		typeof patch.ttsRegion === 'string' ||
+		typeof patch.ttsStyle === 'string' ||
+		typeof patch.ttsBaseUrl === 'string' ||
+		typeof patch.ttsModel === 'string' ||
+		typeof patch.ttsVoice === 'string' ||
+		patch.ttsApiKey !== undefined ||
+		!!patch.clearTtsApiKey;
+	if (hasTtsProviderPatch) {
+		const cur = readRadioConfig();
+		const mergedTts = mergeTtsProvidersPatch(
+			{
+				ttsProviders: cur.ttsProviders ?? [],
+				activeTtsProviderId: cur.activeTtsProviderId ?? '',
+				ttsProvider: cur.ttsProvider ?? 'edge',
+				ttsBaseUrl: cur.ttsBaseUrl,
+				ttsApiKey: cur.ttsApiKey,
+				ttsRegion: cur.ttsRegion ?? 'eastasia',
+				ttsModel: cur.ttsModel,
+				ttsVoice: cur.ttsVoice,
+				ttsStyle: cur.ttsStyle ?? '',
+			},
+			patch,
+		);
+		updates.push(['radio.ttsProviders', mergedTts.ttsProviders]);
+		updates.push(['radio.activeTtsProviderId', mergedTts.activeTtsProviderId]);
+		updates.push(['radio.ttsProvider', mergedTts.ttsProvider]);
+		updates.push(['radio.ttsBaseUrl', mergedTts.ttsBaseUrl]);
+		updates.push(['radio.ttsApiKey', mergedTts.ttsApiKey]);
+		updates.push(['radio.ttsRegion', mergedTts.ttsRegion]);
+		updates.push(['radio.ttsModel', mergedTts.ttsModel]);
+		updates.push(['radio.ttsVoice', mergedTts.ttsVoice]);
+		updates.push(['radio.ttsStyle', mergedTts.ttsStyle]);
+	} else {
+		if (isValidTtsProvider(patch.ttsProvider)) {
+			updates.push(['radio.ttsProvider', patch.ttsProvider]);
+		}
+		if (typeof patch.ttsRegion === 'string') {
+			updates.push(['radio.ttsRegion', patch.ttsRegion]);
+		}
+		if (typeof patch.ttsStyle === 'string') {
+			updates.push(['radio.ttsStyle', patch.ttsStyle]);
+		}
+		if (typeof patch.ttsBaseUrl === 'string') {
+			updates.push(['radio.ttsBaseUrl', patch.ttsBaseUrl]);
+		}
+		if (typeof patch.ttsModel === 'string') {
+			updates.push(['radio.ttsModel', patch.ttsModel]);
+		}
+		if (typeof patch.ttsVoice === 'string') {
+			updates.push(['radio.ttsVoice', patch.ttsVoice]);
+		}
 	}
 	if (typeof patch.ttsSpeed === 'number' && Number.isFinite(patch.ttsSpeed)) {
 		updates.push(['radio.ttsSpeed', patch.ttsSpeed]);
@@ -2480,32 +2876,106 @@ async function applyRadioConfigPatch(patch: RadioConfigPatch): Promise<void> {
 		}
 		return [key, trimmed];
 	};
-	const llmKeyUpdate = secretUpdate(
-		'radio.llmApiKey',
-		(patch as { llmApiKey?: unknown }).llmApiKey,
-	);
-	if (llmKeyUpdate) {
-		updates.push(llmKeyUpdate);
+	if (!hasProviderPatch) {
+		const llmKeyUpdate = secretUpdate(
+			'radio.llmApiKey',
+			(patch as { llmApiKey?: unknown }).llmApiKey,
+		);
+		if (llmKeyUpdate) {
+			updates.push(llmKeyUpdate);
+		}
 	}
-	const ttsKeyUpdate = secretUpdate(
-		'radio.ttsApiKey',
-		(patch as { ttsApiKey?: unknown }).ttsApiKey,
-	);
-	if (ttsKeyUpdate) {
-		updates.push(ttsKeyUpdate);
+	if (!hasTtsProviderPatch) {
+		const ttsKeyUpdate = secretUpdate(
+			'radio.ttsApiKey',
+			(patch as { ttsApiKey?: unknown }).ttsApiKey,
+		);
+		if (ttsKeyUpdate) {
+			updates.push(ttsKeyUpdate);
+		}
 	}
 	const clearPatch = patch as { clearLlmApiKey?: boolean; clearTtsApiKey?: boolean };
 	if (clearPatch.clearLlmApiKey) {
 		updates.push(['radio.llmApiKey', '']);
 	}
+	if (!hasProviderPatch && hasAnyLlmPatch) {
+		const cur = readRadioConfig();
+		if (cur.llmProviders && cur.llmProviders.length > 0) {
+			const merged = mergeLlmProvidersPatch(
+				{
+					llmProviders: cur.llmProviders,
+					activeLlmProviderId: cur.activeLlmProviderId ?? '',
+					llmBaseUrl: cur.llmBaseUrl,
+					llmApiKey: cur.llmApiKey,
+					llmModel: cur.llmModel,
+				},
+				patch,
+			);
+			updates.push(['radio.llmProviders', merged.llmProviders]);
+			updates.push(['radio.activeLlmProviderId', merged.activeLlmProviderId]);
+		}
+	}
 	if (clearPatch.clearTtsApiKey) {
 		updates.push(['radio.ttsApiKey', '']);
+	}
+	if (!hasTtsProviderPatch && hasAnyTtsPatch) {
+		const cur = readRadioConfig();
+		if (cur.ttsProviders && cur.ttsProviders.length > 0) {
+			const mergedTts = mergeTtsProvidersPatch(
+				{
+					ttsProviders: cur.ttsProviders,
+					activeTtsProviderId: cur.activeTtsProviderId ?? '',
+					ttsProvider: cur.ttsProvider ?? 'edge',
+					ttsBaseUrl: cur.ttsBaseUrl,
+					ttsApiKey: cur.ttsApiKey,
+					ttsRegion: cur.ttsRegion ?? 'eastasia',
+					ttsModel: cur.ttsModel,
+					ttsVoice: cur.ttsVoice,
+					ttsStyle: cur.ttsStyle ?? '',
+				},
+				patch,
+			);
+			updates.push(['radio.ttsProviders', mergedTts.ttsProviders]);
+			updates.push(['radio.activeTtsProviderId', mergedTts.activeTtsProviderId]);
+		}
 	}
 	for (const [key, value] of updates) {
 		await config.update(key, value, vscode.ConfigurationTarget.Global);
 	}
+	if (hasAnyLlmPatch) {
+		const updated = readRadioConfig();
+		const activeName =
+			updated.llmProviders?.find((p) => p.id === updated.activeLlmProviderId)?.name ||
+			inferLlmProviderName(updated.llmBaseUrl);
+		diagnostics.info(
+			'radio-config',
+			`LLM config updated: provider="${activeName}" model=${updated.llmModel} baseUrl=${updated.llmBaseUrl || '<empty>'} hasKey=${Boolean(updated.llmApiKey)} count=${updated.llmProviders?.length ?? 0}`,
+		);
+	}
+	if (hasAnyTtsPatch) {
+		const updated = readRadioConfig();
+		const activeTtsName =
+			updated.ttsProviders?.find((p) => p.id === updated.activeTtsProviderId)?.name ||
+			inferTtsProviderName(updated.ttsProvider ?? 'edge', updated.ttsBaseUrl);
+		diagnostics.info(
+			'radio-config',
+			`TTS config updated: profile="${activeTtsName}" engine=${updated.ttsProvider} model=${updated.ttsModel} voice=${updated.ttsVoice || '<auto>'} hasKey=${Boolean(updated.ttsApiKey)} count=${updated.ttsProviders?.length ?? 0}`,
+		);
+	}
 	if (patch.enabled === false) {
 		await radioController?.cancelCurrent(true);
+		radioController?.invalidatePrefetch();
+	} else {
+		radioController?.invalidatePrefetch();
+		if (readRadioConfig().enabled) {
+			radioController?.warmUp({
+				queueItems: queue.items,
+				queueIndex: queue.currentIndex,
+				repeatMode: queue.repeatMode,
+				contextLabel: currentContextMeta?.label,
+				currentTrack: queue.current,
+			});
+		}
 	}
 	void pushAuth();
 	postRadioState();
@@ -2553,6 +3023,10 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			return signIn();
 		case 'signOut':
 			return signOut();
+		case 'connectCloudAccount':
+			return connectCloudAccount();
+		case 'disconnectCloudAccount':
+			return disconnectCloudAccount();
 		case 'setStatusBar': {
 			await vscode.workspace
 				.getConfiguration('music')
@@ -2633,6 +3107,15 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				.update('radio.enabled', nextEnabled, vscode.ConfigurationTarget.Global);
 			if (!nextEnabled) {
 				await radioController?.cancelCurrent(true);
+				radioController?.invalidatePrefetch();
+			} else {
+				radioController?.warmUp({
+					queueItems: queue.items,
+					queueIndex: queue.currentIndex,
+					repeatMode: queue.repeatMode,
+					contextLabel: currentContextMeta?.label,
+					currentTrack: queue.current,
+				});
 			}
 			void pushAuth();
 			postRadioState();
@@ -2650,12 +3133,30 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 		case 'setRadioConfig':
 			await applyRadioConfigPatch(message.patch ?? {});
 			return;
-		case 'previewRadioVoice':
+		case 'previewRadioVoice': {
 			if (message.patch && Object.keys(message.patch).length > 0) {
 				await applyRadioConfigPatch(message.patch);
 			}
+			let configOverride: Partial<RadioConfig> | undefined;
+			const previewId = typeof message.providerId === 'string' ? message.providerId.trim() : '';
+			if (previewId) {
+				const cfgNow = readRadioConfig();
+				const picked = (cfgNow.ttsProviders ?? []).find((p) => p.id === previewId);
+				if (picked) {
+					configOverride = {
+						ttsProvider: picked.provider,
+						ttsBaseUrl: picked.baseUrl,
+						ttsApiKey: picked.apiKey,
+						ttsRegion: picked.region,
+						ttsStyle: picked.style,
+						ttsModel: picked.model,
+						ttsVoice: picked.voice,
+					};
+				}
+			}
 			void radioController
 				?.previewVoice({
+					configOverride,
 					onProgress: (event) => {
 						void panel?.webview.postMessage({ type: 'radioVoicePreview', ...event });
 					},
@@ -2665,6 +3166,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 					report(e);
 				});
 			return;
+		}
 		case 'probeRadioService': {
 			void probeRadioService(message.request, readRadioConfig())
 				.then((result) => {
@@ -2672,6 +3174,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				})
 				.catch((error) => {
 					const msg = error instanceof Error ? error.message : String(error);
+					diagnostics.error('radio-probe', `probe uncaught error: ${msg}`);
 					void panel?.webview.postMessage({
 						type: 'radioProbeResult',
 						result: {
@@ -2694,6 +3197,28 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			await radioController?.cancelCurrent(false);
 			void panel?.webview.postMessage({ type: 'radioVoicePreview', state: 'idle' });
 			return;
+		case 'testRadioLlm': {
+			void testLlmConnection(message.request ?? {}, readRadioConfig())
+				.then((result) => {
+					void panel?.webview.postMessage({ type: 'radioLlmTestResult', result });
+				})
+				.catch((error) => {
+					const msg = error instanceof Error ? error.message : String(error);
+					diagnostics.error('radio-llm', `testRadioLlm uncaught error: ${msg}`);
+					void panel?.webview.postMessage({
+						type: 'radioLlmTestResult',
+						result: {
+							ok: false,
+							providerId: message.request?.providerId,
+							model: message.request?.model || readRadioConfig().llmModel || 'deepseek-chat',
+							latencyMs: 0,
+							summary: `测试失败：${msg}`,
+							error: msg,
+						},
+					});
+				});
+			return;
+		}
 		case 'toggle':
 			return togglePlayPause();
 		case 'next':
@@ -2742,6 +3267,16 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				backend.invalidateQueueWindow();
 				backend.syncQueueContext?.([...queue.items], queue.currentIndex, queue.repeatMode);
 				persistQueueSnapshot();
+				radioController?.invalidatePrefetch();
+				if (radioController?.isEnabled()) {
+					radioController.warmUp({
+						queueItems: queue.items,
+						queueIndex: queue.currentIndex,
+						repeatMode: queue.repeatMode,
+						contextLabel: currentContextMeta?.label,
+						currentTrack: queue.current,
+					});
+				}
 			}
 			pushQueue();
 			return;
@@ -2757,6 +3292,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				const track = queue.items[index];
 				persistQueueSnapshot();
 				if (radioController?.isEnabled() && track) {
+					const targetTracks = [...queue.items];
 					try {
 						await radioController.transitionToTrack({
 							track,
@@ -2764,15 +3300,18 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 							context: buildRadioContext(
 								currentContextMeta?.label || '当前播放列表',
 								currentContextMeta?.kind || 'other',
-								queue.items,
+								targetTracks,
 								false,
 							),
 							wasPlaying,
 							startMusic: async () => {
+								queue.jump(index);
 								emitOptimisticTrack(track, index);
-								await backend?.jump(index, [...queue.items]);
+								await backend?.jump(index, targetTracks);
 								queueResyncPending = false;
 							},
+							queueTracks: targetTracks,
+							trackIndex: index,
 						});
 					} catch (e) {
 						optimisticTarget = undefined;

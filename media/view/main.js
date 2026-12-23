@@ -60,7 +60,8 @@ let albumViewOverride =
 	savedState.albumView === 'grid' ||
 	savedState.albumView === 'coverflow' ||
 	savedState.albumView === 'shelf' ||
-	savedState.albumView === 'tape'
+	savedState.albumView === 'tape' ||
+	savedState.albumView === 'crystal'
 		? savedState.albumView
 		: null;
 let nowStyleOverride =
@@ -71,15 +72,18 @@ let navCollapsed = !!savedState.navCollapsed;
 let pendingScrollTop = typeof savedState.scrollTop === 'number' && savedState.scrollTop > 0 ? savedState.scrollTop : null;
 let viewStateSendTimer = null;
 
-const SETTINGS_TAB_VALUES = ['general', 'appearance', 'radio', 'advanced'];
+const SETTINGS_TAB_VALUES = ['general', 'appearance', 'radio', 'llm', 'tts', 'advanced'];
 let settingsTab = SETTINGS_TAB_VALUES.includes(savedState.settingsTab) ? savedState.settingsTab : 'general';
 let radioDirty = false;
 let radioLlmDetailsOpen = false;
+let selectedLlmProviderId = '';
+let selectedTtsProviderId = '';
 let radioVoicePreview = { state: 'idle', engineLabel: '', fallbackUsed: false };
 let radioProbeState = {
 	tts: { busy: false, provider: '', baseUrl: '', result: null },
 	llm: { busy: false, baseUrl: '', result: null },
 };
+let radioLlmTestState = { busy: false, providerId: '', model: '', result: null };
 let radioLiveUi = null;
 let activeRadioCombo = null;
 
@@ -214,7 +218,7 @@ function effectiveAlbumView() {
 		return albumViewOverride;
 	}
 	const cfg = settings && settings.albumView;
-	return cfg === 'coverflow' || cfg === 'shelf' || cfg === 'tape' ? cfg : 'grid';
+	return cfg === 'coverflow' || cfg === 'shelf' || cfg === 'tape' || cfg === 'crystal' ? cfg : 'grid';
 }
 
 function effectiveNowStyle() {
@@ -236,7 +240,7 @@ function applyNowStyle() {
 }
 
 function is3dAlbumView(view = effectiveAlbumView()) {
-	return view === 'coverflow' || view === 'shelf' || view === 'tape';
+	return view === 'coverflow' || view === 'shelf' || view === 'tape' || view === 'crystal';
 }
 
 function collectViewState() {
@@ -361,7 +365,14 @@ function restoreViewState(s, opts = {}) {
 	if (s.albumSort === 'title' || s.albumSort === 'artist' || s.albumSort === 'year') {
 		albumSort = s.albumSort;
 	}
-	if (s.albumView === 'grid' || s.albumView === 'coverflow' || s.albumView === 'shelf' || s.albumView === 'tape' || s.albumView === null) {
+	if (
+		s.albumView === 'grid' ||
+		s.albumView === 'coverflow' ||
+		s.albumView === 'shelf' ||
+		s.albumView === 'tape' ||
+		s.albumView === 'crystal' ||
+		s.albumView === null
+	) {
 		albumViewOverride = s.albumView;
 	}
 	if (s.nowStyle === 'cover' || s.nowStyle === 'cd' || s.nowStyle === 'tape' || s.nowStyle === null) {
@@ -586,6 +597,22 @@ window.addEventListener('message', (event) => {
 		}
 		return;
 	}
+	if (message.type === 'radioLlmTestResult') {
+		const result = message.result || {};
+		radioLlmTestState = {
+			busy: false,
+			providerId: result.providerId || radioLlmTestState.providerId,
+			model: result.model || radioLlmTestState.model,
+			result,
+		};
+		syncRadioProbeUi();
+		if (result.summary) {
+			showToast(result.summary, !result.ok);
+		} else if (result.error) {
+			showToast(result.error, true);
+		}
+		return;
+	}
 	if (message.type === 'radioProbeResult') {
 		const result = message.result || {};
 		const target = result.target === 'llm' ? 'llm' : 'tts';
@@ -626,7 +653,13 @@ window.addEventListener('message', (event) => {
 		const prevCanSearch = canSearchCatalog();
 		const prevCanForYou = canShowForYou();
 		const prevBackendId = settings && settings.backendId;
+		const prevCloudConnected = !!(settings && settings.cloudAccount && settings.cloudAccount.connected);
+		const prevCloudConnecting = !!(settings && settings.cloudAccount && settings.cloudAccount.connecting);
 		settings = message.settings;
+		const nextCloudConnected = !!(settings && settings.cloudAccount && settings.cloudAccount.connected);
+		const nextCloudConnecting = !!(settings && settings.cloudAccount && settings.cloudAccount.connecting);
+		const cloudChanged = prevCloudConnected !== nextCloudConnected || prevCloudConnecting !== nextCloudConnecting;
+		const cloudConnectionFlipped = prevCloudConnected !== nextCloudConnected;
 		applyRadioSettingsConfig();
 		syncRadioUi();
 		if (!prevCanSearch && canSearchCatalog()) {
@@ -638,10 +671,12 @@ window.addEventListener('message', (event) => {
 			settings.backendId &&
 			prevBackendId !== settings.backendId
 		);
-		if (backendChanged) {
+		if (backendChanged || cloudConnectionFlipped) {
 			forYouData = null;
 			forYouError = null;
 			forYouLoading = false;
+		}
+		if (backendChanged) {
 			catalogSearchResult = null;
 			catalogSearchError = null;
 			catalogSearchLoading = false;
@@ -658,13 +693,17 @@ window.addEventListener('message', (event) => {
 		const viewChanged = previousView !== effectiveAlbumView();
 		const capsChanged = prevCanSearch !== canSearchCatalog() || prevCanForYou !== canShowForYou();
 		const radioSettingsProtected =
-			page === 'settings' && !detail && settingsTab === 'radio' && (radioDirty || isEditingRadioSettings());
+			page === 'settings' &&
+			!detail &&
+			(settingsTab === 'radio' || settingsTab === 'llm' || settingsTab === 'tts') &&
+			(radioDirty || isEditingRadioSettings());
 		if (
 			page !== previousPage ||
 			detail !== previousDetail ||
 			(page === 'settings' && !radioSettingsProtected) ||
 			(capsChanged && (page === 'search' || page === 'forYou')) ||
 			(backendChanged && (page === 'search' || page === 'forYou')) ||
+			(cloudChanged && page === 'forYou' && !detail) ||
 			(viewChanged && page === 'albums' && !detail)
 		) {
 			render();
@@ -758,6 +797,12 @@ window.addEventListener('message', (event) => {
 			if (box) {
 				paintSearchResults(box);
 			}
+		}
+		return;
+	}
+	if (message.type === 'cloudAccountResult') {
+		if (message.message) {
+			showToast(String(message.message), !!message.error);
 		}
 		return;
 	}
@@ -1446,11 +1491,11 @@ el('album-sort').addEventListener('change', (event) => {
 	}
 });
 
-// Segmented Grid / Cover Flow / Record Shelf / Cassette Tape switcher directly on the Albums header (per-window)
+// Segmented Grid / Cover Flow / Record Shelf / Cassette Tape / Crystal CD switcher directly on the Albums header (per-window)
 for (const btn of document.querySelectorAll('#album-view-toggle .seg-btn')) {
 	btn.addEventListener('click', () => {
 		const view = btn.dataset.view;
-		if (view !== 'grid' && view !== 'coverflow' && view !== 'shelf' && view !== 'tape') {
+		if (view !== 'grid' && view !== 'coverflow' && view !== 'shelf' && view !== 'tape' && view !== 'crystal') {
 			return;
 		}
 		albumViewOverride = view;
@@ -2043,14 +2088,43 @@ function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate 
 	}
 	const key = `${url}|${brightness}|${saturate}`;
 	container.dataset.ambientKey = key;
+	let fallbackEl = container.querySelector('.cf-ambient-fallback');
 	if (!url) {
 		const ctx = canvas.getContext('2d');
 		if (ctx) {
 			ctx.clearRect(0, 0, canvas.width, canvas.height);
 		}
+		if (fallbackEl) {
+			fallbackEl.style.backgroundImage = '';
+		}
 		container.style.opacity = '0';
 		return;
 	}
+	const applyLowResFallback = () => {
+		if (container.dataset.ambientKey !== key) {
+			return;
+		}
+		// Render blurred backdrop on a tiny 96x96 element scaled by GPU transform instead of
+		// blurring a full-viewport Retina layer (500x less GPU fill work during 3D Flow!).
+		if (!fallbackEl) {
+			fallbackEl = document.createElement('div');
+			fallbackEl.className = 'cf-ambient-fallback';
+			container.appendChild(fallbackEl);
+		}
+		container.classList.add('has-lowres-fallback');
+		container.classList.remove('has-canvas');
+		container.style.backgroundImage = '';
+		fallbackEl.style.backgroundImage = `url("${url}")`;
+		container.style.opacity = '';
+	};
+
+	// Apple Music mzstatic.com CDN does not emit CORS headers, so crossOrigin='anonymous'
+	// always fails; jump straight to the 96x96 GPU-scaled backdrop with zero failed fetches.
+	if (/^https?:\/\/[^/]*mzstatic\.com\//i.test(url)) {
+		applyLowResFallback();
+		return;
+	}
+
 	const drawSource = (source) => {
 		if (container.dataset.ambientKey !== key) {
 			return;
@@ -2064,6 +2138,7 @@ function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate 
 		ctx.filter = `blur(7px) saturate(${saturate}) brightness(${brightness})`;
 		ctx.drawImage(source, -10, -10, canvas.width + 20, canvas.height + 20);
 		ctx.restore();
+		container.classList.remove('has-lowres-fallback');
 		container.classList.add('has-canvas');
 		container.style.opacity = '';
 	};
@@ -2086,24 +2161,295 @@ function paintAmbientCanvas(container, canvas, url, brightness = 0.56, saturate 
 		ambientBitmapCache.set(url, img);
 		drawSource(img);
 	};
-	img.onerror = () => {
-		if (container.dataset.ambientKey !== key) {
-			return;
-		}
-		container.classList.remove('has-canvas');
-		container.style.backgroundImage = `url("${url}")`;
-		container.style.opacity = '';
-	};
+	img.onerror = applyLowResFallback;
 	img.src = url;
+}
+
+/**
+ * Pre-renders static Crystal CD Jewel Case optical textures ONCE per theme onto tiny
+ * cached offscreen canvases (matching Mufaced's pre-rendered UIImage overlays).
+ * Replaces per-card mix-blend-mode + conic/repeating-radial gradients with a single
+ * flat GPU texture quad per face for locked 60/120fps scrolling on macOS Retina.
+ */
+const crystalTextureCache = new Map();
+
+function getCrystalTextures(light) {
+	const key = light ? 'light' : 'dark';
+	if (crystalTextureCache.has(key)) {
+		return crystalTextureCache.get(key);
+	}
+	const makeCanvas = (w, h, draw) => {
+		const c = document.createElement('canvas');
+		c.width = w;
+		c.height = h;
+		const g = c.getContext('2d');
+		if (g) {
+			draw(g, w, h);
+		}
+		return c.toDataURL('image/png');
+	};
+
+	// 1. Printed CD Disc Optical Overlay (conic prism + concentric micro-grooves + 8-tooth rosette hub)
+	const discOverlay = makeCanvas(256, 256, (g, w, h) => {
+		const cx = w / 2;
+		const cy = h / 2;
+		const r = w / 2 - 1;
+		g.save();
+		g.beginPath();
+		g.arc(cx, cy, r, 0, Math.PI * 2);
+		g.clip();
+
+		// Iridescent conic prism diffraction bands (alpha-blended, zero mix-blend-mode cost!)
+		if (typeof g.createConicGradient === 'function') {
+			const cg = g.createConicGradient(0.28, cx, cy);
+			cg.addColorStop(0.0, 'rgba(255,255,255,0.22)');
+			cg.addColorStop(0.07, 'rgba(130,232,255,0.22)');
+			cg.addColorStop(0.15, 'rgba(182,148,255,0.18)');
+			cg.addColorStop(0.24, 'rgba(255,255,255,0.02)');
+			cg.addColorStop(0.36, 'rgba(255,206,142,0.18)');
+			cg.addColorStop(0.44, 'rgba(255,134,198,0.22)');
+			cg.addColorStop(0.51, 'rgba(255,255,255,0.24)');
+			cg.addColorStop(0.6, 'rgba(134,244,212,0.20)');
+			cg.addColorStop(0.7, 'rgba(148,186,255,0.18)');
+			cg.addColorStop(0.8, 'rgba(255,255,255,0.02)');
+			cg.addColorStop(0.92, 'rgba(255,230,152,0.18)');
+			cg.addColorStop(1.0, 'rgba(255,255,255,0.22)');
+			g.fillStyle = cg;
+			g.fillRect(0, 0, w, h);
+		}
+
+		// Diagonal studio catchlight sheen
+		const sheen = g.createLinearGradient(0, 0, w, h);
+		sheen.addColorStop(0, 'rgba(255,255,255,0.22)');
+		sheen.addColorStop(0.32, 'rgba(255,255,255,0)');
+		sheen.addColorStop(0.68, 'rgba(255,255,255,0)');
+		sheen.addColorStop(1, 'rgba(255,255,255,0.12)');
+		g.fillStyle = sheen;
+		g.fillRect(0, 0, w, h);
+
+		// Subtle concentric lacquer micro-grooves
+		g.strokeStyle = 'rgba(255,255,255,0.05)';
+		g.lineWidth = 0.8;
+		for (let rr = r * 0.36; rr < r - 4; rr += 4.5) {
+			g.beginPath();
+			g.arc(cx, cy, rr, 0, Math.PI * 2);
+			g.stroke();
+		}
+
+		// Outer white specular bevel + dark edge depth
+		g.strokeStyle = 'rgba(255,255,255,0.58)';
+		g.lineWidth = 2.2;
+		g.beginPath();
+		g.arc(cx, cy, r - 1, 0, Math.PI * 2);
+		g.stroke();
+		g.strokeStyle = 'rgba(0,0,0,0.34)';
+		g.lineWidth = 1.4;
+		g.beginPath();
+		g.arc(cx, cy, r - 3, 0, Math.PI * 2);
+		g.stroke();
+
+		// Clear polycarbonate outer clamping ring (33% diameter)
+		const hubR = r * 0.33;
+		const hubGrad = g.createRadialGradient(cx, cy, hubR * 0.55, cx, cy, hubR);
+		hubGrad.addColorStop(0, 'rgba(255,255,255,0.18)');
+		hubGrad.addColorStop(0.7, 'rgba(220,232,248,0.26)');
+		hubGrad.addColorStop(0.92, 'rgba(255,255,255,0.44)');
+		hubGrad.addColorStop(1, 'rgba(0,0,0,0.32)');
+		g.fillStyle = hubGrad;
+		g.beginPath();
+		g.arc(cx, cy, hubR, 0, Math.PI * 2);
+		g.fill();
+		g.strokeStyle = 'rgba(255,255,255,0.56)';
+		g.lineWidth = 1.2;
+		g.stroke();
+
+		// Dark matte molded 8-tooth spindle rosette (22.5% diameter)
+		const rosR = r * 0.225;
+		const rosGrad = g.createRadialGradient(cx, cy, rosR * 0.2, cx, cy, rosR);
+		rosGrad.addColorStop(0, '#2a2d35');
+		rosGrad.addColorStop(1, '#121419');
+		g.fillStyle = rosGrad;
+		g.beginPath();
+		g.arc(cx, cy, rosR, 0, Math.PI * 2);
+		g.fill();
+
+		// 8 radial gripping teeth
+		for (let i = 0; i < 8; i += 1) {
+			const a = (i * Math.PI) / 4;
+			g.save();
+			g.translate(cx, cy);
+			g.rotate(a);
+			g.fillStyle = 'rgba(255,255,255,0.24)';
+			g.fillRect(rosR * 0.52, -1.3, rosR * 0.44, 2.6);
+			g.fillStyle = 'rgba(0,0,0,0.65)';
+			g.fillRect(rosR * 0.52, 1.3, rosR * 0.44, 1.4);
+			g.restore();
+		}
+
+		// Recessed center spindle hole (13% diameter)
+		const holeR = r * 0.132;
+		const holeGrad = g.createRadialGradient(cx - 2, cy - 2, 1, cx, cy, holeR);
+		holeGrad.addColorStop(0, '#242730');
+		holeGrad.addColorStop(0.68, '#080a0e');
+		holeGrad.addColorStop(1, '#020305');
+		g.fillStyle = holeGrad;
+		g.beginPath();
+		g.arc(cx, cy, holeR, 0, Math.PI * 2);
+		g.fill();
+		g.strokeStyle = 'rgba(255,255,255,0.36)';
+		g.lineWidth = 1.2;
+		g.stroke();
+		g.restore();
+	});
+
+	// 2. Frosted Clear Polystyrene Rear Tray (well + 4 corner finger-scoops + micro-ribs)
+	const tray = makeCanvas(256, 224, (g, w, h) => {
+		const bg = g.createLinearGradient(0, 0, w, h);
+		if (light) {
+			bg.addColorStop(0, 'rgba(255,255,255,0.74)');
+			bg.addColorStop(0.46, 'rgba(218,228,244,0.58)');
+			bg.addColorStop(1, 'rgba(182,196,218,0.54)');
+		} else {
+			bg.addColorStop(0, 'rgba(218,232,252,0.24)');
+			bg.addColorStop(0.38, 'rgba(148,166,194,0.14)');
+			bg.addColorStop(1, 'rgba(24,30,44,0.44)');
+		}
+		g.fillStyle = bg;
+		g.fillRect(0, 0, w, h);
+
+		// Subtle vertical tray ribbing
+		g.fillStyle = light ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.035)';
+		for (let x = 2; x < w; x += 6) {
+			g.fillRect(x, 0, 1, h);
+		}
+
+		// Right square chamber circular well + 4 corner finger scoops
+		const hingeX = Math.round(w * 0.096);
+		const chamberW = w - hingeX;
+		const cx = hingeX + chamberW * 0.5;
+		const cy = h * 0.5;
+		const wellR = Math.min(h * 0.465, chamberW * 0.475);
+
+		const wellGrad = g.createRadialGradient(cx, cy, wellR * 0.1, cx, cy, wellR);
+		wellGrad.addColorStop(0, light ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.08)');
+		wellGrad.addColorStop(0.75, light ? 'rgba(176,190,214,0.28)' : 'rgba(16,20,30,0.28)');
+		wellGrad.addColorStop(1, light ? 'rgba(146,162,188,0.34)' : 'rgba(0,0,0,0.38)');
+		g.fillStyle = wellGrad;
+		g.beginPath();
+		g.arc(cx, cy, wellR, 0, Math.PI * 2);
+		g.fill();
+		g.strokeStyle = light ? 'rgba(110,126,152,0.38)' : 'rgba(255,255,255,0.28)';
+		g.lineWidth = 1.6;
+		g.stroke();
+
+		// 4 corner finger scoops
+		const scoops = [
+			[hingeX + 4, 4],
+			[w - 4, 4],
+			[hingeX + 4, h - 4],
+			[w - 4, h - 4],
+		];
+		for (const [sx, sy] of scoops) {
+			g.strokeStyle = light ? 'rgba(120,136,164,0.32)' : 'rgba(255,255,255,0.18)';
+			g.lineWidth = 1.2;
+			g.beginPath();
+			g.arc(sx, sy, 14, 0, Math.PI * 2);
+			g.stroke();
+		}
+
+		// Crisp outer bevel border
+		g.strokeStyle = light ? 'rgba(120,138,168,0.44)' : 'rgba(255,255,255,0.32)';
+		g.lineWidth = 2;
+		g.strokeRect(1, 1, w - 2, h - 2);
+	});
+
+	// 3. Fluted Milky-Crystal Polycarbonate Hinge Rail (5 vertical ribs + top/bottom lugs + seam)
+	const rail = makeCanvas(32, 256, (g, w, h) => {
+		const bg = g.createLinearGradient(0, 0, 0, h);
+		if (light) {
+			bg.addColorStop(0, 'rgba(245,249,255,0.78)');
+			bg.addColorStop(0.5, 'rgba(204,216,236,0.66)');
+			bg.addColorStop(1, 'rgba(232,240,252,0.74)');
+		} else {
+			bg.addColorStop(0, 'rgba(242,248,255,0.34)');
+			bg.addColorStop(0.5, 'rgba(196,212,236,0.22)');
+			bg.addColorStop(1, 'rgba(226,238,255,0.30)');
+		}
+		g.fillStyle = bg;
+		g.fillRect(0, 0, w, h);
+
+		const ribW = (w - 8) / 5;
+		for (let i = 0; i < 5; i += 1) {
+			const rx = 3 + i * ribW;
+			g.fillStyle = light ? 'rgba(255,255,255,0.56)' : 'rgba(255,255,255,0.28)';
+			g.fillRect(rx, 20, ribW * 0.42, h - 40);
+			g.fillStyle = light ? 'rgba(78,92,118,0.28)' : 'rgba(0,0,0,0.24)';
+			g.fillRect(rx + ribW * 0.52, 20, ribW * 0.36, h - 40);
+		}
+
+		// Top & bottom molded hinge lugs
+		for (const hy of [8, h - 18]) {
+			g.fillStyle = light ? 'rgba(255,255,255,0.78)' : 'rgba(255,255,255,0.44)';
+			g.fillRect(4, hy, w - 7, 10);
+			g.strokeStyle = light ? 'rgba(92,108,136,0.38)' : 'rgba(0,0,0,0.28)';
+			g.lineWidth = 1;
+			g.strokeRect(4, hy, w - 7, 10);
+		}
+
+		// Right hinge channel line
+		g.fillStyle = light ? 'rgba(64,78,104,0.42)' : 'rgba(0,0,0,0.48)';
+		g.fillRect(w - 2.5, 0, 2.5, h);
+		g.strokeStyle = light ? 'rgba(108,126,154,0.44)' : 'rgba(255,255,255,0.42)';
+		g.lineWidth = 1;
+		g.strokeRect(0.5, 0.5, w - 1, h - 1);
+	});
+
+	// 4. Clear Acrylic Front Lid Glass Overlay (icy sheen + 4 booklet nibs + double rim)
+	const lidGlass = makeCanvas(256, 256, (g, w, h) => {
+		const sheen = g.createLinearGradient(0, 0, w, h);
+		sheen.addColorStop(0, 'rgba(255,255,255,0.18)');
+		sheen.addColorStop(0.24, 'rgba(255,255,255,0.045)');
+		sheen.addColorStop(0.56, 'rgba(255,255,255,0)');
+		sheen.addColorStop(1, 'rgba(255,255,255,0.08)');
+		g.fillStyle = sheen;
+		g.fillRect(0, 0, w, h);
+
+		// 4 molded crystal booklet retention nibs
+		g.fillStyle = light ? 'rgba(120,138,168,0.52)' : 'rgba(255,255,255,0.48)';
+		for (const y of [4, h - 7]) {
+			for (const x of [w * 0.27, w * 0.66]) {
+				g.fillRect(x, y, 18, 3);
+			}
+		}
+
+		// Right opening bevel lip highlight
+		g.fillStyle = light ? 'rgba(255,255,255,0.54)' : 'rgba(255,255,255,0.22)';
+		g.fillRect(w - 4.5, 2, 2.2, h - 4);
+
+		// Double-stroke icy glass rim
+		g.strokeStyle = light ? 'rgba(124,142,172,0.54)' : 'rgba(255,255,255,0.52)';
+		g.lineWidth = 2.4;
+		g.strokeRect(1.2, 1.2, w - 2.4, h - 2.4);
+		g.strokeStyle = light ? 'rgba(255,255,255,0.72)' : 'rgba(0,0,0,0.26)';
+		g.lineWidth = 1;
+		g.strokeRect(3, 3, w - 6, h - 6);
+	});
+
+	const bundle = { discOverlay, tray, rail, lidGlass };
+	crystalTextureCache.set(key, bundle);
+	return bundle;
 }
 
 function isLightTheme() {
 	return document.body.classList.contains('vscode-light');
 }
 
-// Re-tint ambient canvases if VS Code switches between dark and light theme live.
+// Re-tint ambient canvases & cached crystal textures if VS Code switches between dark and light theme live.
 new MutationObserver(() => {
 	const light = isLightTheme();
+	if (coverFlow && coverFlow.mode === 'crystal') {
+		coverFlow.applyCrystalTextures(light);
+	}
 	if (coverFlow && coverFlow._lastAmbientSrc && coverFlow.ambientEl && coverFlow.ambientCanvas) {
 		paintAmbientCanvas(
 			coverFlow.ambientEl,
@@ -2142,6 +2488,39 @@ function cfTransform(k, size, mode = 'coverflow', turnedOffset = 0) {
 	const abs = Math.abs(k);
 	const sign = k < 0 ? -1 : 1;
 	const pivot = smoothstep(0, 1, abs);
+
+	if (mode === 'crystal') {
+		// Mufaced MFCrystalCDFlowViewController diagonal crystal jewel-case showcase:
+		// bottom-left (k < 0) is closer/front, top-right (k > 0) is deeper/back.
+		const H = size;
+		const isOpeningCenter = abs < 0.4 && turnedOffset === 2;
+		const isOpeningNeighbor = turnedOffset === -2 && abs >= 0.4;
+		const stepX = H * 0.43;
+		const stepY = -H * 0.37;
+		let x = k * stepX;
+		let y = k * stepY;
+
+		const focusWeight = Math.max(0, 1 - Math.min(1, abs));
+		const smoothFocus = focusWeight * focusWeight * (3 - 2 * focusWeight);
+		const pullOutScale = isOpeningCenter ? 0.5 : 1.0;
+		x += smoothFocus * (H * 0.33 * pullOutScale);
+		y += smoothFocus * (H * 0.21 * pullOutScale);
+
+		if (isOpeningNeighbor) {
+			const dir = k < 0 ? -1 : 1;
+			x += dir * (H * 0.6);
+			y += dir * (-H * 0.46);
+		}
+
+		const rx = isOpeningCenter ? -4 : -28;
+		const ry = isOpeningCenter ? -6 : -41;
+		const z = isOpeningCenter ? 72 : -k * 28;
+		const scale = isOpeningCenter ? 1.06 : 1.0;
+		const shade = Math.min(0.45, Math.max(0, abs - 0.5) * 0.08);
+		// Keep opacity = 1 on normal rack & opening hero so Chromium never flattens preserve-3d.
+		const opacity = abs <= 5.2 ? (isOpeningNeighbor ? 0.26 : 1) : 0;
+		return { x, y, z, rx, ry, scale, shade, opacity, perspective: isOpeningCenter ? 1600 : 12000 };
+	}
 
 	if (mode === 'tape') {
 		// Upright cassette tapes: centered cassette rests flat facing forward (0deg),
@@ -2203,7 +2582,7 @@ function cfTransform(k, size, mode = 'coverflow', turnedOffset = 0) {
 class CoverFlow {
 	constructor(albums, initialPos = 0, mode = 'coverflow') {
 		this.albums = albums;
-		this.mode = mode === 'shelf' || mode === 'tape' ? mode : 'coverflow';
+		this.mode = mode === 'shelf' || mode === 'tape' || mode === 'crystal' ? mode : 'coverflow';
 		const max = Math.max(0, albums.length - 1);
 		this.pos = Math.max(0, Math.min(max, initialPos));
 		this.target = this.pos;
@@ -2222,11 +2601,35 @@ class CoverFlow {
 		this.openingIndex = null;
 		this.coverSize = 230;
 		this.resizeObs = null;
+		this.crystalInfoEl = null;
+		this.crystalInfoTitle = null;
+		this.crystalInfoSub = null;
+		this.crystalInfoIdx = null;
+		this.crystalHalf = 4;
+		this.prewarmTimer = 0;
+	}
+
+	applyCrystalTextures(light = isLightTheme()) {
+		if (!this.stage || this.mode !== 'crystal') {
+			return;
+		}
+		const tex = getCrystalTextures(light);
+		this.stage.style.setProperty('--crystal-disc-tex', `url("${tex.discOverlay}")`);
+		this.stage.style.setProperty('--crystal-tray-tex', `url("${tex.tray}")`);
+		this.stage.style.setProperty('--crystal-rail-tex', `url("${tex.rail}")`);
+		this.stage.style.setProperty('--crystal-lid-tex', `url("${tex.lidGlass}")`);
 	}
 
 	mount() {
 		const wrap = document.createElement('div');
-		wrap.className = this.mode === 'shelf' ? 'cf-wrap is-shelf' : this.mode === 'tape' ? 'cf-wrap is-tape' : 'cf-wrap';
+		wrap.className =
+			this.mode === 'shelf'
+				? 'cf-wrap is-shelf'
+				: this.mode === 'tape'
+					? 'cf-wrap is-tape'
+					: this.mode === 'crystal'
+						? 'cf-wrap is-crystal'
+						: 'cf-wrap';
 		this.wrap = wrap;
 		const ambient = document.createElement('div');
 		ambient.className = 'cf-ambient';
@@ -2283,6 +2686,33 @@ class CoverFlow {
 		stage.appendChild(prevBtn);
 		stage.appendChild(nextBtn);
 		stage.appendChild(hud);
+
+		if (this.mode === 'crystal') {
+			const info = document.createElement('div');
+			info.className = 'cf-crystal-info';
+			info.innerHTML = `
+				<div class="cf-crystal-info-title" title="点击进入专辑页"></div>
+				<div class="cf-crystal-info-sub meta-link" title="点击进入艺人页"></div>
+				<div class="cf-crystal-info-idx"></div>`;
+			this.crystalInfoEl = info;
+			this.crystalInfoTitle = info.querySelector('.cf-crystal-info-title');
+			this.crystalInfoSub = info.querySelector('.cf-crystal-info-sub');
+			this.crystalInfoIdx = info.querySelector('.cf-crystal-info-idx');
+			this.crystalInfoTitle.addEventListener('click', (e) => {
+				e.stopPropagation();
+				const idx = Math.round(this.pos);
+				this.openAlbumAt(idx, this.nodeForIndex(idx));
+			});
+			this.crystalInfoSub.addEventListener('click', (e) => {
+				e.stopPropagation();
+				const album = this.albums[Math.round(this.pos)];
+				if (album && (album.primaryArtist || album.artist)) {
+					jumpToArtist(album.primaryArtist || album.artist);
+				}
+			});
+			stage.appendChild(info);
+		}
+
 		wrap.appendChild(stage);
 
 		const spineHtml = (side) => `
@@ -2293,11 +2723,41 @@ class CoverFlow {
 				<span class="cf-spine-dot"></span>
 			</div>`;
 
-		// Build recycled pool of 3D flippable sleeve cards + physical spines + reflections
+		const crystalCaseHtml = () => `
+			<div class="cf-crystal-box">
+				<div class="cf-crystal-tray" aria-hidden="true"></div>
+				<div class="cf-crystal-disc" aria-hidden="true">
+					<img class="cf-crystal-disc-img" alt="" draggable="false" decoding="async">
+					<div class="cf-crystal-disc-overlay"></div>
+				</div>
+				<div class="cf-crystal-wall cf-crystal-wall-top" aria-hidden="true"></div>
+				<div class="cf-crystal-wall cf-crystal-wall-right" aria-hidden="true"></div>
+				<div class="cf-crystal-wall cf-crystal-wall-left" aria-hidden="true"></div>
+				<div class="cf-crystal-wall cf-crystal-wall-bottom" aria-hidden="true"></div>
+				<div class="cf-crystal-spine" aria-hidden="true">
+					<img class="cf-crystal-spine-thumb" alt="" draggable="false" decoding="async">
+					<span class="cf-crystal-spine-text">
+						<span class="cf-crystal-spine-title"></span>
+						<span class="cf-crystal-spine-artist"></span>
+					</span>
+				</div>
+				<div class="cf-crystal-rail" aria-hidden="true"></div>
+				<div class="cf-crystal-lid" aria-hidden="true">
+					<div class="cf-crystal-lid-glass"></div>
+					<div class="cf-crystal-lid-lip cf-crystal-lid-lip-right"></div>
+					<div class="cf-crystal-lid-lip cf-crystal-lid-lip-top"></div>
+					<div class="cf-crystal-lid-lip cf-crystal-lid-lip-bottom"></div>
+				</div>
+			</div>`;
+
+		// Build recycled pool of 3D cards (Crystal Jewel Case in crystal mode; flippable sleeve/tape otherwise)
 		for (let i = 0; i < CF_POOL; i += 1) {
 			const node = document.createElement('div');
 			node.className = 'cf-item';
-			node.innerHTML = `
+			if (this.mode === 'crystal') {
+				node.innerHTML = crystalCaseHtml();
+			} else {
+				node.innerHTML = `
 				<div class="cf-flipper">
 					<div class="cf-case-inside" aria-hidden="true">
 						<div class="cf-case-pins"><span></span><span></span></div>
@@ -2342,6 +2802,7 @@ class CoverFlow {
 				<div class="cf-reflect" aria-hidden="true">
 					<img class="cf-reflect-img" alt="" draggable="false" decoding="async">
 				</div>`;
+			}
 
 			node.addEventListener('click', (event) => {
 				if (this.dragDist > 8) {
@@ -2350,13 +2811,16 @@ class CoverFlow {
 				this.handleItemTap(node, event);
 			});
 
-			node.querySelector('.cf-info-badge').addEventListener('click', (event) => {
-				event.stopPropagation();
-				const index = Number(node.dataset.index);
-				if (Number.isFinite(index)) {
-					this.toggleFlip(index);
-				}
-			});
+			const infoBadge = node.querySelector('.cf-info-badge');
+			if (infoBadge) {
+				infoBadge.addEventListener('click', (event) => {
+					event.stopPropagation();
+					const index = Number(node.dataset.index);
+					if (Number.isFinite(index)) {
+						this.toggleFlip(index);
+					}
+				});
+			}
 
 			this.pool.push(node);
 			track.appendChild(node);
@@ -2400,7 +2864,10 @@ class CoverFlow {
 
 		this.bindInput(stage);
 
-		// Measure actual cover size dynamically on resize
+		// Measure actual cover size dynamically on resize & pre-bake crystal textures once
+		if (this.mode === 'crystal') {
+			this.applyCrystalTextures();
+		}
 		this.measureSize();
 		if (typeof ResizeObserver !== 'undefined') {
 			this.resizeObs = new ResizeObserver(() => {
@@ -2420,6 +2887,42 @@ class CoverFlow {
 		}
 		const w = this.stage.clientWidth || 900;
 		const h = this.stage.clientHeight || 440;
+		if (this.mode === 'crystal') {
+			const H = Math.round(Math.max(168, Math.min(252, w * 0.27, h * 0.5)));
+			const W = Math.round(H * 1.14);
+			const D = Math.max(13, Math.round(H * 0.068));
+			const spineW = Math.max(13, Math.round(W * 0.054));
+			const railW = Math.max(11, Math.round(W * 0.042));
+			const chamberW = W - spineW - railW;
+			const discSide = Math.floor(Math.min(H * 0.9, chamberW * 0.92));
+			this.coverSize = H;
+			this.crystalHalf = Math.max(3, Math.min(5, Math.ceil(Math.max(w / (H * 0.78), h / (H * 0.68)))));
+			this.stage.style.setProperty('--cf-size', `${H}px`);
+			this.stage.style.setProperty('--cf-crystal-h', `${H}px`);
+			this.stage.style.setProperty('--cf-crystal-w', `${W}px`);
+			this.stage.style.setProperty('--cf-crystal-d', `${D}px`);
+			this.stage.style.setProperty('--cf-spine-w', `${spineW}px`);
+			this.stage.style.setProperty('--cf-rail-w', `${railW}px`);
+			this.stage.style.setProperty('--cf-disc-size', `${discSide}px`);
+			const isNarrow = w < 620;
+			this.wrap?.classList.toggle('is-narrow-crystal', isNarrow);
+			if (this.crystalInfoEl && !isNarrow) {
+				// Anchor editorial 3D info right beside the pulled-out focused case's bottom-right corner
+				// with comfortable Apple Music breathing room clear of the right acrylic wall.
+				const stageCx = w * 0.44;
+				const stageCy = h * 0.52;
+				const focusCx = stageCx + H * 0.33;
+				const focusCy = stageCy + H * 0.21;
+				const desiredLeft = focusCx + W * 0.48;
+				const maxInfoW = Math.max(180, Math.min(280, w - desiredLeft - 24));
+				const infoLeft = Math.min(w - maxInfoW - 20, Math.max(desiredLeft, w * 0.58));
+				const infoBottom = Math.max(30, h - (focusCy + H * 0.52));
+				this.crystalInfoEl.style.left = `${Math.round(infoLeft)}px`;
+				this.crystalInfoEl.style.bottom = `${Math.round(infoBottom)}px`;
+				this.crystalInfoEl.style.width = `${Math.round(maxInfoW)}px`;
+			}
+			return;
+		}
 		const size = Math.round(Math.max(165, Math.min(270, w * 0.24, h * 0.52)));
 		this.coverSize = size;
 		this.stage.style.setProperty('--cf-size', `${size}px`);
@@ -2452,7 +2955,12 @@ class CoverFlow {
 		);
 
 		stage.addEventListener('pointerdown', (event) => {
-			if (event.target.closest('.cf-back') || event.target.closest('.cf-nav-btn') || event.target.closest('.cf-info-badge')) {
+			if (
+				event.target.closest('.cf-back') ||
+				event.target.closest('.cf-nav-btn') ||
+				event.target.closest('.cf-info-badge') ||
+				event.target.closest('.cf-crystal-info')
+			) {
 				return;
 			}
 			this.dragging = true;
@@ -2460,9 +2968,10 @@ class CoverFlow {
 			this.pointerId = event.pointerId;
 			this.dragDist = 0;
 			this.startX = event.clientX;
+			this.startY = event.clientY;
 			this.startPos = this.pos;
 			this.vel = 0;
-			this.dragSamples = [{ t: performance.now(), x: event.clientX }];
+			this.dragSamples = [{ t: performance.now(), x: event.clientX, y: event.clientY }];
 		});
 
 		stage.addEventListener('pointermove', (event) => {
@@ -2470,7 +2979,9 @@ class CoverFlow {
 				return;
 			}
 			const dx = event.clientX - this.startX;
-			this.dragDist = Math.max(this.dragDist, Math.abs(dx));
+			const dy = event.clientY - (this.startY ?? event.clientY);
+			const moveDelta = this.mode === 'crystal' ? dx * 0.76 - dy * 0.65 : dx;
+			this.dragDist = Math.max(this.dragDist, Math.hypot(dx, dy));
 			// Only capture pointer once real dragging begins; capturing on
 			// pointerdown retargets click events away from .cf-item!
 			if (this.dragDist > 8 && !this.captured) {
@@ -2488,12 +2999,12 @@ class CoverFlow {
 				return;
 			}
 			const max = Math.max(0, this.albums.length - 1);
-			const next = Math.max(0, Math.min(max, this.startPos - dx / Math.max(95, this.coverSize * 0.5)));
+			const next = Math.max(0, Math.min(max, this.startPos - moveDelta / Math.max(95, this.coverSize * 0.52)));
 			this.pos = next;
 			this.target = next;
 
 			const now = performance.now();
-			this.dragSamples.push({ t: now, x: event.clientX });
+			this.dragSamples.push({ t: now, x: event.clientX, y: event.clientY });
 			while (this.dragSamples.length > 5 && now - this.dragSamples[0].t > 120) {
 				this.dragSamples.shift();
 			}
@@ -2553,8 +3064,11 @@ class CoverFlow {
 				const last = this.dragSamples[this.dragSamples.length - 1];
 				const dt = (last.t - first.t) / 1000;
 				if (dt > 0.008) {
-					const pxPerSec = (last.x - first.x) / dt;
-					velocityCoversPerSec = -pxPerSec / Math.max(95, this.coverSize * 0.5);
+					const sdx = last.x - first.x;
+					const sdy = (last.y ?? 0) - (first.y ?? 0);
+					const axisDelta = this.mode === 'crystal' ? sdx * 0.76 - sdy * 0.65 : sdx;
+					const pxPerSec = axisDelta / dt;
+					velocityCoversPerSec = -pxPerSec / Math.max(95, this.coverSize * 0.52);
 				}
 			}
 			const max = Math.max(0, this.albums.length - 1);
@@ -2569,10 +3083,10 @@ class CoverFlow {
 		stage.addEventListener('pointercancel', endDrag);
 
 		stage.addEventListener('keydown', (event) => {
-			if (event.key === 'ArrowLeft') {
+			if (event.key === 'ArrowLeft' || (this.mode === 'crystal' && event.key === 'ArrowDown')) {
 				this.step(-1);
 				event.preventDefault();
-			} else if (event.key === 'ArrowRight') {
+			} else if (event.key === 'ArrowRight' || (this.mode === 'crystal' && event.key === 'ArrowUp')) {
 				this.step(1);
 				event.preventDefault();
 			} else if (event.key === 'Enter') {
@@ -2580,7 +3094,12 @@ class CoverFlow {
 				this.openAlbumAt(idx, this.nodeForIndex(idx));
 				event.preventDefault();
 			} else if (event.key === ' ') {
-				this.toggleFlip(Math.round(this.pos));
+				if (this.mode === 'crystal') {
+					const idx = Math.round(this.pos);
+					this.openAlbumAt(idx, this.nodeForIndex(idx));
+				} else {
+					this.toggleFlip(Math.round(this.pos));
+				}
 				event.preventDefault();
 			} else if (event.key.length === 1 && /^[a-zA-Z0-9]$/.test(event.key) && !event.metaKey && !event.ctrlKey) {
 				const ch = event.key.toUpperCase();
@@ -2640,6 +3159,59 @@ class CoverFlow {
 	openAlbumAt(index, node) {
 		const album = this.albums[index];
 		if (!album || this._extracting) {
+			return;
+		}
+		if (this.mode === 'crystal' && node) {
+			const imgSrc = album.artworkUrl ? artSize(album.artworkUrl, 600) : '';
+			this._extracting = true;
+			this.openingIndex = index;
+			this.paint();
+			node.classList.add('is-case-open');
+
+			// Stage 2: after acrylic front lid swings open to -115deg & diagonal neighbors spread,
+			// lift a spinning full-face printed holographic CD cleanly out of the open tray
+			setTimeout(() => {
+				const discEl = node.querySelector('.cf-crystal-disc');
+				const discRect = discEl ? discEl.getBoundingClientRect() : node.getBoundingClientRect();
+				const discSize = Math.max(120, Math.round(Math.min(discRect.width, discRect.height) || this.coverSize * 0.86));
+				const originLeft = discRect.left + (discRect.width - discSize) / 2;
+				const originTop = discRect.top + (discRect.height - discSize) / 2;
+
+				const wrap = document.createElement('div');
+				wrap.innerHTML = buildCrystalDiscHtml(imgSrc, album.title, 'crystal-cd-fly is-spinning');
+				const cdGhost = wrap.firstElementChild;
+				cdGhost.style.left = `${originLeft}px`;
+				cdGhost.style.top = `${originTop}px`;
+				cdGhost.style.width = `${discSize}px`;
+				cdGhost.style.height = `${discSize}px`;
+				cdGhost.style.transition = 'transform 310ms cubic-bezier(0.22, 1, 0.36, 1)';
+				cdGhost.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
+				document.body.appendChild(cdGhost);
+
+				node.classList.add('is-disc-lifted');
+				void cdGhost.offsetWidth;
+				requestAnimationFrame(() => {
+					cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.08)';
+				});
+
+				// Stage 3: glide the spinning printed CD directly into Album Detail hero disc slot
+				setTimeout(() => {
+					this._extracting = false;
+					openDetail(
+						{ kind: 'album', id: album.id, label: album.title },
+						'albums',
+						{
+							isCrystalCd: true,
+							rect: { left: originLeft, top: originTop, width: discSize, height: discSize },
+							originLeft,
+							originTop,
+							originSize: discSize,
+							src: imgSrc,
+							cdEl: cdGhost,
+						},
+					);
+				}, 290);
+			}, 340);
 			return;
 		}
 		if (this.mode === 'tape' && node) {
@@ -2870,29 +3442,69 @@ class CoverFlow {
 			const dt = Math.min(0.033, Math.max(0.001, (ts - this.lastTs) / 1000));
 			this.lastTs = ts;
 
-			// True critically-damped spring: smooth, weighted glide without jitter.
-			const stiffness = 115;
+			// True critically-damped spring: snappy, weighted glide without trailing extra idle frames.
+			const stiffness = 135;
 			const damping = 2 * Math.sqrt(stiffness);
 			const disp = this.pos - this.target;
 			const accel = -stiffness * disp - damping * this.vel;
 			this.vel += accel * dt;
 			this.pos += this.vel * dt;
 
-			if (Math.abs(this.target - this.pos) < 0.0012 && Math.abs(this.vel) < 0.015) {
+			if (Math.abs(this.target - this.pos) < 0.002 && Math.abs(this.vel) < 0.025) {
 				this.pos = this.target;
 				this.vel = 0;
 				this.wrap?.classList.remove('is-moving');
 				document.body.classList.remove('is-cf-moving');
 				this.paint();
-				this.upgradeCenterRetina();
-				lastCoverFlowPos = Math.round(this.pos);
-				saveUiState();
+				this.scheduleSettledUpdates();
+				const nextPos = Math.round(this.pos);
+				if (lastCoverFlowPos !== nextPos) {
+					lastCoverFlowPos = nextPos;
+					saveUiState();
+				}
 				return;
 			}
 			this.paint();
 			this.raf = requestAnimationFrame(step);
 		};
 		this.raf = requestAnimationFrame(step);
+	}
+
+	scheduleSettledUpdates() {
+		clearTimeout(this.ambientTimer);
+		clearTimeout(this.prewarmTimer);
+		const centre = Math.round(this.pos);
+		this.prewarmTimer = setTimeout(() => {
+			if (!this.dragging && !this.raf) {
+				this.upgradeCenterRetina();
+				this.prewarmAround(centre);
+			}
+		}, 90);
+		this.ambientTimer = setTimeout(() => {
+			if (!this.dragging && !this.raf) {
+				this.applyAmbientFor(centre);
+			}
+		}, 120);
+	}
+
+	applyAmbientFor(centre) {
+		const current = this.albums[centre];
+		if (!this.ambientEl || !this.ambientCanvas) {
+			return;
+		}
+		const nextSrc = current && current.artworkUrl ? artSize(current.artworkUrl, 300) : '';
+		if (nextSrc === this._lastAmbientSrc) {
+			return;
+		}
+		this._lastAmbientSrc = nextSrc;
+		const light = isLightTheme();
+		paintAmbientCanvas(
+			this.ambientEl,
+			this.ambientCanvas,
+			nextSrc,
+			light ? 1.18 : 0.52,
+			light ? 1.38 : 1.58,
+		);
 	}
 
 	prewarmAround(centre) {
@@ -2923,6 +3535,14 @@ class CoverFlow {
 			return;
 		}
 		const hiSrc = artSize(album.artworkUrl, 600);
+		if (this.mode === 'crystal') {
+			const discImg = node._refs ? node._refs.discImg : node.querySelector('.cf-crystal-disc-img');
+			if (discImg && discImg.src !== hiSrc) {
+				predecodeCover(hiSrc);
+				discImg.src = hiSrc;
+			}
+			return;
+		}
 		const artImg = node._refs ? node._refs.artImg : node.querySelector('.cf-art');
 		if (artImg && artImg.src !== hiSrc) {
 			predecodeCover(hiSrc);
@@ -2932,68 +3552,96 @@ class CoverFlow {
 
 	paint() {
 		const centre = Math.round(this.pos);
-		const first = Math.max(0, centre - CF_HALF);
-		const last = Math.min(this.albums.length - 1, centre + CF_HALF);
+		const half = this.mode === 'crystal' ? this.crystalHalf : CF_HALF;
+		const first = Math.max(0, centre - half);
+		const last = Math.min(this.albums.length - 1, centre + half);
 		const live = new Set();
 
 		for (let index = first; index <= last; index += 1) {
 			const node = this.pool[((index % CF_POOL) + CF_POOL) % CF_POOL];
 			let refs = node._refs;
 			if (!refs) {
-				refs = {
-					artImg: node.querySelector('.cf-art'),
-					refImg: node.querySelector('.cf-reflect-img'),
-					shadeEl: node.querySelector('.cf-shade'),
-					spineImgs: node.querySelectorAll('.cf-spine-img'),
-					spineYears: node.querySelectorAll('.cf-spine-year'),
-					spineTitles: node.querySelectorAll('.cf-spine-t'),
-					spineArtists: node.querySelectorAll('.cf-spine-artist'),
-				};
+				refs =
+					this.mode === 'crystal'
+						? {
+								discImg: node.querySelector('.cf-crystal-disc-img'),
+								spineThumb: node.querySelector('.cf-crystal-spine-thumb'),
+								spineTitle: node.querySelector('.cf-crystal-spine-title'),
+								spineArtist: node.querySelector('.cf-crystal-spine-artist'),
+							}
+						: {
+								artImg: node.querySelector('.cf-art'),
+								refImg: node.querySelector('.cf-reflect-img'),
+								shadeEl: node.querySelector('.cf-shade'),
+								spineImgs: node.querySelectorAll('.cf-spine-img'),
+								spineYears: node.querySelectorAll('.cf-spine-year'),
+								spineTitles: node.querySelectorAll('.cf-spine-t'),
+								spineArtists: node.querySelectorAll('.cf-spine-artist'),
+							};
 				node._refs = refs;
 			}
 			if (node.dataset.index !== String(index)) {
 				const album = this.albums[index];
 				node.dataset.index = String(index);
-				node.classList.remove('is-flipped');
+				node.classList.remove('is-flipped', 'is-case-open', 'is-disc-lifted');
 				// Use 300px bucket for ~220px cards (4x less decode & GPU texture upload than 600px).
 				const src = album.artworkUrl ? artSize(album.artworkUrl, 300) : '';
-				const { artImg, refImg } = refs;
-				delete artImg.dataset.imgRetry;
-				delete refImg.dataset.imgRetry;
-				if (src) {
-					artImg.classList.remove('is-broken');
-					refImg.classList.remove('is-broken');
-					artImg.src = src;
-					refImg.src = src;
+				if (this.mode === 'crystal') {
+					const { discImg, spineThumb, spineTitle, spineArtist } = refs;
+					delete discImg.dataset.imgRetry;
+					delete spineThumb.dataset.imgRetry;
+					if (src) {
+						discImg.classList.remove('is-broken');
+						spineThumb.classList.remove('is-broken');
+						discImg.src = src;
+						spineThumb.src = src;
+					} else {
+						discImg.removeAttribute('src');
+						spineThumb.removeAttribute('src');
+						discImg.classList.add('is-broken');
+						spineThumb.classList.add('is-broken');
+					}
+					spineTitle.textContent = album.title || '';
+					spineArtist.textContent = album.artist ? ` — ${album.artist}` : '';
 				} else {
-					artImg.removeAttribute('src');
-					refImg.removeAttribute('src');
-					artImg.classList.add('is-broken');
-					refImg.classList.add('is-broken');
-				}
-				if (this.mode === 'shelf' || this.mode === 'tape') {
-					const spineSrc = album.artworkUrl ? artSize(album.artworkUrl, 300) : '';
-					if (this.mode === 'tape') {
-						node.style.setProperty('--tape-back-art', src ? `url("${src}")` : 'none');
+					const { artImg, refImg } = refs;
+					delete artImg.dataset.imgRetry;
+					delete refImg.dataset.imgRetry;
+					if (src) {
+						artImg.classList.remove('is-broken');
+						refImg.classList.remove('is-broken');
+						artImg.src = src;
+						refImg.src = src;
+					} else {
+						artImg.removeAttribute('src');
+						refImg.removeAttribute('src');
+						artImg.classList.add('is-broken');
+						refImg.classList.add('is-broken');
 					}
-					for (const img of refs.spineImgs) {
-						delete img.dataset.imgRetry;
-						if (spineSrc) {
-							img.classList.remove('is-broken');
-							img.src = spineSrc;
-						} else {
-							img.removeAttribute('src');
-							img.classList.add('is-broken');
+					if (this.mode === 'shelf' || this.mode === 'tape') {
+						const spineSrc = album.artworkUrl ? artSize(album.artworkUrl, 300) : '';
+						if (this.mode === 'tape') {
+							node.style.setProperty('--tape-back-art', src ? `url("${src}")` : 'none');
 						}
-					}
-					for (const yr of refs.spineYears) {
-						yr.textContent = album.year || '';
-					}
-					for (const tt of refs.spineTitles) {
-						tt.textContent = album.title || '';
-					}
-					for (const ar of refs.spineArtists) {
-						ar.textContent = album.artist ? `  ${album.artist}` : '';
+						for (const img of refs.spineImgs) {
+							delete img.dataset.imgRetry;
+							if (spineSrc) {
+								img.classList.remove('is-broken');
+								img.src = spineSrc;
+							} else {
+								img.removeAttribute('src');
+								img.classList.add('is-broken');
+							}
+						}
+						for (const yr of refs.spineYears) {
+							yr.textContent = album.year || '';
+						}
+						for (const tt of refs.spineTitles) {
+							tt.textContent = album.title || '';
+						}
+						for (const ar of refs.spineArtists) {
+							ar.textContent = album.artist ? `  ${album.artist}` : '';
+						}
 					}
 				}
 			}
@@ -3007,7 +3655,16 @@ class CoverFlow {
 				if (!st || st.vis !== false) {
 					delete node.dataset.index;
 					delete node.dataset.shape;
-					node.classList.remove('is-flipped', 'is-centre', 'is-left', 'is-right', 'is-far-reflect');
+					node.classList.remove(
+						'is-flipped',
+						'is-centre',
+						'is-left',
+						'is-right',
+						'is-far-reflect',
+						'is-case-open',
+						'is-disc-lifted',
+					);
+					node.classList.add('is-pool-hidden');
 					node.style.visibility = 'hidden';
 					node.style.opacity = '0';
 					node.style.transform = 'translate3d(0, 0, -2000px)';
@@ -3016,35 +3673,31 @@ class CoverFlow {
 			}
 		}
 
+		if (this.mode === 'crystal' && this.crystalInfoEl) {
+			const hideInfo = this.openingIndex !== null && Math.abs(this.openingIndex - this.pos) < 0.4;
+			this.crystalInfoEl.classList.toggle('is-hidden', hideInfo);
+		}
+
 		if (centre !== this._lastCentre) {
 			this._lastCentre = centre;
-			this.prewarmAround(centre);
 			const current = this.albums[centre];
-			if (this.ambientEl && this.ambientCanvas) {
-				const nextSrc = current && current.artworkUrl ? artSize(current.artworkUrl, 300) : '';
-				if (nextSrc !== this._lastAmbientSrc) {
-					clearTimeout(this.ambientTimer);
-					const applyAmbient = () => {
-						this._lastAmbientSrc = nextSrc;
-						const light = isLightTheme();
-						paintAmbientCanvas(
-							this.ambientEl,
-							this.ambientCanvas,
-							nextSrc,
-							light ? 1.18 : 0.52,
-							light ? 1.38 : 1.58,
-						);
-					};
-					if (this.dragging || this.raf) {
-						this.ambientTimer = setTimeout(applyAmbient, 140);
-					} else {
-						applyAmbient();
-					}
-				}
+			const moving = this.dragging || !!this.raf;
+			if (!moving) {
+				this.prewarmAround(centre);
+				this.applyAmbientFor(centre);
+			} else {
+				clearTimeout(this.prewarmTimer);
+				clearTimeout(this.ambientTimer);
 			}
 			el('count').textContent = `${centre + 1} / ${this.albums.length} 张`;
+			const subText = current ? [current.artist, current.year].filter(Boolean).join(' · ') : '';
 			this.titleEl.textContent = current ? current.title : '';
-			this.artistEl.textContent = current ? [current.artist, current.year].filter(Boolean).join(' · ') : '';
+			this.artistEl.textContent = subText;
+			if (this.mode === 'crystal' && this.crystalInfoTitle) {
+				this.crystalInfoTitle.textContent = current ? current.title : '';
+				this.crystalInfoSub.textContent = subText;
+				this.crystalInfoIdx.textContent = `${centre + 1} / ${this.albums.length}`;
+			}
 			if (this.scrubber && document.activeElement !== this.scrubber) {
 				this.scrubber.value = String(centre);
 			}
@@ -3052,17 +3705,22 @@ class CoverFlow {
 	}
 
 	place(node, k, index) {
-		const isOpening = this.mode === 'tape' && this.openingIndex === index && Math.abs(k) < 0.4;
-		const hasOpening = this.mode === 'tape' && this.openingIndex !== null && Math.abs(this.openingIndex - this.pos) < 0.4;
+		const isOpening =
+			(this.mode === 'tape' || this.mode === 'crystal') && this.openingIndex === index && Math.abs(k) < 0.4;
+		const hasOpening =
+			(this.mode === 'tape' || this.mode === 'crystal') &&
+			this.openingIndex !== null &&
+			Math.abs(this.openingIndex - this.pos) < 0.4;
 		const turnedOffset = isOpening ? 2 : hasOpening ? -2 : 0;
 		const t = cfTransform(k, this.coverSize, this.mode, turnedOffset);
 		const st = node._st || (node._st = {});
 
-		if (this.mode === 'tape' && !isOpening && node.classList.contains('is-case-open')) {
-			node.classList.remove('is-case-open');
+		if ((this.mode === 'tape' || this.mode === 'crystal') && !isOpening && node.classList.contains('is-case-open')) {
+			node.classList.remove('is-case-open', 'is-disc-lifted');
 		}
 
 		if (st.vis !== true) {
+			node.classList.remove('is-pool-hidden');
 			node.style.visibility = 'visible';
 			st.vis = true;
 		}
@@ -3075,20 +3733,25 @@ class CoverFlow {
 		}
 
 		const tx =
-			`translate3d(${t.x.toFixed(1)}px, 0px, ${t.z.toFixed(1)}px) ` +
-			`rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`;
+			this.mode === 'crystal'
+				? `perspective(${t.perspective}px) translate3d(${t.x.toFixed(1)}px, ${t.y.toFixed(1)}px, ${t.z.toFixed(1)}px) ` +
+					`rotateX(${t.rx.toFixed(2)}deg) rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`
+				: `translate3d(${t.x.toFixed(1)}px, 0px, ${t.z.toFixed(1)}px) ` +
+					`rotateY(${t.ry.toFixed(2)}deg) scale(${t.scale.toFixed(4)})`;
 		if (st.tx !== tx) {
 			node.style.transform = tx;
 			st.tx = tx;
 		}
 
-		const shadeStr = t.shade.toFixed(3);
-		if (st.shade !== shadeStr) {
-			const shadeEl = node._refs ? node._refs.shadeEl : node.querySelector('.cf-shade');
-			if (shadeEl) {
-				shadeEl.style.opacity = shadeStr;
+		if (this.mode !== 'crystal') {
+			const shadeStr = t.shade.toFixed(3);
+			if (st.shade !== shadeStr) {
+				const shadeEl = node._refs ? node._refs.shadeEl : node.querySelector('.cf-shade');
+				if (shadeEl) {
+					shadeEl.style.opacity = shadeStr;
+				}
+				st.shade = shadeStr;
 			}
-			st.shade = shadeStr;
 		}
 
 		const isCentre = Math.abs(k) < 0.45;
@@ -3096,7 +3759,14 @@ class CoverFlow {
 		const isRight = k > 0.15;
 		const isFarReflect = Math.abs(k) > 4.2;
 		const isFlipped = this.flippedIndex === index;
-		const z = isFlipped ? 250 : 120 - Math.round(Math.abs(k) * 10);
+		const z =
+			this.mode === 'crystal'
+				? isOpening
+					? 20000
+					: 10000 - index
+				: isFlipped
+					? 250
+					: 120 - Math.round(Math.abs(k) * 10);
 
 		if (st.z !== z) {
 			node.style.zIndex = String(z);
@@ -3106,17 +3776,19 @@ class CoverFlow {
 			node.classList.toggle('is-centre', isCentre);
 			st.centre = isCentre;
 		}
-		if (st.left !== isLeft) {
-			node.classList.toggle('is-left', isLeft);
-			st.left = isLeft;
-		}
-		if (st.right !== isRight) {
-			node.classList.toggle('is-right', isRight);
-			st.right = isRight;
-		}
-		if (st.farReflect !== isFarReflect) {
-			node.classList.toggle('is-far-reflect', isFarReflect);
-			st.farReflect = isFarReflect;
+		if (this.mode !== 'crystal') {
+			if (st.left !== isLeft) {
+				node.classList.toggle('is-left', isLeft);
+				st.left = isLeft;
+			}
+			if (st.right !== isRight) {
+				node.classList.toggle('is-right', isRight);
+				st.right = isRight;
+			}
+			if (st.farReflect !== isFarReflect) {
+				node.classList.toggle('is-far-reflect', isFarReflect);
+				st.farReflect = isFarReflect;
+			}
 		}
 	}
 
@@ -3133,6 +3805,7 @@ class CoverFlow {
 		clearTimeout(this.wheelTimer);
 		clearTimeout(this.hudTimer);
 		clearTimeout(this.ambientTimer);
+		clearTimeout(this.prewarmTimer);
 		if (this.resizeObs) {
 			this.resizeObs.disconnect();
 			this.resizeObs = null;
@@ -4719,9 +5392,9 @@ function captureDetailFlyOrigin(currentDetail) {
 	}
 	const isArtist = currentDetail.kind === 'artist';
 	const heroImg = document.querySelector(
-		isArtist ? '.artist-hero-avatar' : '.hero-tape .hero-tape-art, .hero-art',
+		isArtist ? '.artist-hero-avatar' : '.hero-crystal-disc .hero-crystal-disc-img, .hero-tape .hero-tape-art, .hero-art',
 	);
-	const boxEl = !isArtist ? document.querySelector('.hero-tape, .hero-art') : heroImg;
+	const boxEl = !isArtist ? document.querySelector('.hero-crystal-disc, .hero-tape, .hero-art') : heroImg;
 	if (!heroImg || !boxEl) {
 		return null;
 	}
@@ -4734,13 +5407,15 @@ function captureDetailFlyOrigin(currentDetail) {
 		return null;
 	}
 	const isTape = !isArtist && boxEl.classList.contains('hero-tape');
+	const isCrystalCd = !isArtist && boxEl.classList.contains('hero-crystal-disc');
 	return {
 		kind: currentDetail.kind,
 		rect,
 		src,
-		radius: isArtist ? '50%' : '10px',
+		radius: isArtist || isCrystalCd ? '50%' : '10px',
 		isTape,
-		tapeTitle: isTape ? boxEl.dataset.albumTitle || currentDetail.label || '' : '',
+		isCrystalCd,
+		tapeTitle: isTape || isCrystalCd ? boxEl.dataset.albumTitle || currentDetail.label || '' : '',
 		tapeSubtitle: isTape ? document.querySelector('.hero-sub')?.textContent || '' : '',
 		albumId: currentDetail.kind === 'album' ? currentDetail.id || null : null,
 		artistName: isArtist ? currentDetail.name || null : null,
@@ -4755,9 +5430,10 @@ function runFlyCoverTransition(
 	fadeWrap = null,
 	onFinish = null,
 ) {
-	if (!origin || !origin.rect || (!origin.src && !origin.tapeEl)) {
-		if (origin?.tapeEl) {
-			origin.tapeEl.remove();
+	const customEl = origin?.tapeEl || origin?.cdEl || null;
+	if (!origin || !origin.rect || (!origin.src && !customEl)) {
+		if (customEl) {
+			customEl.remove();
 		}
 		if (onFinish) {
 			onFinish();
@@ -4766,8 +5442,8 @@ function runFlyCoverTransition(
 	}
 	const target = targetEl || document.querySelector('.hero-art');
 	if (!target) {
-		if (origin.tapeEl) {
-			origin.tapeEl.remove();
+		if (customEl) {
+			customEl.remove();
 		}
 		if (onFinish) {
 			onFinish();
@@ -4778,8 +5454,8 @@ function runFlyCoverTransition(
 	const toRect = target.getBoundingClientRect();
 	if (!toRect.width || !toRect.height) {
 		target.classList.remove('is-flying-target');
-		if (origin.tapeEl) {
-			origin.tapeEl.remove();
+		if (customEl) {
+			customEl.remove();
 		}
 		if (onFinish) {
 			onFinish();
@@ -4788,8 +5464,8 @@ function runFlyCoverTransition(
 	}
 	if (toRect.bottom <= 0 || toRect.top >= window.innerHeight || toRect.right <= 0 || toRect.left >= window.innerWidth) {
 		target.classList.remove('is-flying-target');
-		if (origin.tapeEl) {
-			origin.tapeEl.remove();
+		if (customEl) {
+			customEl.remove();
 		}
 		if (onFinish) {
 			onFinish();
@@ -4802,8 +5478,8 @@ function runFlyCoverTransition(
 	if (fadeWrap) {
 		fadeWrap.classList.add('is-returning');
 	}
-	const ghost = origin.tapeEl || document.createElement('img');
-	if (!origin.tapeEl) {
+	const ghost = customEl || document.createElement('img');
+	if (!customEl) {
 		ghost.className = 'fly-cover';
 		ghost.src = origin.src;
 		ghost.style.left = `${origin.rect.left}px`;
@@ -4822,7 +5498,7 @@ function runFlyCoverTransition(
 			return;
 		}
 		finished = true;
-		if (origin.tapeEl) {
+		if (customEl) {
 			target.classList.add('is-fly-settled');
 		}
 		target.classList.remove('is-flying-target');
@@ -4841,7 +5517,36 @@ function runFlyCoverTransition(
 		});
 	};
 
-	if (origin.tapeEl) {
+	if (origin.cdEl) {
+		let flightStarted = false;
+		const onEnd = (ev) => {
+			if (flightStarted && ev.target === ghost && ev.propertyName === 'transform') {
+				ghost.removeEventListener('transitionend', onEnd);
+				finish();
+			}
+		};
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => {
+				ghost.style.transition = 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)';
+				void ghost.offsetWidth;
+				flightStarted = true;
+				ghost.addEventListener('transitionend', onEnd);
+				const baseSize = origin.originSize || origin.rect.width || 180;
+				const toCx = toRect.left + toRect.width / 2;
+				const toCy = toRect.top + toRect.height / 2;
+				const fromCx = origin.originLeft + baseSize / 2;
+				const fromCy = origin.originTop + baseSize / 2;
+				const dx = toCx - fromCx;
+				const dy = toCy - fromCy;
+				const s = toRect.width / baseSize;
+				ghost.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0px) scale(${s.toFixed(4)})`;
+			});
+		});
+		setTimeout(() => {
+			ghost.removeEventListener('transitionend', onEnd);
+			finish();
+		}, 660);
+	} else if (origin.tapeEl) {
 		let flightStarted = false;
 		const onEnd = (ev) => {
 			if (flightStarted && ev.target === ghost && ev.propertyName === 'transform') {
@@ -4971,6 +5676,90 @@ function runTapeReturnTransition(origin, flow) {
 	}, 580);
 }
 
+/**
+ * Symmetrical 3-stage return choreography for Transparent Crystal CD Flow:
+ * opens the focused crystal case with disc hidden, flies the spinning full-face printed CD
+ * from Album Detail back above the open tray, seats it cleanly onto the spindle hub,
+ * swings the hinged acrylic lid shut, then brings the diagonal stack and 3D editorial info back.
+ */
+function runCrystalCdReturnTransition(origin, flow) {
+	if (!origin || !origin.rect || !flow) {
+		return;
+	}
+	const centerIdx = Math.round(flow.pos);
+	flow.wrap?.classList.add('is-moving');
+	flow.openingIndex = centerIdx;
+	flow.paint();
+
+	const targetNode = flow.nodeForIndex(centerIdx);
+	const discEl = targetNode ? targetNode.querySelector('.cf-crystal-disc') : null;
+	if (!targetNode || !discEl) {
+		flow.openingIndex = null;
+		flow.wrap?.classList.remove('is-moving');
+		flow.paint();
+		return;
+	}
+
+	targetNode.classList.add('is-case-open', 'is-disc-lifted');
+	const discRect = discEl.getBoundingClientRect();
+	if (!discRect.width || !discRect.height) {
+		targetNode.classList.remove('is-case-open', 'is-disc-lifted');
+		flow.openingIndex = null;
+		flow.wrap?.classList.remove('is-moving');
+		flow.paint();
+		return;
+	}
+
+	const discSize = Math.max(120, Math.round(Math.min(discRect.width, discRect.height)));
+	const originLeft = discRect.left + (discRect.width - discSize) / 2;
+	const originTop = discRect.top + (discRect.height - discSize) / 2;
+	const fromCx = origin.rect.left + origin.rect.width / 2;
+	const fromCy = origin.rect.top + origin.rect.height / 2;
+	const toCx = originLeft + discSize / 2;
+	const toCy = originTop + discSize / 2;
+	const startDx = fromCx - toCx;
+	const startDy = fromCy - toCy;
+	const startScale = origin.rect.width / discSize;
+
+	const wrap = document.createElement('div');
+	wrap.innerHTML = buildCrystalDiscHtml(origin.src || '', origin.tapeTitle || '', 'crystal-cd-fly is-spinning');
+	const cdGhost = wrap.firstElementChild;
+	cdGhost.style.left = `${originLeft}px`;
+	cdGhost.style.top = `${originTop}px`;
+	cdGhost.style.width = `${discSize}px`;
+	cdGhost.style.height = `${discSize}px`;
+	cdGhost.style.transform = `translate3d(${startDx.toFixed(1)}px, ${startDy.toFixed(1)}px, 0px) scale(${startScale.toFixed(4)})`;
+	document.body.appendChild(cdGhost);
+
+	void cdGhost.offsetWidth;
+
+	// Stage 1: fly spinning CD from detail hero back above the open crystal tray
+	cdGhost.style.transition = 'transform 460ms cubic-bezier(0.22, 1, 0.36, 1)';
+	requestAnimationFrame(() => {
+		flow.wrap?.classList.remove('is-moving');
+		cdGhost.style.transform = 'translate3d(-18px, -68px, 0px) scale(1.08)';
+	});
+
+	// Stage 2: drop disc cleanly onto the molded spindle rosette
+	setTimeout(() => {
+		cdGhost.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+		cdGhost.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
+
+		// Stage 3: hand off to inner tray disc, swing crystal lid shut, restore diagonal showcase
+		setTimeout(() => {
+			targetNode.classList.remove('is-disc-lifted');
+			requestAnimationFrame(() => {
+				cdGhost.remove();
+			});
+			targetNode.classList.remove('is-case-open');
+			setTimeout(() => {
+				flow.openingIndex = null;
+				flow.paint();
+			}, 330);
+		}, 250);
+	}, 450);
+}
+
 function openDetail(next, from, flyOrigin = null) {
 	if (detail) {
 		navStack.push({
@@ -5050,6 +5839,21 @@ function closeDetail() {
 	render();
 }
 
+function buildCrystalDiscHtml(imgSrc, title, extraClass = '') {
+	const cls = extraClass ? `hero-crystal-disc ${extraClass}` : 'hero-crystal-disc';
+	return `<div class="${cls}" data-album-title="${escapeHtml(title ?? '')}">
+				<div class="hero-crystal-disc-spin">
+					${imgSrc ? `<img class="hero-crystal-disc-img" src="${imgSrc}" alt="">` : '<div class="hero-crystal-disc-img is-broken"></div>'}
+					<div class="cf-crystal-disc-sheen" aria-hidden="true"></div>
+					<div class="cf-crystal-disc-grooves" aria-hidden="true"></div>
+					<div class="cf-crystal-disc-hub" aria-hidden="true">
+						<div class="cf-crystal-disc-rosette"></div>
+						<div class="cf-crystal-disc-hole"></div>
+					</div>
+				</div>
+			</div>`;
+}
+
 function buildTapeShellHtml(imgSrc, title, subtitle, extraClass = '') {
 	const cls = extraClass ? `hero-tape ${extraClass}` : 'hero-tape';
 	return `<div class="${cls}" data-album-title="${escapeHtml(title ?? '')}">
@@ -5073,7 +5877,14 @@ function buildTapeShellHtml(imgSrc, title, subtitle, extraClass = '') {
 function hero(artworkUrl, title, subtitle, meta, actions, onSubtitleClick = null, options = {}) {
 	const box = document.createElement('div');
 	const caseStyle = options.caseStyle || 'plain';
-	box.className = caseStyle === 'cd' ? 'hero has-case' : caseStyle === 'tape' ? 'hero has-tape' : 'hero';
+	box.className =
+		caseStyle === 'cd'
+			? 'hero has-case'
+			: caseStyle === 'tape'
+				? 'hero has-tape'
+				: caseStyle === 'crystal-cd'
+					? 'hero has-crystal-cd'
+					: 'hero';
 	const imgSrc = artworkUrl ? artSize(artworkUrl, 500) : '';
 	let artBlock;
 	if (caseStyle === 'cd') {
@@ -5097,6 +5908,8 @@ function hero(artworkUrl, title, subtitle, meta, actions, onSubtitleClick = null
 			</div>`;
 	} else if (caseStyle === 'tape') {
 		artBlock = buildTapeShellHtml(imgSrc, title, subtitle);
+	} else if (caseStyle === 'crystal-cd') {
+		artBlock = buildCrystalDiscHtml(imgSrc, title);
 	} else {
 		artBlock = imgSrc
 			? `<img class="hero-art" src="${imgSrc}" alt="">`
@@ -5597,7 +6410,8 @@ function renderDetail() {
 			banner.innerHTML = `<div class="album-hero-bg" style="background-image:url('${artSize(album.artworkUrl, 600)}')"></div>`;
 		}
 		const viewMode = effectiveAlbumView();
-		const caseStyle = viewMode === 'shelf' ? 'cd' : viewMode === 'tape' ? 'tape' : 'plain';
+		const caseStyle =
+			viewMode === 'shelf' ? 'cd' : viewMode === 'tape' ? 'tape' : viewMode === 'crystal' ? 'crystal-cd' : 'plain';
 		banner.appendChild(
 			hero(
 				album.artworkUrl,
@@ -5647,12 +6461,14 @@ function renderDetail() {
 		} else if (pendingFlyTransition) {
 			const fly = pendingFlyTransition;
 			pendingFlyTransition = null;
-			const targetBox = container.querySelector(caseStyle === 'tape' ? '.hero-tape' : '.hero-art');
-			runFlyCoverTransition(fly, targetBox, '10px');
-		} else if (suppressHeroEnterAnim && caseStyle === 'tape') {
-			const tapeBox = container.querySelector('.hero-tape');
-			if (tapeBox) {
-				tapeBox.classList.add('is-fly-settled');
+			const targetBox = container.querySelector(
+				caseStyle === 'tape' ? '.hero-tape' : caseStyle === 'crystal-cd' ? '.hero-crystal-disc' : '.hero-art',
+			);
+			runFlyCoverTransition(fly, targetBox, caseStyle === 'crystal-cd' ? '50%' : '10px');
+		} else if (suppressHeroEnterAnim && (caseStyle === 'tape' || caseStyle === 'crystal-cd')) {
+			const settledBox = container.querySelector(caseStyle === 'tape' ? '.hero-tape' : '.hero-crystal-disc');
+			if (settledBox) {
+				settledBox.classList.add('is-fly-settled');
 			}
 		}
 		markPlayingRow();
@@ -6107,8 +6923,54 @@ if (radioToggleBtn) {
 }
 const radioSkipBtn = el('radio-skip');
 if (radioSkipBtn) {
-	radioSkipBtn.addEventListener('click', () => send({ type: 'skipRadioSpeech' }));
+	radioSkipBtn.addEventListener('click', (event) => {
+		event.stopPropagation();
+		send({ type: 'skipRadioSpeech' });
+	});
 }
+const radioBannerBar = el('radio-banner-bar');
+if (radioBannerBar) {
+	const toggleTranscript = () => {
+		const banner = el('radio-banner');
+		if (!banner || banner.hidden) {
+			return;
+		}
+		radioTranscriptExpanded = !radioTranscriptExpanded;
+		if (!radioTranscriptExpanded && (!radioState || !radioState.phase || radioState.phase === 'idle')) {
+			radioLingerStatus = null;
+		}
+		syncRadioUi();
+	};
+	radioBannerBar.addEventListener('click', toggleTranscript);
+	radioBannerBar.addEventListener('keydown', (event) => {
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			toggleTranscript();
+		}
+	});
+}
+document.addEventListener('click', (event) => {
+	if (!radioTranscriptExpanded) {
+		return;
+	}
+	const banner = el('radio-banner');
+	if (banner && !banner.hidden && !banner.contains(event.target)) {
+		radioTranscriptExpanded = false;
+		if (!radioState || !radioState.phase || radioState.phase === 'idle') {
+			radioLingerStatus = null;
+		}
+		syncRadioUi();
+	}
+});
+document.addEventListener('keydown', (event) => {
+	if (event.key === 'Escape' && radioTranscriptExpanded) {
+		radioTranscriptExpanded = false;
+		if (!radioState || !radioState.phase || radioState.phase === 'idle') {
+			radioLingerStatus = null;
+		}
+		syncRadioUi();
+	}
+});
 
 // ---------------------------------------------------------------- auth gate
 
@@ -6482,6 +7344,42 @@ function renderForYou() {
 	}
 
 	el('count').textContent = forYouData.personalized ? '为你定制' : '';
+	const cloudAccount = settings && settings.cloudAccount;
+	if (cloudAccount && cloudAccount.supported && !forYouData.personalized) {
+		const banner = document.createElement('div');
+		banner.className = 'fy-cloud-banner';
+		const info = document.createElement('div');
+		info.className = 'fy-cloud-banner-info';
+		const bTitle = document.createElement('div');
+		bTitle.className = 'fy-cloud-banner-title';
+		bTitle.textContent = cloudAccount.connected
+			? '个性化推荐凭据已失效'
+			: '绑定 Apple Music 账号以同步专属推荐';
+		const bSub = document.createElement('div');
+		bSub.className = 'fy-cloud-banner-sub';
+		bSub.textContent = cloudAccount.connected
+			? '当前已回退到本地资料库推荐；重新登录即可恢复「舒缓歌单」「最爱精选」「最近常听」等专属歌单。'
+			: '当前基于本地资料库生成推荐；登录网页账号后即可同步「舒缓歌单」「最爱精选」「最近常听」等专属歌单，完成后会自动关闭浏览器窗口。';
+		info.appendChild(bTitle);
+		info.appendChild(bSub);
+		const actionBtn = document.createElement('button');
+		actionBtn.type = 'button';
+		actionBtn.className = 'fy-cloud-banner-btn';
+		actionBtn.disabled = !!cloudAccount.connecting;
+		actionBtn.textContent = cloudAccount.connecting
+			? '等待网页登录…'
+			: cloudAccount.connected
+				? '重新登录同步'
+				: '登录同步专属推荐';
+		actionBtn.addEventListener('click', () => {
+			actionBtn.disabled = true;
+			actionBtn.textContent = '正在打开登录窗口…';
+			send({ type: 'connectCloudAccount' });
+		});
+		banner.appendChild(info);
+		banner.appendChild(actionBtn);
+		root.appendChild(banner);
+	}
 	const sections = Array.isArray(forYouData.sections) ? forYouData.sections : [];
 	if (forYouError) {
 		const stateBox = document.createElement('div');
@@ -6785,6 +7683,12 @@ function markPlayingRow() {
 		const matchesAlbum = !paused && !!state && !!state.album && state.album.trim() === albumTitle.trim();
 		heroTape.classList.toggle('is-spinning', matchesAlbum);
 	}
+	const heroCrystalDisc = document.querySelector('.hero-crystal-disc:not(.crystal-cd-fly)');
+	if (heroCrystalDisc) {
+		const albumTitle = heroCrystalDisc.dataset.albumTitle || '';
+		const matchesAlbum = !paused && !!state && !!state.album && state.album.trim() === albumTitle.trim();
+		heroCrystalDisc.classList.toggle('is-spinning', matchesAlbum);
+	}
 }
 
 function sortedAlbums(albums) {
@@ -6826,10 +7730,18 @@ function renderAlbums() {
 		if (returnFly) {
 			if (viewMode === 'tape' && returnFly.isTape) {
 				runTapeReturnTransition(returnFly, coverFlow);
+			} else if (viewMode === 'crystal' && returnFly.isCrystalCd) {
+				runCrystalCdReturnTransition(returnFly, coverFlow);
 			} else {
 				const targetNode = coverFlow.nodeForIndex(Math.round(coverFlow.pos));
-				const targetArt = targetNode ? targetNode.querySelector('.cf-art') : null;
-				runFlyCoverTransition(returnFly, targetArt, viewMode === 'shelf' ? '2px' : '5px', targetNode, coverFlow.wrap);
+				const targetArt = targetNode ? targetNode.querySelector('.cf-art, .cf-crystal-disc-img') : null;
+				runFlyCoverTransition(
+					returnFly,
+					targetArt,
+					viewMode === 'crystal' ? '50%' : viewMode === 'shelf' ? '2px' : '5px',
+					targetNode,
+					coverFlow.wrap,
+				);
 			}
 		}
 		return;
@@ -7030,7 +7942,7 @@ function renderSettings() {
 	}
 	radioLiveUi = null;
 	const wrapper = document.createElement('div');
-	wrapper.className = 'settings-shell';
+	wrapper.className = 'settings-page';
 	wrapper.dataset.settingsTab = settingsTab;
 
 	const makeButton = (text, opts = {}) => {
@@ -7041,6 +7953,9 @@ function renderSettings() {
 		btn.textContent = text;
 		if (opts.title) {
 			btn.title = opts.title;
+		}
+		if (opts.disabled) {
+			btn.disabled = true;
 		}
 		if (opts.onClick) {
 			btn.addEventListener('click', opts.onClick);
@@ -7197,63 +8112,309 @@ function renderSettings() {
 		return picker;
 	};
 
-	const tabDefs = [
-		{ id: 'general', label: '常规与播放' },
-		{ id: 'appearance', label: '外观' },
-		{ id: 'radio', label: 'AI 电台' },
-		{ id: 'advanced', label: '高级与诊断' },
+	const makeRadioInput = (id, placeholder, value, type = 'text') => {
+		const control = document.createElement('input');
+		control.id = id;
+		control.className = 'radio-input';
+		control.type = type;
+		control.placeholder = placeholder || '';
+		control.value = value == null ? '' : String(value);
+		control.autocomplete = 'off';
+		control.spellcheck = false;
+		return control;
+	};
+
+	const makeComboInput = (id, placeholder, value, opts = {}) => {
+		const wrap = document.createElement('div');
+		wrap.className = 'radio-combo';
+		const input = makeRadioInput(id, placeholder, value);
+		input.classList.add('radio-combo-input');
+		const toggle = document.createElement('button');
+		toggle.type = 'button';
+		toggle.className = 'radio-combo-toggle';
+		toggle.setAttribute('aria-label', '展开候选列表');
+		toggle.setAttribute('aria-expanded', 'false');
+		toggle.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+		const menu = document.createElement('div');
+		menu.className = 'radio-combo-menu';
+		menu.hidden = true;
+		wrap.append(input, toggle, menu);
+
+		let options = normalizeComboOptions(opts.options);
+		let isOpen = false;
+
+		const api = {
+			wrap,
+			input,
+			toggle,
+			menu,
+			open(showAll = true) {
+				if (activeRadioCombo && activeRadioCombo !== api) {
+					activeRadioCombo.close();
+				}
+				activeRadioCombo = api;
+				isOpen = true;
+				menu.hidden = false;
+				wrap.classList.add('is-open');
+				toggle.setAttribute('aria-expanded', 'true');
+				renderMenu(showAll ? '' : input.value.trim(), showAll);
+			},
+			close() {
+				if (!isOpen) {
+					return;
+				}
+				isOpen = false;
+				menu.hidden = true;
+				wrap.classList.remove('is-open');
+				toggle.setAttribute('aria-expanded', 'false');
+				if (activeRadioCombo === api) {
+					activeRadioCombo = null;
+				}
+			},
+			setOptions(next) {
+				options = normalizeComboOptions(next);
+				if (isOpen) {
+					renderMenu(input.value.trim(), false);
+				}
+			},
+			getOptions() {
+				return options;
+			},
+			refresh() {
+				if (isOpen) {
+					renderMenu(input.value.trim(), false);
+				}
+			},
+		};
+
+		function renderMenu(filterText, showAll) {
+			menu.replaceChildren();
+			const query = showAll ? '' : String(filterText || '').trim().toLowerCase();
+			const currentValue = input.value.trim();
+			const exactMatch = options.some((opt) => opt.value === currentValue);
+			let lastGroup = null;
+			let shown = 0;
+			for (const opt of options) {
+				if (query) {
+					const haystack = `${opt.value} ${opt.label}`.toLowerCase();
+					if (!haystack.includes(query)) {
+						continue;
+					}
+				}
+				const group = opt.group || '';
+				if (group && group !== lastGroup) {
+					const header = document.createElement('div');
+					header.className = 'radio-combo-group';
+					header.textContent = group;
+					menu.appendChild(header);
+				}
+				lastGroup = group;
+				const optionBtn = document.createElement('button');
+				optionBtn.type = 'button';
+				optionBtn.className = 'radio-combo-option';
+				optionBtn.dataset.value = opt.value;
+				const selected = opt.value === currentValue;
+				optionBtn.classList.toggle('is-selected', selected);
+				const check = document.createElement('span');
+				check.className = 'radio-combo-check';
+				check.innerHTML =
+					'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 6.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+				const main = document.createElement('span');
+				main.className = 'radio-combo-option-main';
+				const labelEl = document.createElement('span');
+				labelEl.className = 'radio-combo-option-label';
+				labelEl.textContent = opt.label;
+				main.appendChild(labelEl);
+				if (opt.label !== opt.value) {
+					const valueEl = document.createElement('span');
+					valueEl.className = 'radio-combo-option-value';
+					valueEl.textContent = opt.value;
+					main.appendChild(valueEl);
+				}
+				optionBtn.append(check, main);
+				optionBtn.addEventListener('click', () => {
+					input.value = opt.value;
+					api.close();
+					if (typeof opts.onSelect === 'function') {
+						opts.onSelect(opt);
+					}
+				});
+				menu.appendChild(optionBtn);
+				shown += 1;
+			}
+			if (!shown) {
+				const emptyEl = document.createElement('div');
+				emptyEl.className = 'radio-combo-empty';
+				emptyEl.textContent = query ? '没有匹配的候选项' : '暂无候选，可直接输入或点击探测';
+				menu.appendChild(emptyEl);
+			}
+			if (query && !exactMatch) {
+				const hint = document.createElement('div');
+				hint.className = 'radio-combo-hint';
+				hint.textContent = '回车或保存即可使用自定义值';
+				menu.appendChild(hint);
+			}
+		}
+
+		toggle.addEventListener('click', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			if (isOpen) {
+				api.close();
+			} else {
+				api.open(true);
+			}
+		});
+		input.addEventListener('click', () => {
+			if (!isOpen) {
+				api.open(true);
+			}
+		});
+		input.addEventListener('focus', () => {
+			if (!isOpen) {
+				api.open(true);
+			}
+		});
+		input.addEventListener('input', () => {
+			if (isOpen) {
+				renderMenu(input.value.trim(), false);
+			}
+		});
+		input.addEventListener('keydown', (event) => {
+			if (event.key === 'Escape' && isOpen) {
+				event.stopPropagation();
+				api.close();
+			}
+		});
+
+		return api;
+	};
+
+	const makeField = (labelText, control, extraClass = '', headerAction = null) => {
+		const wrap = document.createElement('div');
+		wrap.className = 'radio-field' + (extraClass ? ` ${extraClass}` : '');
+		const head = document.createElement('div');
+		head.className = 'radio-field-head';
+		const lbl = document.createElement('span');
+		lbl.className = 'radio-field-label';
+		lbl.textContent = labelText;
+		head.appendChild(lbl);
+		if (headerAction) {
+			head.appendChild(headerAction);
+		}
+		wrap.appendChild(head);
+		wrap.appendChild(control);
+		return wrap;
+	};
+
+	const switchSettingsTab = (nextTab) => {
+		if (!SETTINGS_TAB_VALUES.includes(nextTab) || settingsTab === nextTab) {
+			return;
+		}
+		settingsTab = nextTab;
+		radioDirty = false;
+		saveUiState(true);
+		scroller().scrollTop = 0;
+		renderSettings();
+	};
+
+	const navGroups = [
+		{
+			heading: '基础设置',
+			items: [
+				{ id: 'general', label: '常规与播放' },
+				{ id: 'appearance', label: '外观与显示' },
+			],
+		},
+		{
+			heading: 'AI 电台与模型',
+			items: [
+				{ id: 'radio', label: 'AI 电台节目' },
+				{ id: 'llm', label: '大模型提供商' },
+				{ id: 'tts', label: '语音模型后端' },
+			],
+		},
+		{
+			heading: '系统',
+			items: [{ id: 'advanced', label: '高级与诊断' }],
+		},
 	];
 
-	const tabBar = document.createElement('div');
-	tabBar.className = 'settings-tabs';
+	const shell = document.createElement('div');
+	shell.className = 'settings-shell';
+
+	const tabBar = document.createElement('nav');
+	tabBar.className = 'settings-tabs settings-sidebar';
 	tabBar.setAttribute('role', 'tablist');
 	tabBar.setAttribute('aria-label', '设置分类');
-	for (const def of tabDefs) {
-		const btn = document.createElement('button');
-		btn.type = 'button';
-		btn.className = 'settings-tab';
-		btn.setAttribute('role', 'tab');
-		btn.dataset.settingsTab = def.id;
-		const active = settingsTab === def.id;
-		btn.classList.toggle('is-active', active);
-		btn.setAttribute('aria-selected', active ? 'true' : 'false');
-		btn.tabIndex = active ? 0 : -1;
-		const label = document.createElement('span');
-		label.className = 'settings-tab-label';
-		label.textContent = def.label;
-		btn.appendChild(label);
-		if (def.id === 'radio') {
-			const dot = document.createElement('span');
-			dot.className = 'settings-tab-dot';
-			dot.hidden = !(radioState && radioState.enabled);
-			if (radioState && radioState.phase && radioState.phase !== 'idle') {
-				dot.classList.add('is-live');
+	const radioCfgSummary = (settings && settings.radio) || {};
+	const llmCount = Array.isArray(radioCfgSummary.llmProviders) ? radioCfgSummary.llmProviders.length : 0;
+	const ttsCount = Array.isArray(radioCfgSummary.ttsProviders) ? radioCfgSummary.ttsProviders.length : 1;
+
+	for (const group of navGroups) {
+		const sec = document.createElement('div');
+		sec.className = 'settings-nav-section';
+		const head = document.createElement('div');
+		head.className = 'settings-nav-heading';
+		head.textContent = group.heading;
+		sec.appendChild(head);
+		for (const def of group.items) {
+			const btn = document.createElement('button');
+			btn.type = 'button';
+			btn.className = 'settings-tab';
+			btn.setAttribute('role', 'tab');
+			btn.dataset.settingsTab = def.id;
+			const active = settingsTab === def.id;
+			btn.classList.toggle('is-active', active);
+			btn.setAttribute('aria-selected', active ? 'true' : 'false');
+			btn.tabIndex = active ? 0 : -1;
+			const label = document.createElement('span');
+			label.className = 'settings-tab-label';
+			label.textContent = def.label;
+			btn.appendChild(label);
+			if (def.id === 'radio') {
+				const dot = document.createElement('span');
+				dot.className = 'settings-tab-dot';
+				dot.hidden = !(radioState && radioState.enabled);
+				if (radioState && radioState.phase && radioState.phase !== 'idle') {
+					dot.classList.add('is-live');
+				}
+				btn.appendChild(dot);
 			}
-			btn.appendChild(dot);
+			if (def.id === 'llm' && llmCount > 0) {
+				const countBadge = document.createElement('span');
+				countBadge.className = 'settings-tab-count';
+				countBadge.textContent = String(llmCount);
+				btn.appendChild(countBadge);
+			}
+			if (def.id === 'tts' && ttsCount > 0) {
+				const countBadge = document.createElement('span');
+				countBadge.className = 'settings-tab-count';
+				countBadge.textContent = String(ttsCount);
+				btn.appendChild(countBadge);
+			}
+			if (def.id === 'advanced') {
+				const failures = (settings && settings.failures) || [];
+				if (failures.length > 0) {
+					const badge = document.createElement('span');
+					badge.className = 'settings-tab-badge';
+					badge.textContent = String(failures.length);
+					btn.appendChild(badge);
+				}
+			}
+			btn.addEventListener('click', () => switchSettingsTab(def.id));
+			sec.appendChild(btn);
 		}
-		if (def.id === 'advanced') {
-			const failures = (settings && settings.failures) || [];
-			if (failures.length > 0) {
-				const badge = document.createElement('span');
-				badge.className = 'settings-tab-badge';
-				badge.textContent = String(failures.length);
-				btn.appendChild(badge);
-			}
-		}
-		btn.addEventListener('click', () => {
-			if (settingsTab === def.id) {
-				return;
-			}
-			settingsTab = def.id;
-			radioDirty = false;
-			saveUiState(true);
-			scroller().scrollTop = 0;
-			renderSettings();
-		});
-		tabBar.appendChild(btn);
+		tabBar.appendChild(sec);
 	}
 	tabBar.addEventListener('keydown', (event) => {
-		if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+		if (
+			event.key !== 'ArrowLeft' &&
+			event.key !== 'ArrowRight' &&
+			event.key !== 'ArrowUp' &&
+			event.key !== 'ArrowDown'
+		) {
 			return;
 		}
 		const tabs = [...tabBar.querySelectorAll('.settings-tab')];
@@ -7261,7 +8422,7 @@ function renderSettings() {
 		if (index < 0) {
 			return;
 		}
-		const delta = event.key === 'ArrowRight' ? 1 : -1;
+		const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
 		const next = tabs[(index + delta + tabs.length) % tabs.length];
 		if (next) {
 			event.preventDefault();
@@ -7269,12 +8430,13 @@ function renderSettings() {
 			next.click();
 		}
 	});
-	wrapper.appendChild(tabBar);
+	shell.appendChild(tabBar);
 
 	const panel = document.createElement('div');
 	panel.className = 'settings-panel';
 	panel.dataset.settingsPanel = settingsTab;
-	wrapper.appendChild(panel);
+	shell.appendChild(panel);
+	wrapper.appendChild(shell);
 
 	const renderGeneralTab = (host) => {
 		const accountGroup = makeGroup('账号与资料库');
@@ -7304,6 +8466,45 @@ function renderSettings() {
 				control: loginBtn,
 			}),
 		);
+
+		const cloudAccount = settings && settings.cloudAccount;
+		if (cloudAccount && cloudAccount.supported) {
+			const cloudPill = document.createElement('span');
+			cloudPill.className =
+				'settings-pill' +
+				(cloudAccount.connected ? ' is-ok' : cloudAccount.connecting ? ' is-warn' : '');
+			cloudPill.textContent = cloudAccount.connected
+				? '已绑定'
+				: cloudAccount.connecting
+					? '登录中'
+					: '未绑定';
+			let cloudBtn;
+			if (cloudAccount.connecting) {
+				cloudBtn = makeButton('等待登录…', { disabled: true });
+			} else if (cloudAccount.connected) {
+				cloudBtn = makeButton('解绑', {
+					danger: true,
+					onClick: () => send({ type: 'disconnectCloudAccount' }),
+				});
+			} else {
+				cloudBtn = makeButton('绑定网页账号', {
+					primary: true,
+					onClick: () => send({ type: 'connectCloudAccount' }),
+				});
+			}
+			accountGroup.card.appendChild(
+				makeItem({
+					label: '云端个性化推荐',
+					hint: cloudAccount.connected
+						? '已绑定网页账号，可同步「为我推荐」专属歌单并静默添加到云端资料库'
+						: cloudAccount.connecting
+							? '已打开登录窗口，完成登录后将自动保存凭据并关闭浏览器窗口'
+							: '本地播放免登录；绑定网页账号后可与 Windows 一致同步「舒缓歌单」「最爱精选」等专属推荐',
+					badge: cloudPill,
+					control: cloudBtn,
+				}),
+			);
+		}
 
 		const counts = settings && settings.library;
 		let libHint = '尚未加载，建议刷新一次';
@@ -7403,6 +8604,8 @@ function renderSettings() {
 				'<svg viewBox="0 0 64 44" aria-hidden="true"><g fill="currentColor"><path d="M7 12l14-5 5 29-14 5z" opacity=".28"/><rect x="28" y="7" width="14" height="29" rx="2" opacity=".68"/><path d="M46 7l11 5-4 29-11-5z" opacity=".28"/></g></svg>',
 			shelf: '<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="7" y="9" width="21" height="25" rx="3" fill="currentColor" opacity=".38"/><circle cx="42" cy="21" r="13" fill="currentColor" opacity=".58"/><circle cx="42" cy="21" r="4" fill="var(--am-bg)"/><rect x="6" y="36" width="52" height="3" rx="1.5" fill="currentColor" opacity=".28"/></svg>',
 			tape: '<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="7" y="8" width="50" height="29" rx="6" fill="currentColor" opacity=".26"/><rect x="14" y="14" width="36" height="14" rx="3" fill="currentColor" opacity=".52"/><circle cx="23" cy="21" r="4" fill="var(--am-bg)"/><circle cx="41" cy="21" r="4" fill="var(--am-bg)"/><rect x="18" y="31" width="28" height="3" rx="1.5" fill="currentColor" opacity=".4"/></svg>',
+			crystal:
+				'<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="12" y="6" width="40" height="32" rx="3" fill="currentColor" opacity=".18" stroke="currentColor" stroke-width="1.6" stroke-opacity=".55"/><rect x="12" y="6" width="7" height="32" rx="1.5" fill="currentColor" opacity=".58"/><circle cx="35" cy="22" r="11.5" fill="currentColor" opacity=".48"/><circle cx="35" cy="22" r="4" fill="var(--am-bg)"/><path d="M22 9l27 0M49 9l0 26" stroke="currentColor" stroke-width="1.2" stroke-opacity=".45"/></svg>',
 			cover:
 				'<svg viewBox="0 0 64 44" aria-hidden="true"><rect x="19" y="4" width="26" height="26" rx="7" fill="currentColor" opacity=".58"/><rect x="23" y="33" width="18" height="4" rx="2" fill="currentColor" opacity=".28"/><rect x="27" y="39" width="10" height="3" rx="1.5" fill="currentColor" opacity=".18"/></svg>',
 			cd: '<svg viewBox="0 0 64 44" aria-hidden="true"><circle cx="32" cy="22" r="16" fill="currentColor" opacity=".46"/><circle cx="32" cy="22" r="7" fill="currentColor" opacity=".28"/><circle cx="32" cy="22" r="2.4" fill="var(--am-bg)"/></svg>',
@@ -7416,13 +8619,14 @@ function renderSettings() {
 		albumTitle.textContent = '专辑视图';
 		const albumHint = document.createElement('div');
 		albumHint.className = 'settings-item-hint';
-		albumHint.textContent = '网格、Cover Flow 3D、实体唱片或磁带';
+		albumHint.textContent = '网格、Cover Flow 3D、实体唱片、磁带或透明水晶 CD 盒';
 		const albumPicker = makeStylePicker(
 			[
 				{ value: 'grid', title: '网格', caption: '简洁 2×2 封面网格', svg: SVG.grid },
 				{ value: 'coverflow', title: 'Cover Flow', caption: '经典 3D 倾斜浏览', svg: SVG.coverflow },
 				{ value: 'shelf', title: '实体唱片', caption: '唱片架与黑胶封面', svg: SVG.shelf },
 				{ value: 'tape', title: '磁带', caption: '复古卡带封面', svg: SVG.tape },
+				{ value: 'crystal', title: '透明 CD 盒', caption: '斜向水晶 CD 盒 3D 展示', svg: SVG.crystal },
 			],
 			effectiveAlbumView(),
 			(value) => {
@@ -7489,42 +8693,6 @@ function renderSettings() {
 		const cfg = (settings && settings.radio) || {};
 		let dirtyBar = null;
 
-		function collectDirtyTextPatch() {
-			const patch = {
-				ttsProvider: ttsProviderSelect.value,
-				ttsRegion: ttsRegionInput.value.trim(),
-				ttsStyle: ttsStyleSelect.value,
-				stationName: stationInput.value.trim(),
-				hostName: hostInput.value.trim(),
-				city: cityInput.value.trim(),
-				llmBaseUrl: llmBaseUrlInput.value.trim(),
-				llmModel: llmModelInput.value.trim(),
-				ttsBaseUrl: ttsBaseUrlInput.value.trim(),
-				ttsModel: ttsModelInput.value.trim(),
-				ttsVoice: ttsVoiceInput.value.trim(),
-			};
-			const llmKey = llmKeyInput.value.trim();
-			const ttsKey = ttsKeyInput.value.trim();
-			if (llmKey) {
-				patch.llmApiKey = llmKey;
-			}
-			if (ttsKey) {
-				patch.ttsApiKey = ttsKey;
-			}
-			return patch;
-		}
-
-		function buildFullRadioPatch() {
-			return {
-				enabled: enabledSwitch.classList.contains('is-on'),
-				transitionStyle: transitionSelect.value === 'ducking' ? 'ducking' : 'serial',
-				includeNews: newsSwitch.classList.contains('is-on'),
-				ttsSpeed: Number(speedInput.value) || 1,
-				voiceVolume: Number(voiceVolumeInput.value) || 1,
-				...collectDirtyTextPatch(),
-			};
-		}
-
 		function updateDirtyBar() {
 			if (!dirtyBar) {
 				return;
@@ -7538,263 +8706,48 @@ function renderSettings() {
 			updateDirtyBar();
 		}
 
-		function revertRadioChanges() {
-			radioDirty = false;
-			renderSettings();
+		function collectProgramPatch() {
+			return {
+				stationName: stationInput.value.trim(),
+				hostName: hostInput.value.trim(),
+				city: cityInput.value.trim(),
+			};
 		}
 
-		function applyLocalRadioPatch(patch) {
+		function applyLocalProgramPatch(patch) {
 			if (settings && settings.radio) {
-				const r = settings.radio;
-				for (const key of [
-					'enabled',
-					'transitionStyle',
-					'includeNews',
-					'stationName',
-					'hostName',
-					'city',
-					'llmBaseUrl',
-					'llmModel',
-					'ttsProvider',
-					'ttsRegion',
-					'ttsStyle',
-					'ttsBaseUrl',
-					'ttsModel',
-					'ttsVoice',
-					'ttsSpeed',
-					'voiceVolume',
-				]) {
+				for (const key of ['enabled', 'transitionStyle', 'stationName', 'hostName', 'city']) {
 					if (patch[key] !== undefined) {
-						r[key] = patch[key];
+						settings.radio[key] = patch[key];
 					}
 				}
-				if (patch.ttsApiKey) {
-					r.hasTtsApiKey = true;
-				}
-				if (patch.llmApiKey) {
-					r.hasLlmApiKey = true;
-				}
 			}
-			llmKeyInput.value = '';
-			ttsKeyInput.value = '';
 		}
 
-		function saveRadioChanges() {
+		function saveProgramChanges() {
 			if (document.activeElement && typeof document.activeElement.blur === 'function') {
 				document.activeElement.blur();
 			}
-			const patch = buildFullRadioPatch();
+			const patch = {
+				enabled: enabledSwitch.classList.contains('is-on'),
+				transitionStyle: transitionSelect.value === 'ducking' ? 'ducking' : 'serial',
+				...collectProgramPatch(),
+			};
 			send({ type: 'setRadioConfig', patch });
 			radioDirty = false;
 			updateDirtyBar();
-			applyLocalRadioPatch(patch);
+			applyLocalProgramPatch(patch);
 			radioState = { ...(radioState || { phase: 'idle' }), enabled: patch.enabled };
 			syncRadioUi();
-			showToast('AI 电台设置已保存');
+			showToast('AI 电台节目设置已保存');
 		}
-
-		const makeRadioInput = (id, placeholder, value, type = 'text') => {
-			const control = document.createElement('input');
-			control.id = id;
-			control.className = 'radio-input';
-			control.type = type;
-			control.placeholder = placeholder || '';
-			control.value = value == null ? '' : String(value);
-			control.autocomplete = 'off';
-			control.spellcheck = false;
-			return control;
-		};
-
-		const makeComboInput = (id, placeholder, value, opts = {}) => {
-			const wrap = document.createElement('div');
-			wrap.className = 'radio-combo';
-			const input = makeRadioInput(id, placeholder, value);
-			input.classList.add('radio-combo-input');
-			const toggle = document.createElement('button');
-			toggle.type = 'button';
-			toggle.className = 'radio-combo-toggle';
-			toggle.setAttribute('aria-label', '展开候选列表');
-			toggle.setAttribute('aria-expanded', 'false');
-			toggle.innerHTML =
-				'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-			const menu = document.createElement('div');
-			menu.className = 'radio-combo-menu';
-			menu.hidden = true;
-			wrap.append(input, toggle, menu);
-
-			let options = normalizeComboOptions(opts.options);
-			let isOpen = false;
-
-			const api = {
-				wrap,
-				input,
-				toggle,
-				menu,
-				open(showAll = true) {
-					if (activeRadioCombo && activeRadioCombo !== api) {
-						activeRadioCombo.close();
-					}
-					activeRadioCombo = api;
-					isOpen = true;
-					menu.hidden = false;
-					wrap.classList.add('is-open');
-					toggle.setAttribute('aria-expanded', 'true');
-					renderMenu(showAll ? '' : input.value.trim(), showAll);
-				},
-				close() {
-					if (!isOpen) {
-						return;
-					}
-					isOpen = false;
-					menu.hidden = true;
-					wrap.classList.remove('is-open');
-					toggle.setAttribute('aria-expanded', 'false');
-					if (activeRadioCombo === api) {
-						activeRadioCombo = null;
-					}
-				},
-				setOptions(next) {
-					options = normalizeComboOptions(next);
-					if (isOpen) {
-						renderMenu(input.value.trim(), false);
-					}
-				},
-				getOptions() {
-					return options;
-				},
-				refresh() {
-					if (isOpen) {
-						renderMenu(input.value.trim(), false);
-					}
-				},
-			};
-
-			function renderMenu(filterText, showAll) {
-				menu.replaceChildren();
-				const query = showAll ? '' : String(filterText || '').trim().toLowerCase();
-				const currentValue = input.value.trim();
-				const exactMatch = options.some((opt) => opt.value === currentValue);
-				let lastGroup = null;
-				let shown = 0;
-				for (const opt of options) {
-					if (query) {
-						const haystack = `${opt.value} ${opt.label}`.toLowerCase();
-						if (!haystack.includes(query)) {
-							continue;
-						}
-					}
-					const group = opt.group || '';
-					if (group && group !== lastGroup) {
-						const header = document.createElement('div');
-						header.className = 'radio-combo-group';
-						header.textContent = group;
-						menu.appendChild(header);
-					}
-					lastGroup = group;
-					const optionBtn = document.createElement('button');
-					optionBtn.type = 'button';
-					optionBtn.className = 'radio-combo-option';
-					optionBtn.dataset.value = opt.value;
-					const selected = opt.value === currentValue;
-					optionBtn.classList.toggle('is-selected', selected);
-					const check = document.createElement('span');
-					check.className = 'radio-combo-check';
-					check.innerHTML =
-						'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 6.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-					const main = document.createElement('span');
-					main.className = 'radio-combo-option-main';
-					const labelEl = document.createElement('span');
-					labelEl.className = 'radio-combo-option-label';
-					labelEl.textContent = opt.label;
-					main.appendChild(labelEl);
-					if (opt.label !== opt.value) {
-						const valueEl = document.createElement('span');
-						valueEl.className = 'radio-combo-option-value';
-						valueEl.textContent = opt.value;
-						main.appendChild(valueEl);
-					}
-					optionBtn.append(check, main);
-					optionBtn.addEventListener('click', () => {
-						input.value = opt.value;
-						api.close();
-						if (typeof opts.onSelect === 'function') {
-							opts.onSelect(opt);
-						}
-					});
-					menu.appendChild(optionBtn);
-					shown += 1;
-				}
-				if (!shown) {
-					const emptyEl = document.createElement('div');
-					emptyEl.className = 'radio-combo-empty';
-					emptyEl.textContent = query ? '没有匹配的候选项' : '暂无候选，可直接输入或点击探测';
-					menu.appendChild(emptyEl);
-				}
-				if (query && !exactMatch) {
-					const hint = document.createElement('div');
-					hint.className = 'radio-combo-hint';
-					hint.textContent = '回车或保存即可使用自定义值';
-					menu.appendChild(hint);
-				}
-			}
-
-			toggle.addEventListener('click', (event) => {
-				event.preventDefault();
-				event.stopPropagation();
-				if (isOpen) {
-					api.close();
-				} else {
-					api.open(true);
-				}
-			});
-			input.addEventListener('click', () => {
-				if (!isOpen) {
-					api.open(true);
-				}
-			});
-			input.addEventListener('focus', () => {
-				if (!isOpen) {
-					api.open(true);
-				}
-			});
-			input.addEventListener('input', () => {
-				if (isOpen) {
-					renderMenu(input.value.trim(), false);
-				}
-			});
-			input.addEventListener('keydown', (event) => {
-				if (event.key === 'Escape' && isOpen) {
-					event.stopPropagation();
-					api.close();
-				}
-			});
-
-			return api;
-		};
-
-		const makeField = (labelText, control, extraClass = '', headerAction = null) => {
-			const wrap = document.createElement('div');
-			wrap.className = 'radio-field' + (extraClass ? ` ${extraClass}` : '');
-			const head = document.createElement('div');
-			head.className = 'radio-field-head';
-			const lbl = document.createElement('span');
-			lbl.className = 'radio-field-label';
-			lbl.textContent = labelText;
-			head.appendChild(lbl);
-			if (headerAction) {
-				head.appendChild(headerAction);
-			}
-			wrap.appendChild(head);
-			wrap.appendChild(control);
-			return wrap;
-		};
 
 		const bindDirtyInput = (input) => {
 			input.addEventListener('input', markDirty);
 			input.addEventListener('keydown', (event) => {
 				if (event.key === 'Enter') {
 					event.preventDefault();
-					saveRadioChanges();
+					saveProgramChanges();
 				}
 			});
 		};
@@ -7812,7 +8765,7 @@ function renderSettings() {
 		heroTitle.textContent = 'AI 电台主播';
 		const heroSub = document.createElement('div');
 		heroSub.className = 'radio-hero-sub';
-		heroSub.textContent = 'Apple Music 1 风格 · 每日开播、时段问候、歌单导听与曲目简介';
+		heroSub.textContent = 'Apple Music 1 风格 · 整张歌单一次编排、自然串联与结尾告别';
 		const heroStatus = document.createElement('span');
 		heroStatus.id = 'radio-hero-status';
 		heroStatus.className = 'settings-pill';
@@ -7845,8 +8798,84 @@ function renderSettings() {
 		hero.append(heroIcon, heroMain, heroActions);
 		host.appendChild(hero);
 
-		// Group 1: 播报与节目
-		const programGroup = makeGroup('播报与节目', '开播行为与电台身份');
+		// Active AI & TTS backends overview cards (jump directly to Provider Studios)
+		const overviewGrid = document.createElement('div');
+		overviewGrid.className = 'radio-overview-grid';
+
+		const llmList = Array.isArray(cfg.llmProviders) ? cfg.llmProviders : [];
+		const activeLlm =
+			llmList.find((p) => p.id === cfg.activeLlmProviderId) ||
+			llmList[0] ||
+			(cfg.llmBaseUrl
+				? {
+						name: inferRadioLlmProviderName(cfg.llmBaseUrl),
+						baseUrl: cfg.llmBaseUrl,
+						model: cfg.llmModel || 'deepseek-chat',
+						hasApiKey: !!cfg.hasLlmApiKey,
+					}
+				: null);
+		const llmReady = activeLlm
+			? !!(activeLlm.baseUrl && (activeLlm.hasApiKey || isLocalRadioBaseUrl(activeLlm.baseUrl)))
+			: false;
+		const llmOverview = document.createElement('button');
+		llmOverview.type = 'button';
+		llmOverview.className = 'radio-overview-card';
+		llmOverview.dataset.jumpTab = 'llm';
+		llmOverview.innerHTML = `
+			<div class="radio-overview-head">
+				<span class="radio-overview-kicker">大模型文案</span>
+				<span class="settings-pill ${llmReady ? 'is-ok' : activeLlm ? 'is-warn' : ''}">${
+					llmReady ? '已就绪' : activeLlm ? '待配置 Key' : '内置模板'
+				}</span>
+			</div>
+			<div class="radio-overview-title">${escapeHtml(activeLlm ? activeLlm.name || inferRadioLlmProviderName(activeLlm.baseUrl) : '未配置模型提供商')}</div>
+			<div class="radio-overview-meta">${escapeHtml(
+				activeLlm
+					? `${activeLlm.model || '未选模型'}${llmList.length > 1 ? ` · 共 ${llmList.length} 个提供商` : ''}`
+					: '使用内置电台模板文案，点击添加 OpenAI 兼容模型',
+			)}</div>
+			<div class="radio-overview-link">管理大模型提供商 →</div>`;
+		llmOverview.addEventListener('click', () => switchSettingsTab('llm'));
+
+		const ttsList = Array.isArray(cfg.ttsProviders) ? cfg.ttsProviders : [];
+		const activeTts =
+			ttsList.find((p) => p.id === cfg.activeTtsProviderId) ||
+			ttsList[0] || {
+				name: inferRadioTtsProviderName(cfg.ttsProvider || 'edge', cfg.ttsBaseUrl || ''),
+				provider: cfg.ttsProvider || 'edge',
+				voice: cfg.ttsVoice || '',
+				model: cfg.ttsModel || '',
+				baseUrl: cfg.ttsBaseUrl || '',
+				hasApiKey: !!cfg.hasTtsApiKey,
+			};
+		const ttsReady = isTtsProfileConfigured(activeTts);
+		const ttsOverview = document.createElement('button');
+		ttsOverview.type = 'button';
+		ttsOverview.className = 'radio-overview-card';
+		ttsOverview.dataset.jumpTab = 'tts';
+		ttsOverview.innerHTML = `
+			<div class="radio-overview-head">
+				<span class="radio-overview-kicker">语音模型后端</span>
+				<span class="settings-pill ${ttsReady ? 'is-ok' : 'is-warn'}">${ttsReady ? '已就绪' : '待配置 Key'}</span>
+			</div>
+			<div class="radio-overview-title">${escapeHtml(activeTts.name || inferRadioTtsProviderName(activeTts.provider, activeTts.baseUrl))}</div>
+			<div class="radio-overview-meta">${escapeHtml(
+				[
+					radioTtsEngineShortLabel(activeTts.provider),
+					activeTts.voice || activeTts.model || '自动音色',
+					ttsList.length > 1 ? `共 ${ttsList.length} 个配置` : '',
+				]
+					.filter(Boolean)
+					.join(' · '),
+			)}</div>
+			<div class="radio-overview-link">管理语音后端与音色 →</div>`;
+		ttsOverview.addEventListener('click', () => switchSettingsTab('tts'));
+
+		overviewGrid.append(llmOverview, ttsOverview);
+		host.appendChild(overviewGrid);
+
+		// Program identity & transition
+		const programGroup = makeGroup('播报与节目', '开播行为、音乐衔接方式与电台身份');
 		const transitionSelect = makeSelect(
 			'radio-cfg-transition',
 			[
@@ -7871,25 +8900,6 @@ function renderSettings() {
 				control: transitionSelect,
 			}),
 		);
-		const newsSwitch = makeSwitch(
-			'radio-cfg-news',
-			cfg.includeNews !== false,
-			'每日首次播报新闻简报',
-			(next) => {
-				if (settings && settings.radio) {
-					settings.radio.includeNews = next;
-				}
-				send({ type: 'setRadioConfig', patch: { includeNews: next } });
-				showToast(next ? '已开启每日新闻简报' : '已关闭每日新闻简报');
-			},
-		);
-		programGroup.card.appendChild(
-			makeItem({
-				label: '每日首次播报新闻简报',
-				hint: '每日首次开播时自动播报当日热点新闻摘要',
-				control: newsSwitch,
-			}),
-		);
 
 		const stationInput = makeRadioInput('radio-cfg-station', 'Code FM 音乐电台', cfg.stationName);
 		const hostInput = makeRadioInput('radio-cfg-host', '林溪', cfg.hostName);
@@ -7907,12 +8917,1164 @@ function renderSettings() {
 		programGroup.card.appendChild(formRow);
 		host.appendChild(programGroup.root);
 
-		// Group 2: 主播语音 TTS
-		const initialProvider = RADIO_TTS_PROVIDER_VALUES.includes(cfg.ttsProvider) ? cfg.ttsProvider : 'edge';
+		testBtn.addEventListener('click', () => {
+			testBtn.blur();
+			const patch = collectProgramPatch();
+			if (radioDirty) {
+				radioDirty = false;
+				updateDirtyBar();
+				applyLocalProgramPatch(patch);
+				send({ type: 'testRadioBroadcast', patch });
+				showToast('已保存并开始试听主播播报');
+			} else {
+				send({ type: 'testRadioBroadcast' });
+			}
+		});
+
+		dirtyBar = document.createElement('div');
+		dirtyBar.className = 'settings-dirty-bar';
+		dirtyBar.hidden = !radioDirty;
+		const dirtyDot = document.createElement('span');
+		dirtyDot.className = 'settings-dirty-dot';
+		const dirtyText = document.createElement('span');
+		dirtyText.className = 'settings-dirty-text';
+		dirtyText.textContent = '有未保存的电台节目改动';
+		const discardBtn = document.createElement('button');
+		discardBtn.type = 'button';
+		discardBtn.className = 'settings-dirty-discard';
+		discardBtn.textContent = '放弃';
+		discardBtn.addEventListener('click', () => {
+			radioDirty = false;
+			renderSettings();
+		});
+		const saveBtn = document.createElement('button');
+		saveBtn.id = 'radio-save-btn';
+		saveBtn.type = 'button';
+		saveBtn.className = 'radio-primary-btn settings-dirty-save';
+		saveBtn.textContent = '保存更改';
+		saveBtn.addEventListener('click', () => {
+			saveBtn.blur();
+			saveProgramChanges();
+		});
+		dirtyBar.append(dirtyDot, dirtyText, discardBtn, saveBtn);
+		host.appendChild(dirtyBar);
+		updateDirtyBar();
+	};
+
+	const renderLlmTab = (host) => {
+		const cfg = (settings && settings.radio) || {};
+		let dirtyBar = null;
+		const initialProviders = Array.isArray(cfg.llmProviders)
+			? cfg.llmProviders.map((item) => ({
+					id: String(item.id || ''),
+					name: String(item.name || ''),
+					baseUrl: String(item.baseUrl || ''),
+					model: String(item.model || ''),
+					hasApiKey: !!item.hasApiKey,
+					draftApiKey: '',
+					clearApiKey: false,
+				}))
+			: [];
+		if (initialProviders.length === 0 && (cfg.llmBaseUrl || cfg.hasLlmApiKey)) {
+			initialProviders.push({
+				id: 'default',
+				name: inferRadioLlmProviderName(cfg.llmBaseUrl || ''),
+				baseUrl: String(cfg.llmBaseUrl || ''),
+				model: String(cfg.llmModel || 'deepseek-chat'),
+				hasApiKey: !!cfg.hasLlmApiKey,
+				draftApiKey: '',
+				clearApiKey: false,
+			});
+		}
+		let llmProvidersDraft = initialProviders;
+		let activeLlmProviderId =
+			(cfg.activeLlmProviderId && llmProvidersDraft.some((p) => p.id === cfg.activeLlmProviderId)
+				? cfg.activeLlmProviderId
+				: llmProvidersDraft[0]?.id) || '';
+		if (!selectedLlmProviderId || !llmProvidersDraft.some((p) => p.id === selectedLlmProviderId)) {
+			selectedLlmProviderId = activeLlmProviderId || llmProvidersDraft[0]?.id || '';
+		}
+		let llmProvidersTouched = false;
+
+		function getSelectedLlmProvider() {
+			return llmProvidersDraft.find((p) => p.id === selectedLlmProviderId) || null;
+		}
+
+		function isProviderConfigured(item) {
+			if (!item || !item.baseUrl) {
+				return false;
+			}
+			const hasKey = item.clearApiKey ? false : !!(item.draftApiKey || item.hasApiKey);
+			return hasKey || isLocalRadioBaseUrl(item.baseUrl);
+		}
+
+		function syncSelectedProviderFromInputs(createIfNeeded = false) {
+			const baseUrl = llmBaseUrlInput.value.trim();
+			const model = llmModelInput.value.trim();
+			const name = llmNameInput.value.trim();
+			const draftKey = llmKeyInput.value.trim();
+			let current = getSelectedLlmProvider();
+			if (!current && createIfNeeded && (baseUrl || draftKey || name)) {
+				current = {
+					id: `llm-${Date.now().toString(36)}`,
+					name: name || inferRadioLlmProviderName(baseUrl),
+					baseUrl,
+					model: model || 'deepseek-chat',
+					hasApiKey: false,
+					draftApiKey: draftKey,
+					clearApiKey: false,
+				};
+				llmProvidersDraft.push(current);
+				selectedLlmProviderId = current.id;
+				if (!activeLlmProviderId) {
+					activeLlmProviderId = current.id;
+				}
+				llmProvidersTouched = true;
+			}
+			if (!current) {
+				return;
+			}
+			current.name = name || current.name || inferRadioLlmProviderName(baseUrl);
+			current.baseUrl = baseUrl;
+			current.model = model;
+			if (draftKey) {
+				current.draftApiKey = draftKey;
+				current.clearApiKey = false;
+			}
+		}
+
+		function buildLlmProvidersPatchList() {
+			return llmProvidersDraft.map((item) => {
+				const entry = {
+					id: item.id,
+					name: (item.name || '').trim() || inferRadioLlmProviderName(item.baseUrl),
+					baseUrl: (item.baseUrl || '').trim(),
+					model: (item.model || '').trim() || 'deepseek-chat',
+				};
+				if (item.clearApiKey) {
+					entry.apiKey = '';
+					entry.clearApiKey = true;
+				} else if (item.draftApiKey) {
+					entry.apiKey = item.draftApiKey;
+				}
+				return entry;
+			});
+		}
+
+		function updateDirtyBar() {
+			if (!dirtyBar) {
+				return;
+			}
+			dirtyBar.hidden = !radioDirty;
+			dirtyBar.classList.toggle('is-visible', !!radioDirty);
+		}
+
+		function markDirty() {
+			radioDirty = true;
+			updateDirtyBar();
+		}
+
+		function syncSidebarLlmCount() {
+			const tabBtn = tabBar.querySelector('.settings-tab[data-settings-tab="llm"]');
+			if (!tabBtn) {
+				return;
+			}
+			let badge = tabBtn.querySelector('.settings-tab-count');
+			if (llmProvidersDraft.length > 0) {
+				if (!badge) {
+					badge = document.createElement('span');
+					badge.className = 'settings-tab-count';
+					tabBtn.appendChild(badge);
+				}
+				badge.textContent = String(llmProvidersDraft.length);
+			} else if (badge) {
+				badge.remove();
+			}
+		}
+
+		function applyLocalLlmPatch() {
+			if (settings && settings.radio) {
+				const r = settings.radio;
+				r.llmProviders = llmProvidersDraft.map((item) => ({
+					id: item.id,
+					name: (item.name || '').trim() || inferRadioLlmProviderName(item.baseUrl),
+					baseUrl: (item.baseUrl || '').trim(),
+					model: (item.model || '').trim() || 'deepseek-chat',
+					hasApiKey: item.clearApiKey ? false : !!(item.draftApiKey || item.hasApiKey),
+				}));
+				r.activeLlmProviderId = activeLlmProviderId;
+				const activeItem = r.llmProviders.find((p) => p.id === activeLlmProviderId);
+				if (activeItem) {
+					r.hasLlmApiKey = !!activeItem.hasApiKey;
+					r.llmBaseUrl = activeItem.baseUrl;
+					r.llmModel = activeItem.model;
+				} else {
+					r.hasLlmApiKey = false;
+					r.llmBaseUrl = '';
+				}
+			}
+			for (const item of llmProvidersDraft) {
+				if (item.clearApiKey) {
+					item.hasApiKey = false;
+					item.clearApiKey = false;
+				} else if (item.draftApiKey) {
+					item.hasApiKey = true;
+				}
+				item.draftApiKey = '';
+			}
+			llmKeyInput.value = '';
+			syncSidebarLlmCount();
+			refreshLlmStudioUi();
+		}
+
+		function saveLlmChanges(toastText = '大模型提供商配置已保存') {
+			if (document.activeElement && typeof document.activeElement.blur === 'function') {
+				document.activeElement.blur();
+			}
+			syncSelectedProviderFromInputs(true);
+			if (activeLlmProviderId && !llmProvidersDraft.some((p) => p.id === activeLlmProviderId)) {
+				activeLlmProviderId = llmProvidersDraft[0]?.id || '';
+			}
+			if (!activeLlmProviderId && llmProvidersDraft.length > 0) {
+				activeLlmProviderId = selectedLlmProviderId || llmProvidersDraft[0].id;
+			}
+			const patch = {
+				llmProviders: buildLlmProvidersPatchList(),
+				activeLlmProviderId,
+			};
+			const active = llmProvidersDraft.find((p) => p.id === activeLlmProviderId);
+			if (active) {
+				patch.llmBaseUrl = (active.baseUrl || '').trim();
+				patch.llmModel = (active.model || '').trim() || 'deepseek-chat';
+				if (active.draftApiKey) {
+					patch.llmApiKey = active.draftApiKey;
+				}
+			}
+			send({ type: 'setRadioConfig', patch });
+			radioDirty = false;
+			llmProvidersTouched = false;
+			updateDirtyBar();
+			applyLocalLlmPatch();
+			if (toastText) {
+				showToast(toastText);
+			}
+		}
+
+		// Top Studio Header
+		const header = document.createElement('div');
+		header.className = 'provider-studio-header';
+		const headerCopy = document.createElement('div');
+		headerCopy.className = 'provider-studio-copy';
+		const headerTitle = document.createElement('div');
+		headerTitle.className = 'settings-group-title';
+		headerTitle.textContent = '大模型提供商';
+		const headerSub = document.createElement('div');
+		headerSub.className = 'settings-group-sub';
+		headerSub.textContent = '配置多个 OpenAI 兼容模型提供商，随时探测模型列表、测试响应并一键切换';
+		headerCopy.append(headerTitle, headerSub);
+		const diagBtn = makeButton('查看诊断日志', {
+			onClick: () => send({ type: 'showDiagnostics' }),
+		});
+		diagBtn.classList.add('settings-inline-btn');
+		header.append(headerCopy, diagBtn);
+		host.appendChild(header);
+
+		// Pi-style Master-Detail Studio
+		const studio = document.createElement('div');
+		studio.className = 'provider-studio';
+
+		const listPane = document.createElement('aside');
+		listPane.className = 'provider-list-pane';
+		const listHead = document.createElement('div');
+		listHead.className = 'provider-list-head';
+		const listTitle = document.createElement('span');
+		listTitle.className = 'provider-list-title';
+		listTitle.textContent = '提供商列表';
+		const addProviderToggle = document.createElement('button');
+		addProviderToggle.type = 'button';
+		addProviderToggle.id = 'radio-llm-add-provider-btn';
+		addProviderToggle.className = 'radio-llm-add-btn';
+		addProviderToggle.textContent = '+ 新增';
+		listHead.append(listTitle, addProviderToggle);
+
+		let presetTrayOpen = llmProvidersDraft.length === 0;
+		const presetBar = document.createElement('div');
+		presetBar.id = 'radio-llm-preset-bar';
+		presetBar.className = 'radio-llm-preset-bar provider-preset-drawer';
+		const presetCaption = document.createElement('span');
+		presetCaption.className = 'radio-llm-preset-label';
+		presetCaption.textContent = '选择模板快速新增';
+		presetBar.appendChild(presetCaption);
+		const presetChipsWrap = document.createElement('div');
+		presetChipsWrap.className = 'provider-preset-grid';
+		for (const preset of RADIO_LLM_PROVIDER_PRESETS) {
+			const chip = document.createElement('button');
+			chip.type = 'button';
+			chip.className = 'radio-llm-preset-chip';
+			chip.dataset.preset = preset.key;
+			chip.textContent = `+ ${preset.name}`;
+			chip.addEventListener('click', () => {
+				syncSelectedProviderFromInputs(false);
+				const baseName = preset.name;
+				let uniqueName = baseName;
+				let suffix = 2;
+				while (llmProvidersDraft.some((p) => p.name === uniqueName)) {
+					uniqueName = `${baseName} ${suffix}`;
+					suffix += 1;
+				}
+				const created = {
+					id: `llm-${preset.key}-${Date.now().toString(36)}`,
+					name: uniqueName,
+					baseUrl: preset.baseUrl,
+					model: preset.model,
+					hasApiKey: false,
+					draftApiKey: '',
+					clearApiKey: false,
+				};
+				llmProvidersDraft.push(created);
+				selectedLlmProviderId = created.id;
+				if (!activeLlmProviderId) {
+					activeLlmProviderId = created.id;
+				}
+				llmProvidersTouched = true;
+				presetTrayOpen = false;
+				radioLlmTestState = { busy: false, providerId: created.id, model: created.model, result: null };
+				radioProbeState.llm = { busy: false, baseUrl: created.baseUrl, result: null };
+				llmModelCombo.setOptions(RADIO_LLM_MODEL_SUGGESTIONS);
+				loadSelectedProviderIntoInputs();
+				refreshLlmStudioUi();
+				syncRadioProbeUi();
+				markDirty();
+				if (preset.key === 'custom') {
+					llmNameInput.focus();
+				} else if (preset.key === 'ollama') {
+					llmModelInput.focus();
+				} else {
+					llmKeyInput.focus();
+				}
+			});
+			presetChipsWrap.appendChild(chip);
+		}
+		presetBar.appendChild(presetChipsWrap);
+
+		addProviderToggle.addEventListener('click', () => {
+			presetTrayOpen = !presetTrayOpen;
+			refreshLlmStudioUi();
+		});
+
+		const providerBar = document.createElement('div');
+		providerBar.id = 'radio-llm-provider-bar';
+		providerBar.className = 'provider-list';
+		listPane.append(listHead, presetBar, providerBar);
+
+		// Right Detail Pane
+		const detailPane = document.createElement('section');
+		detailPane.className = 'provider-detail-pane';
+
+		const detailHead = document.createElement('div');
+		detailHead.className = 'provider-detail-head';
+		const detailTitleWrap = document.createElement('div');
+		detailTitleWrap.className = 'provider-detail-title-wrap';
+		const detailTitle = document.createElement('div');
+		detailTitle.className = 'provider-detail-title';
+		const detailMeta = document.createElement('div');
+		detailMeta.className = 'provider-detail-meta';
+		const llmStatusPill = document.createElement('span');
+		llmStatusPill.className = 'settings-pill';
+		const detailHostHint = document.createElement('span');
+		detailHostHint.className = 'provider-detail-host';
+		detailMeta.append(llmStatusPill, detailHostHint);
+		detailTitleWrap.append(detailTitle, detailMeta);
+
+		const detailActions = document.createElement('div');
+		detailActions.className = 'provider-detail-actions';
+		const activateProviderBtn = makeButton('设为当前启用', {
+			primary: true,
+			onClick: () => {
+				syncSelectedProviderFromInputs(true);
+				const sel = getSelectedLlmProvider();
+				if (!sel) {
+					return;
+				}
+				activeLlmProviderId = sel.id;
+				saveLlmChanges(`已启用大模型提供商：${sel.name || inferRadioLlmProviderName(sel.baseUrl)}`);
+			},
+		});
+		activateProviderBtn.id = 'radio-llm-activate-btn';
+		activateProviderBtn.classList.add('settings-inline-btn');
+
+		const deleteProviderBtn = makeButton('删除', {
+			danger: true,
+			onClick: () => {
+				const idx = llmProvidersDraft.findIndex((p) => p.id === selectedLlmProviderId);
+				if (idx < 0) {
+					return;
+				}
+				const removed = llmProvidersDraft[idx];
+				llmProvidersDraft.splice(idx, 1);
+				llmProvidersTouched = true;
+				const fallbackId = llmProvidersDraft[Math.min(idx, llmProvidersDraft.length - 1)]?.id || '';
+				selectedLlmProviderId = fallbackId;
+				if (activeLlmProviderId === removed.id) {
+					activeLlmProviderId = fallbackId;
+				}
+				radioLlmTestState = { busy: false, providerId: '', model: '', result: null };
+				radioProbeState.llm = { busy: false, baseUrl: '', result: null };
+				loadSelectedProviderIntoInputs();
+				refreshLlmStudioUi();
+				syncRadioProbeUi();
+				if (!radioDirty) {
+					saveLlmChanges(`已删除提供商「${removed.name || removed.baseUrl || '未命名'}」`);
+				} else {
+					markDirty();
+					showToast(`已删除提供商「${removed.name || removed.baseUrl || '未命名'}」`);
+				}
+			},
+		});
+		deleteProviderBtn.id = 'radio-llm-delete-provider-btn';
+		deleteProviderBtn.classList.add('settings-inline-btn');
+		detailActions.append(activateProviderBtn, deleteProviderBtn);
+		detailHead.append(detailTitleWrap, detailActions);
+
+		const initSel = getSelectedLlmProvider();
+		const llmNameInput = makeRadioInput(
+			'radio-cfg-llm-name',
+			'例如 DeepSeek / 阿里云百炼 / OpenRouter',
+			initSel ? initSel.name : '',
+		);
+		const llmBaseUrlInput = makeRadioInput(
+			'radio-cfg-llm-base-url',
+			'https://api.deepseek.com/v1',
+			initSel ? initSel.baseUrl : cfg.llmBaseUrl,
+		);
+		const llmModelCombo = makeComboInput(
+			'radio-cfg-llm-model',
+			'deepseek-chat',
+			initSel ? initSel.model : cfg.llmModel,
+			{
+				options: RADIO_LLM_MODEL_SUGGESTIONS,
+				onSelect: () => {
+					syncSelectedProviderFromInputs(true);
+					refreshLlmStudioUi();
+					markDirty();
+				},
+			},
+		);
+		const llmModelInput = llmModelCombo.input;
+		const llmKeyInput = makeRadioInput(
+			'radio-cfg-llm-key',
+			(initSel ? initSel.hasApiKey : cfg.hasLlmApiKey)
+				? '已配置（留空保持不变）'
+				: '留空使用内置电台模板文案（本地模型可留空）',
+			'',
+			'password',
+		);
+
+		const clearLlmBtn = makeButton('清空 Key', {
+			danger: true,
+			onClick: () => {
+				const selected = getSelectedLlmProvider();
+				if (selected) {
+					selected.hasApiKey = false;
+					selected.draftApiKey = '';
+					selected.clearApiKey = true;
+					llmProvidersTouched = true;
+					llmKeyInput.value = '';
+					if (!radioDirty) {
+						saveLlmChanges(`已清空「${selected.name || '当前提供商'}」的 API Key`);
+					} else {
+						markDirty();
+						refreshLlmStudioUi();
+						showToast(`已清空「${selected.name || '当前提供商'}」的 API Key`);
+					}
+					return;
+				}
+				send({ type: 'setRadioConfig', patch: { llmApiKey: '' } });
+				if (settings && settings.radio) {
+					settings.radio.hasLlmApiKey = false;
+				}
+				llmKeyInput.value = '';
+				refreshLlmStudioUi();
+				showToast('已清空大模型 API Key');
+			},
+		});
+		clearLlmBtn.classList.add('settings-inline-btn', 'radio-field-action');
+
+		function loadSelectedProviderIntoInputs() {
+			const sel = getSelectedLlmProvider();
+			if (sel) {
+				llmNameInput.value = sel.name || '';
+				llmBaseUrlInput.value = sel.baseUrl || '';
+				llmModelInput.value = sel.model || '';
+				llmKeyInput.value = sel.draftApiKey || '';
+			} else {
+				llmNameInput.value = '';
+				llmBaseUrlInput.value = '';
+				llmModelInput.value = 'deepseek-chat';
+				llmKeyInput.value = '';
+			}
+		}
+
+		function refreshLlmStudioUi() {
+			const sel = getSelectedLlmProvider();
+			const selHasKey = sel
+				? !sel.clearApiKey && !!(sel.draftApiKey || sel.hasApiKey)
+				: !!cfg.hasLlmApiKey;
+			const selReady = sel
+				? isProviderConfigured(sel)
+				: !!(cfg.hasLlmApiKey && cfg.llmBaseUrl);
+			const isActive = !!sel && sel.id === activeLlmProviderId;
+
+			detailTitle.textContent = sel
+				? sel.name || inferRadioLlmProviderName(sel.baseUrl)
+				: '新建大模型提供商';
+			detailHostHint.textContent = sel && sel.baseUrl ? sel.baseUrl : '未填写 Base URL';
+			if (selReady) {
+				llmStatusPill.className = 'settings-pill is-ok';
+				llmStatusPill.textContent = isActive ? '已启用 · 就绪' : '已配置';
+			} else if (sel) {
+				llmStatusPill.className = 'settings-pill is-warn';
+				llmStatusPill.textContent = '待配置 Key';
+			} else {
+				llmStatusPill.className = 'settings-pill';
+				llmStatusPill.textContent = '使用内置模板';
+			}
+
+			if (sel && isActive) {
+				activateProviderBtn.textContent = '当前已启用 ✓';
+				activateProviderBtn.disabled = true;
+				activateProviderBtn.classList.remove('is-primary');
+			} else {
+				activateProviderBtn.textContent = '设为当前启用';
+				activateProviderBtn.disabled = !sel;
+				activateProviderBtn.classList.add('is-primary');
+			}
+			activateProviderBtn.hidden = !sel;
+			deleteProviderBtn.hidden = !sel;
+			clearLlmBtn.hidden = !selHasKey;
+			llmKeyInput.placeholder = selHasKey
+				? '已配置（留空保持不变）'
+				: '留空使用内置电台模板文案（本地模型可留空）';
+			presetBar.hidden = !presetTrayOpen;
+			addProviderToggle.textContent = presetTrayOpen ? '收起' : '+ 新增';
+
+			providerBar.replaceChildren();
+			if (llmProvidersDraft.length === 0) {
+				const emptyEl = document.createElement('div');
+				emptyEl.className = 'provider-list-empty';
+				emptyEl.textContent = '暂无提供商，点击上方模板快速新增，或在右侧直接填写保存';
+				providerBar.appendChild(emptyEl);
+				return;
+			}
+			for (const item of llmProvidersDraft) {
+				const rowBtn = document.createElement('button');
+				rowBtn.type = 'button';
+				rowBtn.className =
+					'provider-list-item' +
+					(item.id === selectedLlmProviderId ? ' is-selected' : '') +
+					(item.id === activeLlmProviderId ? ' is-active' : '');
+				rowBtn.dataset.providerId = item.id;
+
+				const dot = document.createElement('span');
+				dot.className = 'provider-dot' + (isProviderConfigured(item) ? ' is-ready' : '');
+
+				const body = document.createElement('span');
+				body.className = 'provider-item-body';
+				const top = document.createElement('span');
+				top.className = 'provider-item-top';
+				const nameEl = document.createElement('span');
+				nameEl.className = 'provider-item-name';
+				nameEl.textContent = item.name || inferRadioLlmProviderName(item.baseUrl);
+				top.appendChild(nameEl);
+				if (item.id === activeLlmProviderId) {
+					const badge = document.createElement('span');
+					badge.className = 'provider-active-pill';
+					badge.textContent = '使用中';
+					top.appendChild(badge);
+				}
+				const sub = document.createElement('span');
+				sub.className = 'provider-item-sub';
+				sub.textContent = item.model || '未选模型';
+				body.append(top, sub);
+				rowBtn.append(dot, body);
+				rowBtn.addEventListener('click', () => {
+					if (item.id === selectedLlmProviderId) {
+						return;
+					}
+					syncSelectedProviderFromInputs(false);
+					selectedLlmProviderId = item.id;
+					radioLlmTestState = { busy: false, providerId: item.id, model: item.model, result: null };
+					radioProbeState.llm = { busy: false, baseUrl: item.baseUrl, result: null };
+					llmModelCombo.setOptions(RADIO_LLM_MODEL_SUGGESTIONS);
+					loadSelectedProviderIntoInputs();
+					refreshLlmStudioUi();
+					syncRadioProbeUi();
+				});
+				providerBar.appendChild(rowBtn);
+			}
+		}
+
+		const bindLlmDraftInput = (input) => {
+			input.addEventListener('input', () => {
+				syncSelectedProviderFromInputs(true);
+				refreshLlmStudioUi();
+				markDirty();
+			});
+			input.addEventListener('keydown', (event) => {
+				if (event.key === 'Enter') {
+					event.preventDefault();
+					saveLlmChanges();
+				}
+			});
+		};
+		bindLlmDraftInput(llmNameInput);
+		bindLlmDraftInput(llmBaseUrlInput);
+		bindLlmDraftInput(llmModelInput);
+		bindLlmDraftInput(llmKeyInput);
+
+		const llmProbeRow = document.createElement('div');
+		llmProbeRow.className = 'radio-probe-row provider-action-bar';
+		const llmProbeBtn = document.createElement('button');
+		llmProbeBtn.type = 'button';
+		llmProbeBtn.id = 'radio-llm-probe-btn';
+		llmProbeBtn.className = 'radio-probe-btn';
+		llmProbeBtn.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="radio-probe-btn-label">探测可用模型</span>';
+		const llmTestBtn = document.createElement('button');
+		llmTestBtn.type = 'button';
+		llmTestBtn.id = 'radio-llm-test-btn';
+		llmTestBtn.className = 'radio-probe-btn is-test';
+		llmTestBtn.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="radio-probe-btn-label">测试模型响应</span>';
+		const llmSaveBtn = document.createElement('button');
+		llmSaveBtn.type = 'button';
+		llmSaveBtn.id = 'radio-llm-save-btn';
+		llmSaveBtn.className = 'radio-primary-btn provider-save-btn';
+		llmSaveBtn.textContent = '保存配置';
+		llmSaveBtn.addEventListener('click', () => {
+			llmSaveBtn.blur();
+			saveLlmChanges();
+		});
+		const llmStatusWrap = document.createElement('div');
+		llmStatusWrap.className = 'provider-status-stack';
+		const llmProbeStatus = document.createElement('span');
+		llmProbeStatus.id = 'radio-llm-probe-status';
+		llmProbeStatus.className = 'radio-probe-status';
+		const llmTestStatus = document.createElement('span');
+		llmTestStatus.id = 'radio-llm-test-status';
+		llmTestStatus.className = 'radio-probe-status radio-llm-test-status';
+		llmTestStatus.hidden = true;
+		llmStatusWrap.append(llmProbeStatus, llmTestStatus);
+		llmProbeRow.append(llmProbeBtn, llmTestBtn, llmSaveBtn);
+
+		llmProbeBtn.addEventListener('click', () => {
+			if (radioProbeState.llm.busy) {
+				return;
+			}
+			llmProbeBtn.blur();
+			if (activeRadioCombo) {
+				activeRadioCombo.close();
+			}
+			const baseUrl = llmBaseUrlInput.value.trim();
+			radioProbeState.llm = {
+				busy: true,
+				baseUrl,
+				result: radioProbeState.llm.result,
+			};
+			syncRadioProbeUi();
+			send({
+				type: 'probeRadioService',
+				request: {
+					target: 'llm',
+					providerId: selectedLlmProviderId || undefined,
+					provider: 'openai',
+					baseUrl,
+					apiKey: llmKeyInput.value.trim(),
+					model: llmModelInput.value.trim(),
+				},
+			});
+		});
+
+		llmTestBtn.addEventListener('click', () => {
+			if (radioLlmTestState.busy) {
+				return;
+			}
+			llmTestBtn.blur();
+			if (activeRadioCombo) {
+				activeRadioCombo.close();
+			}
+			const baseUrl = llmBaseUrlInput.value.trim();
+			const model = llmModelInput.value.trim();
+			radioLlmTestState = {
+				busy: true,
+				providerId: selectedLlmProviderId,
+				model,
+				result: radioLlmTestState.result,
+			};
+			syncRadioProbeUi();
+			send({
+				type: 'testRadioLlm',
+				request: {
+					providerId: selectedLlmProviderId || undefined,
+					baseUrl,
+					apiKey: llmKeyInput.value.trim(),
+					model,
+				},
+			});
+		});
+
+		const llmGrid = document.createElement('div');
+		llmGrid.className = 'radio-form-grid';
+		llmGrid.append(
+			makeField('提供者名称', llmNameInput, 'is-full'),
+			makeField('Base URL', llmBaseUrlInput, 'is-full'),
+			makeField('API Key', llmKeyInput, '', clearLlmBtn),
+			makeField('Model', llmModelCombo.wrap),
+		);
+
+		const llmFoot = document.createElement('div');
+		llmFoot.className = 'provider-detail-foot';
+		const llmNote = document.createElement('span');
+		llmNote.className = 'settings-inline-note';
+		llmNote.textContent = 'API Key 仅保存在本机设置中，留空不会覆盖已保存的 Key；未启用提供商时自动使用内置电台模板。';
+		llmFoot.appendChild(llmNote);
+
+		detailPane.append(detailHead, llmGrid, llmProbeRow, llmStatusWrap, llmFoot);
+		studio.append(listPane, detailPane);
+		host.appendChild(studio);
+
+		refreshLlmStudioUi();
+
+		radioLiveUi = {
+			applyProbeResult(target, result) {
+				if (target !== 'llm') {
+					return;
+				}
+				const list = mergeProbedModelOptions(result);
+				if (list.length) {
+					llmModelCombo.setOptions(list);
+				}
+			},
+		};
+		if (radioProbeState.llm.result && radioProbeState.llm.baseUrl === llmBaseUrlInput.value.trim()) {
+			radioLiveUi.applyProbeResult('llm', radioProbeState.llm.result, false);
+		}
+
+		dirtyBar = document.createElement('div');
+		dirtyBar.className = 'settings-dirty-bar';
+		dirtyBar.hidden = !radioDirty;
+		const dirtyDot = document.createElement('span');
+		dirtyDot.className = 'settings-dirty-dot';
+		const dirtyText = document.createElement('span');
+		dirtyText.className = 'settings-dirty-text';
+		dirtyText.textContent = '有未保存的模型提供商改动';
+		const discardBtn = document.createElement('button');
+		discardBtn.type = 'button';
+		discardBtn.className = 'settings-dirty-discard';
+		discardBtn.textContent = '放弃';
+		discardBtn.addEventListener('click', () => {
+			radioDirty = false;
+			renderSettings();
+		});
+		const saveBtn = document.createElement('button');
+		saveBtn.id = 'radio-save-btn';
+		saveBtn.type = 'button';
+		saveBtn.className = 'radio-primary-btn settings-dirty-save';
+		saveBtn.textContent = '保存更改';
+		saveBtn.addEventListener('click', () => {
+			saveBtn.blur();
+			saveLlmChanges();
+		});
+		dirtyBar.append(dirtyDot, dirtyText, discardBtn, saveBtn);
+		host.appendChild(dirtyBar);
+		updateDirtyBar();
+	};
+
+	const renderTtsTab = (host) => {
+		const cfg = (settings && settings.radio) || {};
+		let dirtyBar = null;
+		const initialProfiles = Array.isArray(cfg.ttsProviders)
+			? cfg.ttsProviders.map((item) => ({
+					id: String(item.id || ''),
+					name: String(item.name || ''),
+					provider: RADIO_TTS_PROVIDER_VALUES.includes(item.provider) ? item.provider : 'edge',
+					baseUrl: String(item.baseUrl || ''),
+					region: String(item.region || ''),
+					style: String(item.style || ''),
+					model: String(item.model || ''),
+					voice: String(item.voice || ''),
+					hasApiKey: !!item.hasApiKey,
+					draftApiKey: '',
+					clearApiKey: false,
+				}))
+			: [];
+		if (initialProfiles.length === 0) {
+			const fallbackEngine = RADIO_TTS_PROVIDER_VALUES.includes(cfg.ttsProvider) ? cfg.ttsProvider : 'edge';
+			initialProfiles.push({
+				id: `tts-${fallbackEngine}`,
+				name: inferRadioTtsProviderName(fallbackEngine, cfg.ttsBaseUrl || ''),
+				provider: fallbackEngine,
+				baseUrl: String(cfg.ttsBaseUrl || ''),
+				region: String(cfg.ttsRegion || (fallbackEngine === 'azure' ? 'eastasia' : '')),
+				style: String(cfg.ttsStyle || ''),
+				model: String(cfg.ttsModel || getRadioTtsSpec(fallbackEngine).defaultModel || ''),
+				voice: String(cfg.ttsVoice || ''),
+				hasApiKey: !!cfg.hasTtsApiKey,
+				draftApiKey: '',
+				clearApiKey: false,
+			});
+		}
+		let ttsProfilesDraft = initialProfiles;
+		let activeTtsProviderId =
+			(cfg.activeTtsProviderId && ttsProfilesDraft.some((p) => p.id === cfg.activeTtsProviderId)
+				? cfg.activeTtsProviderId
+				: ttsProfilesDraft[0]?.id) || '';
+		if (!selectedTtsProviderId || !ttsProfilesDraft.some((p) => p.id === selectedTtsProviderId)) {
+			selectedTtsProviderId = activeTtsProviderId || ttsProfilesDraft[0]?.id || '';
+		}
+
+		function getSelectedTtsProfile() {
+			return ttsProfilesDraft.find((p) => p.id === selectedTtsProviderId) || ttsProfilesDraft[0] || null;
+		}
+
+		function buildTtsProvidersPatchList() {
+			return ttsProfilesDraft.map((item) => {
+				const entry = {
+					id: item.id,
+					name: (item.name || '').trim() || inferRadioTtsProviderName(item.provider, item.baseUrl),
+					provider: item.provider,
+					baseUrl: (item.baseUrl || '').trim(),
+					region: (item.region || '').trim(),
+					style: (item.style || '').trim(),
+					model: (item.model || '').trim(),
+					voice: (item.voice || '').trim(),
+				};
+				if (item.clearApiKey) {
+					entry.apiKey = '';
+					entry.clearApiKey = true;
+				} else if (item.draftApiKey) {
+					entry.apiKey = item.draftApiKey;
+				}
+				return entry;
+			});
+		}
+
+		function updateDirtyBar() {
+			if (!dirtyBar) {
+				return;
+			}
+			dirtyBar.hidden = !radioDirty;
+			dirtyBar.classList.toggle('is-visible', !!radioDirty);
+		}
+
+		function markDirty() {
+			radioDirty = true;
+			updateDirtyBar();
+		}
+
+		function syncSidebarTtsCount() {
+			const tabBtn = tabBar.querySelector('.settings-tab[data-settings-tab="tts"]');
+			if (!tabBtn) {
+				return;
+			}
+			let badge = tabBtn.querySelector('.settings-tab-count');
+			if (ttsProfilesDraft.length > 0) {
+				if (!badge) {
+					badge = document.createElement('span');
+					badge.className = 'settings-tab-count';
+					tabBtn.appendChild(badge);
+				}
+				badge.textContent = String(ttsProfilesDraft.length);
+			} else if (badge) {
+				badge.remove();
+			}
+		}
+
+		function syncSelectedTtsFromInputs() {
+			const current = getSelectedTtsProfile();
+			if (!current) {
+				return;
+			}
+			current.name = ttsNameInput.value.trim() || inferRadioTtsProviderName(activeProvider, ttsBaseUrlInput.value);
+			current.provider = activeProvider;
+			current.baseUrl = ttsBaseUrlInput.value.trim();
+			current.region = ttsRegionInput.value.trim();
+			current.style = ttsStyleSelect.value;
+			current.model = ttsModelInput.value.trim();
+			current.voice = ttsVoiceInput.value.trim();
+			const draftKey = ttsKeyInput.value.trim();
+			if (draftKey) {
+				current.draftApiKey = draftKey;
+				current.clearApiKey = false;
+			}
+		}
+
+		function applyLocalTtsPatch() {
+			if (settings && settings.radio) {
+				const r = settings.radio;
+				r.ttsProviders = ttsProfilesDraft.map((item) => ({
+					id: item.id,
+					name: (item.name || '').trim() || inferRadioTtsProviderName(item.provider, item.baseUrl),
+					provider: item.provider,
+					baseUrl: (item.baseUrl || '').trim(),
+					region: (item.region || '').trim(),
+					style: (item.style || '').trim(),
+					model: (item.model || '').trim(),
+					voice: (item.voice || '').trim(),
+					hasApiKey: item.clearApiKey ? false : !!(item.draftApiKey || item.hasApiKey),
+				}));
+				r.activeTtsProviderId = activeTtsProviderId;
+				const activeItem = r.ttsProviders.find((p) => p.id === activeTtsProviderId) || r.ttsProviders[0];
+				if (activeItem) {
+					r.ttsProvider = activeItem.provider;
+					r.ttsBaseUrl = activeItem.baseUrl;
+					r.ttsRegion = activeItem.region;
+					r.ttsStyle = activeItem.style;
+					r.ttsModel = activeItem.model;
+					r.ttsVoice = activeItem.voice;
+					r.hasTtsApiKey = !!activeItem.hasApiKey;
+				}
+			}
+			for (const item of ttsProfilesDraft) {
+				if (item.clearApiKey) {
+					item.hasApiKey = false;
+					item.clearApiKey = false;
+				} else if (item.draftApiKey) {
+					item.hasApiKey = true;
+				}
+				item.draftApiKey = '';
+			}
+			ttsKeyInput.value = '';
+			syncSidebarTtsCount();
+			refreshTtsStudioUi();
+		}
+
+		function buildTtsSavePatch() {
+			syncSelectedTtsFromInputs();
+			if (!ttsProfilesDraft.some((p) => p.id === activeTtsProviderId) && ttsProfilesDraft.length > 0) {
+				activeTtsProviderId = ttsProfilesDraft[0].id;
+			}
+			const activeItem = ttsProfilesDraft.find((p) => p.id === activeTtsProviderId) || ttsProfilesDraft[0];
+			const patch = {
+				ttsProviders: buildTtsProvidersPatchList(),
+				activeTtsProviderId,
+			};
+			if (activeItem) {
+				patch.ttsProvider = activeItem.provider;
+				patch.ttsBaseUrl = activeItem.baseUrl;
+				patch.ttsRegion = activeItem.region;
+				patch.ttsStyle = activeItem.style;
+				patch.ttsModel = activeItem.model;
+				patch.ttsVoice = activeItem.voice;
+				if (activeItem.draftApiKey) {
+					patch.ttsApiKey = activeItem.draftApiKey;
+				}
+			}
+			return patch;
+		}
+
+		function saveTtsChanges(toastText = '语音模型配置已保存') {
+			if (document.activeElement && typeof document.activeElement.blur === 'function') {
+				document.activeElement.blur();
+			}
+			const patch = buildTtsSavePatch();
+			send({ type: 'setRadioConfig', patch });
+			radioDirty = false;
+			updateDirtyBar();
+			applyLocalTtsPatch();
+			syncSettingsLiveUi();
+			if (toastText) {
+				showToast(toastText);
+			}
+		}
+
+		// Top Studio Header
+		const header = document.createElement('div');
+		header.className = 'provider-studio-header';
+		const headerCopy = document.createElement('div');
+		headerCopy.className = 'provider-studio-copy';
+		const headerTitle = document.createElement('div');
+		headerTitle.className = 'settings-group-title';
+		headerTitle.textContent = '语音模型后端';
+		const headerSub = document.createElement('div');
+		headerSub.className = 'settings-group-sub';
+		headerSub.textContent =
+			'管理多套语音合成配置（Edge / ElevenLabs / 阿里云百炼 / Azure / Google / OpenAI 兼容 / 系统语音），随时试听并切换';
+		headerCopy.append(headerTitle, headerSub);
+		const diagBtn = makeButton('查看诊断日志', {
+			onClick: () => send({ type: 'showDiagnostics' }),
+		});
+		diagBtn.classList.add('settings-inline-btn');
+		header.append(headerCopy, diagBtn);
+		host.appendChild(header);
+
+		// Pi-style Master-Detail TTS Studio
+		const studio = document.createElement('div');
+		studio.className = 'provider-studio';
+
+		const listPane = document.createElement('aside');
+		listPane.className = 'provider-list-pane';
+		const listHead = document.createElement('div');
+		listHead.className = 'provider-list-head';
+		const listTitle = document.createElement('span');
+		listTitle.className = 'provider-list-title';
+		listTitle.textContent = '语音后端列表';
+		const addTtsToggle = document.createElement('button');
+		addTtsToggle.type = 'button';
+		addTtsToggle.id = 'radio-tts-add-provider-btn';
+		addTtsToggle.className = 'radio-llm-add-btn';
+		addTtsToggle.textContent = '+ 新增';
+		listHead.append(listTitle, addTtsToggle);
+
+		let presetTrayOpen = false;
+		const presetBar = document.createElement('div');
+		presetBar.id = 'radio-tts-preset-bar';
+		presetBar.className = 'radio-llm-preset-bar provider-preset-drawer';
+		const presetCaption = document.createElement('span');
+		presetCaption.className = 'radio-llm-preset-label';
+		presetCaption.textContent = '选择语音后端预设';
+		presetBar.appendChild(presetCaption);
+		const presetChipsWrap = document.createElement('div');
+		presetChipsWrap.className = 'provider-preset-grid';
+		for (const preset of RADIO_TTS_PROVIDER_PRESETS) {
+			const chip = document.createElement('button');
+			chip.type = 'button';
+			chip.className = 'radio-llm-preset-chip';
+			chip.dataset.preset = preset.key;
+			chip.textContent = `+ ${preset.name}`;
+			chip.addEventListener('click', () => {
+				syncSelectedTtsFromInputs();
+				let uniqueName = preset.name;
+				let suffix = 2;
+				while (ttsProfilesDraft.some((p) => p.name === uniqueName)) {
+					uniqueName = `${preset.name} ${suffix}`;
+					suffix += 1;
+				}
+				const created = {
+					id: `tts-${preset.key}-${Date.now().toString(36)}`,
+					name: uniqueName,
+					provider: preset.provider,
+					baseUrl: preset.baseUrl || '',
+					region: preset.region || '',
+					style: preset.style || '',
+					model: preset.model || '',
+					voice: preset.voice || '',
+					hasApiKey: false,
+					draftApiKey: '',
+					clearApiKey: false,
+				};
+				ttsProfilesDraft.push(created);
+				selectedTtsProviderId = created.id;
+				presetTrayOpen = false;
+				radioProbeState.tts = { busy: false, provider: created.provider, baseUrl: created.baseUrl, result: null };
+				loadSelectedTtsIntoInputs();
+				refreshTtsStudioUi();
+				syncRadioProbeUi();
+				markDirty();
+				if (created.provider === 'edge' || created.provider === 'system') {
+					ttsVoiceInput.focus();
+				} else {
+					ttsKeyInput.focus();
+				}
+			});
+			presetChipsWrap.appendChild(chip);
+		}
+		presetBar.appendChild(presetChipsWrap);
+		addTtsToggle.addEventListener('click', () => {
+			presetTrayOpen = !presetTrayOpen;
+			refreshTtsStudioUi();
+		});
+
+		const providerBar = document.createElement('div');
+		providerBar.id = 'radio-tts-provider-bar';
+		providerBar.className = 'provider-list';
+		listPane.append(listHead, presetBar, providerBar);
+
+		// Right Detail Pane
+		const detailPane = document.createElement('section');
+		detailPane.className = 'provider-detail-pane';
+
+		const detailHead = document.createElement('div');
+		detailHead.className = 'provider-detail-head';
+		const detailTitleWrap = document.createElement('div');
+		detailTitleWrap.className = 'provider-detail-title-wrap';
+		const detailTitle = document.createElement('div');
+		detailTitle.className = 'provider-detail-title';
+		const detailMeta = document.createElement('div');
+		detailMeta.className = 'provider-detail-meta';
+		const ttsStatusPill = document.createElement('span');
+		ttsStatusPill.className = 'settings-pill';
+		const ttsEngineBadge = document.createElement('span');
+		ttsEngineBadge.className = 'settings-mono-pill';
+		detailMeta.append(ttsStatusPill, ttsEngineBadge);
+		detailTitleWrap.append(detailTitle, detailMeta);
+
+		const detailActions = document.createElement('div');
+		detailActions.className = 'provider-detail-actions';
+		const activateTtsBtn = makeButton('设为当前语音', {
+			primary: true,
+			onClick: () => {
+				syncSelectedTtsFromInputs();
+				const sel = getSelectedTtsProfile();
+				if (!sel) {
+					return;
+				}
+				activeTtsProviderId = sel.id;
+				saveTtsChanges(`已启用语音后端：${sel.name || inferRadioTtsProviderName(sel.provider, sel.baseUrl)}`);
+			},
+		});
+		activateTtsBtn.id = 'radio-tts-activate-btn';
+		activateTtsBtn.classList.add('settings-inline-btn');
+
+		const deleteTtsBtn = makeButton('删除', {
+			danger: true,
+			onClick: () => {
+				if (ttsProfilesDraft.length <= 1) {
+					return;
+				}
+				const idx = ttsProfilesDraft.findIndex((p) => p.id === selectedTtsProviderId);
+				if (idx < 0) {
+					return;
+				}
+				const removed = ttsProfilesDraft[idx];
+				ttsProfilesDraft.splice(idx, 1);
+				const fallbackId = ttsProfilesDraft[Math.min(idx, ttsProfilesDraft.length - 1)]?.id || '';
+				selectedTtsProviderId = fallbackId;
+				if (activeTtsProviderId === removed.id) {
+					activeTtsProviderId = fallbackId;
+				}
+				radioProbeState.tts = { busy: false, provider: '', baseUrl: '', result: null };
+				loadSelectedTtsIntoInputs();
+				refreshTtsStudioUi();
+				syncRadioProbeUi();
+				if (!radioDirty) {
+					saveTtsChanges(`已删除语音配置「${removed.name || '未命名'}」`);
+				} else {
+					markDirty();
+					showToast(`已删除语音配置「${removed.name || '未命名'}」`);
+				}
+			},
+		});
+		deleteTtsBtn.id = 'radio-tts-delete-provider-btn';
+		deleteTtsBtn.classList.add('settings-inline-btn');
+		detailActions.append(activateTtsBtn, deleteTtsBtn);
+		detailHead.append(detailTitleWrap, detailActions);
+
+		const initProfile = getSelectedTtsProfile();
+		const initialProvider = initProfile ? initProfile.provider : 'edge';
+
+		const ttsNameInput = makeRadioInput(
+			'radio-cfg-tts-name',
+			'例如 Edge 免费语音 / 阿里云百炼 / Azure 晓晓',
+			initProfile ? initProfile.name : '',
+		);
+		const ttsNameField = makeField('配置名称', ttsNameInput);
+
 		const ttsProviderSelect = makeSelect(
 			'radio-cfg-tts-provider',
 			[
 				{ value: 'edge', label: 'Edge TTS（免费 · 400+ 音色 · 推荐）' },
+				{ value: 'elevenlabs', label: 'ElevenLabs（超拟真多语种 · 支持克隆音色）' },
 				{ value: 'azure', label: 'Azure TTS（每月 50 万字符免费 · 支持情感）' },
 				{ value: 'google', label: 'Google Cloud TTS（每月 100 万字符免费）' },
 				{ value: 'dashscope', label: '阿里云百炼 / 千问 TTS（DashScope 原生）' },
@@ -7923,48 +10085,66 @@ function renderSettings() {
 			null,
 			'am-select radio-input',
 		);
+		const ttsProviderField = makeField('语音引擎', ttsProviderSelect);
+
 		const ttsProviderNote = document.createElement('div');
 		ttsProviderNote.id = 'radio-tts-provider-note';
 		ttsProviderNote.className = 'radio-provider-note';
 
-		const initialOpenAiVendor = detectOpenAiVendorUi(cfg.ttsBaseUrl || '', cfg.ttsModel || '');
-		const ttsVoiceCombo = makeComboInput('radio-cfg-tts-voice', '留空自动', cfg.ttsVoice, {
-			options:
-				initialProvider === 'openai'
-					? initialOpenAiVendor.voices
-					: initialProvider === 'dashscope'
-						? dashscopeVoicesForModelUi(cfg.ttsModel || '')
-						: (RADIO_VOICE_PRESETS[initialProvider] || RADIO_VOICE_PRESETS.edge).filter(
-								(opt) => opt.value !== '__custom__',
-							),
-			onSelect: (opt) => handleVoiceSelect(opt),
-		});
+		const initialOpenAiVendor = detectOpenAiVendorUi(
+			initProfile ? initProfile.baseUrl : '',
+			initProfile ? initProfile.model : '',
+		);
+		const ttsVoiceCombo = makeComboInput(
+			'radio-cfg-tts-voice',
+			'留空自动',
+			initProfile ? initProfile.voice : '',
+			{
+				options:
+					initialProvider === 'openai'
+						? initialOpenAiVendor.voices
+						: initialProvider === 'dashscope'
+							? dashscopeVoicesForModelUi(initProfile ? initProfile.model : '')
+							: (RADIO_VOICE_PRESETS[initialProvider] || RADIO_VOICE_PRESETS.edge).filter(
+									(opt) => opt.value !== '__custom__',
+								),
+				onSelect: (opt) => handleVoiceSelect(opt),
+			},
+		);
 		const ttsVoiceInput = ttsVoiceCombo.input;
 		const ttsVoiceField = makeField('音色 (Voice ID)', ttsVoiceCombo.wrap);
 
 		const ttsBaseUrlInput = makeRadioInput(
 			'radio-cfg-tts-base-url',
 			'https://api.siliconflow.cn/v1',
-			cfg.ttsBaseUrl,
+			initProfile ? initProfile.baseUrl : '',
 		);
 		const ttsBaseUrlField = makeField('Base URL', ttsBaseUrlInput);
 
-		const ttsModelCombo = makeComboInput('radio-cfg-tts-model', 'tts-1', cfg.ttsModel, {
-			options: initialOpenAiVendor.models,
-			onSelect: () => {
-				markDirty();
-				refreshVendorSuggestions();
+		const ttsModelCombo = makeComboInput(
+			'radio-cfg-tts-model',
+			'tts-1',
+			initProfile ? initProfile.model : '',
+			{
+				options: initialOpenAiVendor.models,
+				onSelect: () => {
+					syncSelectedTtsFromInputs();
+					refreshVendorSuggestions();
+					refreshTtsStudioUi();
+					markDirty();
+				},
 			},
-		});
+		);
 		const ttsModelInput = ttsModelCombo.input;
 		const ttsModelField = makeField('Model', ttsModelCombo.wrap);
 
 		const ttsRegionInput = makeRadioInput(
 			'radio-cfg-tts-region',
 			'eastasia / eastus / japaneast',
-			cfg.ttsRegion || 'eastasia',
+			(initProfile && initProfile.region) || 'eastasia',
 		);
 		const ttsRegionField = makeField('Azure 区域 (Region)', ttsRegionInput);
+
 		const ttsStyleSelect = makeSelect(
 			'radio-cfg-tts-style',
 			[
@@ -7976,128 +10156,70 @@ function renderSettings() {
 				{ value: 'calm', label: '沉稳冷静' },
 				{ value: 'affectionate', label: '亲切温暖' },
 			],
-			cfg.ttsStyle || '',
+			(initProfile && initProfile.style) || '',
 			null,
 			'am-select radio-input',
 		);
 		const ttsStyleField = makeField('情感风格', ttsStyleSelect);
-		const ttsKeyInput = makeRadioInput(
-			'radio-cfg-tts-key',
-			cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '留空复用大模型 Key / 用系统语音',
-			'',
-			'password',
-		);
-		let clearTtsBtn = null;
-		if (cfg.hasTtsApiKey) {
-			clearTtsBtn = makeButton('清空 Key', {
-				danger: true,
-				onClick: () => {
-					send({ type: 'setRadioConfig', patch: { ttsApiKey: '' } });
-					if (settings && settings.radio) {
-						settings.radio.hasTtsApiKey = false;
+
+		const ttsKeyInput = makeRadioInput('radio-cfg-tts-key', '', '', 'password');
+		const clearTtsBtn = makeButton('清空 Key', {
+			danger: true,
+			onClick: () => {
+				const sel = getSelectedTtsProfile();
+				if (sel) {
+					sel.hasApiKey = false;
+					sel.draftApiKey = '';
+					sel.clearApiKey = true;
+					ttsKeyInput.value = '';
+					if (!radioDirty) {
+						saveTtsChanges(`已清空「${sel.name || '当前语音后端'}」的 API Key`);
+					} else {
+						markDirty();
+						refreshTtsStudioUi();
+						showToast(`已清空「${sel.name || '当前语音后端'}」的 API Key`);
 					}
-					if (clearTtsBtn) {
-						clearTtsBtn.hidden = true;
-					}
-					ttsKeyInput.placeholder = '留空复用大模型 Key / 用系统语音';
-					showToast('已清空语音 API Key');
-				},
-			});
-			clearTtsBtn.classList.add('settings-inline-btn', 'radio-field-action');
-		}
+					return;
+				}
+				send({ type: 'setRadioConfig', patch: { ttsApiKey: '' } });
+				ttsKeyInput.value = '';
+				showToast('已清空语音 API Key');
+			},
+		});
+		clearTtsBtn.classList.add('settings-inline-btn', 'radio-field-action');
 		const ttsKeyField = makeField('API Key', ttsKeyInput, '', clearTtsBtn);
 		const ttsKeyLabel = ttsKeyField.querySelector('.radio-field-label');
 		const ttsBaseUrlLabel = ttsBaseUrlField.querySelector('.radio-field-label');
-		bindDirtyInput(ttsVoiceInput);
-		bindDirtyInput(ttsBaseUrlInput);
-		bindDirtyInput(ttsModelInput);
-		bindDirtyInput(ttsRegionInput);
-		bindDirtyInput(ttsKeyInput);
+
+		const bindTtsDraftInput = (input) => {
+			input.addEventListener('input', () => {
+				syncSelectedTtsFromInputs();
+				refreshTtsStudioUi();
+				markDirty();
+			});
+			input.addEventListener('keydown', (event) => {
+				if (event.key === 'Enter') {
+					event.preventDefault();
+					saveTtsChanges();
+				}
+			});
+		};
+		bindTtsDraftInput(ttsNameInput);
+		bindTtsDraftInput(ttsVoiceInput);
+		bindTtsDraftInput(ttsBaseUrlInput);
+		bindTtsDraftInput(ttsModelInput);
+		bindTtsDraftInput(ttsRegionInput);
+		bindTtsDraftInput(ttsKeyInput);
 		ttsBaseUrlInput.addEventListener('input', refreshVendorSuggestions);
 		ttsModelInput.addEventListener('input', refreshVendorSuggestions);
-
-		const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
-		const speedWrap = document.createElement('div');
-		speedWrap.className = 'radio-range-row';
-		const speedInput = document.createElement('input');
-		speedInput.id = 'radio-cfg-tts-speed';
-		speedInput.className = 'radio-range';
-		speedInput.type = 'range';
-		speedInput.min = '0.85';
-		speedInput.max = '1.25';
-		speedInput.step = '0.05';
-		speedInput.value = String(speed);
-		speedInput.setAttribute('aria-label', '主播语速');
-		const speedValue = document.createElement('span');
-		speedValue.className = 'radio-range-value';
-		const formatSpeed = (v) => `${Number(v).toFixed(2)}x`;
-		speedValue.textContent = formatSpeed(speed);
-		speedInput.addEventListener('input', () => {
-			speedValue.textContent = formatSpeed(speedInput.value);
-		});
-		speedInput.addEventListener('change', () => {
-			const value = Number(speedInput.value) || 1;
-			speedValue.textContent = formatSpeed(value);
-			if (settings && settings.radio) {
-				settings.radio.ttsSpeed = value;
-			}
-			send({ type: 'setRadioConfig', patch: { ttsSpeed: value } });
-			showToast(`语速已设为 ${formatSpeed(value)}`);
-		});
-		speedWrap.append(speedInput, speedValue);
-		const speedField = makeField('语速', speedWrap);
-
-		const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
-		const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1.5, Math.max(0.2, rawVolume)) : 1;
-		const volumeWrap = document.createElement('div');
-		volumeWrap.className = 'radio-range-row';
-		const voiceVolumeInput = document.createElement('input');
-		voiceVolumeInput.id = 'radio-cfg-voice-volume';
-		voiceVolumeInput.className = 'radio-range';
-		voiceVolumeInput.type = 'range';
-		voiceVolumeInput.min = '0.2';
-		voiceVolumeInput.max = '1.5';
-		voiceVolumeInput.step = '0.05';
-		voiceVolumeInput.value = String(voiceVolume);
-		voiceVolumeInput.setAttribute('aria-label', '主播音量');
-		voiceVolumeInput.title = '已开启广播响度均衡；100% 与音乐齐平，最高可调至 150%';
-		const voiceVolumeValue = document.createElement('span');
-		voiceVolumeValue.className = 'radio-range-value';
-		const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;
-		voiceVolumeValue.textContent = formatVolume(voiceVolume);
-		voiceVolumeInput.addEventListener('input', () => {
-			voiceVolumeValue.textContent = formatVolume(voiceVolumeInput.value);
-		});
-		voiceVolumeInput.addEventListener('change', () => {
-			const value = Number(voiceVolumeInput.value) || 1;
-			voiceVolumeValue.textContent = formatVolume(value);
-			if (settings && settings.radio) {
-				settings.radio.voiceVolume = value;
-			}
-			send({ type: 'setRadioConfig', patch: { voiceVolume: value } });
-			showToast(`主播音量已设为 ${formatVolume(value)}`);
-		});
-		volumeWrap.append(voiceVolumeInput, voiceVolumeValue);
-		const volumeField = makeField('主播音量', volumeWrap);
-
-		const ttsProbeRow = document.createElement('div');
-		ttsProbeRow.className = 'radio-probe-row';
-		const ttsProbeBtn = document.createElement('button');
-		ttsProbeBtn.type = 'button';
-		ttsProbeBtn.id = 'radio-tts-probe-btn';
-		ttsProbeBtn.className = 'radio-probe-btn';
-		ttsProbeBtn.innerHTML =
-			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="radio-probe-btn-label">探测可用音色</span>';
-		const ttsProbeStatus = document.createElement('span');
-		ttsProbeStatus.id = 'radio-tts-probe-status';
-		ttsProbeStatus.className = 'radio-probe-status';
-		ttsProbeRow.append(ttsProbeBtn, ttsProbeStatus);
 
 		const ttsGrid = document.createElement('div');
 		ttsGrid.className = 'radio-form-grid';
 
 		let activeProvider = initialProvider;
 		const providerFields = {
+			name: ttsNameField,
+			provider: ttsProviderField,
 			baseUrl: ttsBaseUrlField,
 			model: ttsModelField,
 			region: ttsRegionField,
@@ -8105,62 +10227,7 @@ function renderSettings() {
 			key: ttsKeyField,
 			voice: ttsVoiceField,
 		};
-		const providerVisibility = {
-			edge: { baseUrl: false, model: false, region: false, style: false, key: false },
-			azure: { baseUrl: true, model: false, region: true, style: true, key: true },
-			google: { baseUrl: true, model: false, region: false, style: false, key: true },
-			dashscope: { baseUrl: true, model: true, region: false, style: false, key: true },
-			openai: { baseUrl: true, model: true, region: false, style: false, key: true },
-			system: { baseUrl: false, model: false, region: false, style: false, key: false },
-		};
-		const providerFullFlags = {
-			edge: { voice: true },
-			azure: { baseUrl: true },
-			google: { baseUrl: false, voice: true },
-			dashscope: { baseUrl: true, key: true },
-			openai: { baseUrl: true, key: true },
-			system: { voice: true },
-		};
-		const ttsFieldOrder = {
-			dashscope: [
-				ttsBaseUrlField,
-				ttsKeyField,
-				ttsProbeRow,
-				ttsModelField,
-				ttsVoiceField,
-				speedField,
-				volumeField,
-			],
-			openai: [
-				ttsBaseUrlField,
-				ttsKeyField,
-				ttsProbeRow,
-				ttsModelField,
-				ttsVoiceField,
-				speedField,
-				volumeField,
-			],
-			azure: [
-				ttsRegionField,
-				ttsKeyField,
-				ttsBaseUrlField,
-				ttsProbeRow,
-				ttsVoiceField,
-				ttsStyleField,
-				speedField,
-				volumeField,
-			],
-			google: [
-				ttsKeyField,
-				ttsBaseUrlField,
-				ttsProbeRow,
-				ttsVoiceField,
-				speedField,
-				volumeField,
-			],
-			edge: [ttsProbeRow, ttsVoiceField, speedField, volumeField],
-			system: [ttsVoiceField, speedField, volumeField],
-		};
+		const configurableFieldKeys = ['baseUrl', 'model', 'region', 'style', 'key', 'voice'];
 		const setFieldVisible = (wrap, visible) => {
 			if (!wrap) {
 				return;
@@ -8200,6 +10267,18 @@ function renderSettings() {
 					ttsModelCombo.setOptions(RADIO_DASHSCOPE_MODELS);
 				}
 				ttsVoiceCombo.setOptions(dashscopeVoicesForModelUi(ttsModelInput.value));
+			} else if (provider === 'elevenlabs') {
+				const baseUrl = ttsBaseUrlInput.value.trim();
+				const state = radioProbeState.tts;
+				const probedExact =
+					!!state.result &&
+					!state.busy &&
+					state.provider === 'elevenlabs' &&
+					state.baseUrl === baseUrl;
+				if (!probedExact) {
+					ttsModelCombo.setOptions(RADIO_ELEVENLABS_MODELS);
+					ttsVoiceCombo.setOptions(providerVoicePresets('elevenlabs'));
+				}
 			} else {
 				ttsVoiceCombo.setOptions(providerVoicePresets(provider));
 				ttsModelCombo.setOptions([]);
@@ -8283,106 +10362,89 @@ function renderSettings() {
 		function handleVoiceSelect(opt) {
 			const value = opt && opt.value != null ? String(opt.value) : '';
 			ttsVoiceInput.value = value;
-			if (settings && settings.radio) {
-				settings.radio.ttsVoice = value;
-			}
-			send({ type: 'setRadioConfig', patch: { ttsVoice: value } });
+			syncSelectedTtsFromInputs();
 			if (Array.isArray(opt && opt.styles) && opt.styles.length) {
 				applyStyleHints(opt.styles);
 			}
-			showToast('音色已更新');
+			refreshTtsStudioUi();
+			if (!radioDirty) {
+				saveTtsChanges('音色已更新');
+			} else {
+				markDirty();
+			}
 		}
 		const applyFieldLayout = (provider, visible) => {
-			const fullFlags = providerFullFlags[provider] || {};
-			for (const [key, wrap] of Object.entries(providerFields)) {
+			const spec = getRadioTtsSpec(provider);
+			const fullFlags = spec.fullWidth || {};
+			for (const key of configurableFieldKeys) {
+				const wrap = providerFields[key];
 				setFieldVisible(wrap, visible[key] !== false);
 				wrap.classList.toggle('is-full', fullFlags[key] === true);
 			}
-			setFieldVisible(ttsProbeRow, provider !== 'system');
-			ttsGrid.replaceChildren(...(ttsFieldOrder[provider] || ttsFieldOrder.edge));
+			const ordered = (spec.fieldOrder || ['name', 'provider', 'voice'])
+				.map((k) => providerFields[k])
+				.filter(Boolean);
+			ttsGrid.replaceChildren(...ordered);
 		};
 		const applyProviderUi = (provider, switchVoice) => {
 			const nextProvider = RADIO_TTS_PROVIDER_VALUES.includes(provider) ? provider : 'edge';
+			const spec = getRadioTtsSpec(nextProvider);
 			const previousProvider = activeProvider;
+			const prevSpec = getRadioTtsSpec(previousProvider);
 			const switchingProvider = switchVoice && previousProvider !== nextProvider;
 			if (switchingProvider) {
 				const previousPresets = providerVoicePresets(previousProvider).map((opt) => opt.value);
-				if (nextProvider === 'dashscope') {
-					const currentModel = ttsModelInput.value.trim();
-					if (!currentModel || currentModel === 'tts-1') {
-						ttsModelInput.value = 'qwen-audio-3.1-tts-flash';
-					}
-				} else if (previousProvider === 'dashscope') {
-					const currentModel = ttsModelInput.value.trim();
-					const dashscopeModelValues = RADIO_DASHSCOPE_MODELS.map((opt) => opt.value);
-					if (dashscopeModelValues.includes(currentModel)) {
-						ttsModelInput.value = 'tts-1';
-					}
+				const currentModel = ttsModelInput.value.trim();
+				if (spec.defaultModel && (!currentModel || currentModel === prevSpec.defaultModel || currentModel === 'tts-1')) {
+					ttsModelInput.value = spec.defaultModel;
 				}
 				const currentVoice = ttsVoiceInput.value.trim();
 				const nextPresets = providerVoicePresets(nextProvider).map((opt) => opt.value);
-				const knownPreviousVoices = ['alloy', 'zh-CN-XiaoxiaoNeural', 'cmn-CN-Wavenet-A'];
+				const knownPreviousVoices = [
+					'alloy',
+					'zh-CN-XiaoxiaoNeural',
+					'cmn-CN-Wavenet-A',
+					'longanhuan_v3.1',
+					'21m00Tcm4TlvDq8ikWAM',
+				];
 				if (
 					!currentVoice ||
 					(previousPresets.includes(currentVoice) && !nextPresets.includes(currentVoice)) ||
-					(nextProvider === 'dashscope' && knownPreviousVoices.includes(currentVoice))
+					(knownPreviousVoices.includes(currentVoice) && !nextPresets.includes(currentVoice))
 				) {
 					ttsVoiceInput.value = defaultVoiceForProvider(nextProvider);
 				}
 			}
 			activeProvider = nextProvider;
+			ttsProviderSelect.value = nextProvider;
 			syncProviderComboOptions(nextProvider);
 			ttsProviderNote.textContent = RADIO_TTS_PROVIDER_NOTES[nextProvider] || RADIO_TTS_PROVIDER_NOTES.edge;
-			const visible = providerVisibility[nextProvider] || providerVisibility.edge;
-			applyFieldLayout(nextProvider, visible);
-			const savedKeyPlaceholder = cfg.hasTtsApiKey ? '已配置（留空保持不变）' : '';
-			if (nextProvider === 'azure') {
-				if (ttsBaseUrlLabel) {
-					ttsBaseUrlLabel.textContent = '自定义 Endpoint（可选）';
-				}
-				ttsBaseUrlInput.placeholder = '留空使用区域默认 Endpoint，也可填自定义地址';
-				if (ttsKeyLabel) {
-					ttsKeyLabel.textContent = 'Azure Subscription Key';
-				}
-				ttsKeyInput.placeholder = savedKeyPlaceholder || 'Azure 门户获取的 Subscription Key';
-				ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
-			} else if (nextProvider === 'google') {
-				if (ttsBaseUrlLabel) {
-					ttsBaseUrlLabel.textContent = '自定义代理 / Endpoint（可选）';
-				}
-				ttsBaseUrlInput.placeholder = '留空直连 googleapis，或填海外反代 URL';
-				if (ttsKeyLabel) {
-					ttsKeyLabel.textContent = 'Google Cloud API Key';
-				}
-				ttsKeyInput.placeholder = savedKeyPlaceholder || 'Google Cloud Text-to-Speech API Key';
-				ttsVoiceInput.placeholder = 'cmn-CN-Wavenet-A 等，或自定义 ID';
-			} else if (nextProvider === 'dashscope') {
-				if (ttsBaseUrlLabel) {
-					ttsBaseUrlLabel.textContent = 'Endpoint / Base URL（可选）';
-				}
-				ttsBaseUrlInput.placeholder =
-					'留空默认 dashscope.aliyuncs.com，或填完整 SpeechSynthesizer / Workspace URL';
-				if (ttsKeyLabel) {
-					ttsKeyLabel.textContent = '百炼 API Key';
-				}
-				ttsKeyInput.placeholder = savedKeyPlaceholder || '阿里云百炼 / 千问 API Key（sk-...）';
-				ttsModelInput.placeholder = 'qwen-audio-3.1-tts-flash';
-				ttsVoiceInput.placeholder = 'longanhuan_v3.1 / Cherry / 自定义音色 ID';
-			} else if (nextProvider === 'openai') {
-				if (ttsBaseUrlLabel) {
-					ttsBaseUrlLabel.textContent = 'Base URL';
-				}
-				ttsBaseUrlInput.placeholder = 'https://api.siliconflow.cn/v1';
-				if (ttsKeyLabel) {
-					ttsKeyLabel.textContent = 'API Key';
-				}
-				ttsKeyInput.placeholder = savedKeyPlaceholder || '留空复用大模型 Key';
-				ttsModelInput.placeholder = 'tts-1';
-				ttsVoiceInput.placeholder = 'alloy / nova / 自定义音色名';
-			} else if (nextProvider === 'system') {
-				ttsVoiceInput.placeholder = '留空自动选择最佳中文系统音色';
-			} else {
-				ttsVoiceInput.placeholder = 'zh-CN-XiaoxiaoNeural 等，或自定义 ID';
+			applyFieldLayout(nextProvider, spec.visible);
+			const sel = getSelectedTtsProfile();
+			const selHasKey = sel ? !sel.clearApiKey && !!(sel.draftApiKey || sel.hasApiKey) : false;
+			const savedKeyPlaceholder = selHasKey ? '已配置（留空保持不变）' : '';
+			const labels = spec.labels || {};
+			const placeholders = spec.placeholders || {};
+			if (ttsBaseUrlLabel && labels.baseUrl) {
+				ttsBaseUrlLabel.textContent = labels.baseUrl;
+			}
+			if (placeholders.baseUrl) {
+				ttsBaseUrlInput.placeholder = placeholders.baseUrl;
+			}
+			if (ttsKeyLabel && labels.key) {
+				ttsKeyLabel.textContent = labels.key;
+			}
+			if (placeholders.key || savedKeyPlaceholder) {
+				ttsKeyInput.placeholder = savedKeyPlaceholder || placeholders.key || '';
+			}
+			if (placeholders.model) {
+				ttsModelInput.placeholder = placeholders.model;
+			}
+			if (placeholders.voice) {
+				ttsVoiceInput.placeholder = placeholders.voice;
+			}
+			if (ttsProbeBtn) {
+				ttsProbeBtn.hidden = nextProvider === 'system';
 			}
 			const probeState = radioProbeState.tts;
 			if (
@@ -8400,38 +10462,165 @@ function renderSettings() {
 			}
 			syncRadioProbeUi();
 		};
-		if (!ttsVoiceInput.value.trim()) {
-			ttsVoiceInput.value = defaultVoiceForProvider(initialProvider);
+
+		function loadSelectedTtsIntoInputs() {
+			const sel = getSelectedTtsProfile();
+			if (!sel) {
+				return;
+			}
+			ttsNameInput.value = sel.name || '';
+			ttsBaseUrlInput.value = sel.baseUrl || '';
+			ttsRegionInput.value = sel.region || (sel.provider === 'azure' ? 'eastasia' : '');
+			ttsStyleSelect.value = sel.style || '';
+			ttsModelInput.value = sel.model || '';
+			ttsVoiceInput.value = sel.voice || defaultVoiceForProvider(sel.provider);
+			ttsKeyInput.value = sel.draftApiKey || '';
+			applyProviderUi(sel.provider, false);
 		}
-		applyProviderUi(initialProvider, false);
+
+		function refreshTtsStudioUi() {
+			const sel = getSelectedTtsProfile();
+			const selHasKey = sel ? !sel.clearApiKey && !!(sel.draftApiKey || sel.hasApiKey) : false;
+			const selReady = sel ? isTtsProfileConfigured(sel) : false;
+			const isActive = !!sel && sel.id === activeTtsProviderId;
+
+			detailTitle.textContent = sel
+				? sel.name || inferRadioTtsProviderName(sel.provider, sel.baseUrl)
+				: '语音后端配置';
+			ttsEngineBadge.textContent = sel ? radioTtsEngineShortLabel(sel.provider) : 'Edge';
+			if (selReady) {
+				ttsStatusPill.className = 'settings-pill is-ok';
+				ttsStatusPill.textContent = isActive ? '已启用 · 就绪' : '已配置';
+			} else {
+				ttsStatusPill.className = 'settings-pill is-warn';
+				ttsStatusPill.textContent = '待配置 Key';
+			}
+			if (sel && isActive) {
+				activateTtsBtn.textContent = '当前已启用 ✓';
+				activateTtsBtn.disabled = true;
+				activateTtsBtn.classList.remove('is-primary');
+			} else {
+				activateTtsBtn.textContent = '设为当前语音';
+				activateTtsBtn.disabled = !sel;
+				activateTtsBtn.classList.add('is-primary');
+			}
+			deleteTtsBtn.hidden = ttsProfilesDraft.length <= 1;
+			clearTtsBtn.hidden = !selHasKey;
+			presetBar.hidden = !presetTrayOpen;
+			addTtsToggle.textContent = presetTrayOpen ? '收起' : '+ 新增';
+
+			providerBar.replaceChildren();
+			for (const item of ttsProfilesDraft) {
+				const rowBtn = document.createElement('button');
+				rowBtn.type = 'button';
+				rowBtn.className =
+					'provider-list-item' +
+					(item.id === selectedTtsProviderId ? ' is-selected' : '') +
+					(item.id === activeTtsProviderId ? ' is-active' : '');
+				rowBtn.dataset.providerId = item.id;
+
+				const dot = document.createElement('span');
+				dot.className = 'provider-dot' + (isTtsProfileConfigured(item) ? ' is-ready' : '');
+
+				const body = document.createElement('span');
+				body.className = 'provider-item-body';
+				const top = document.createElement('span');
+				top.className = 'provider-item-top';
+				const nameEl = document.createElement('span');
+				nameEl.className = 'provider-item-name';
+				nameEl.textContent = item.name || inferRadioTtsProviderName(item.provider, item.baseUrl);
+				top.appendChild(nameEl);
+				if (item.id === activeTtsProviderId) {
+					const badge = document.createElement('span');
+					badge.className = 'provider-active-pill';
+					badge.textContent = '使用中';
+					top.appendChild(badge);
+				}
+				const sub = document.createElement('span');
+				sub.className = 'provider-item-sub';
+				sub.textContent = [
+					radioTtsEngineShortLabel(item.provider),
+					item.voice || item.model || '自动音色',
+				].join(' · ');
+				body.append(top, sub);
+				rowBtn.append(dot, body);
+				rowBtn.addEventListener('click', () => {
+					if (item.id === selectedTtsProviderId) {
+						return;
+					}
+					syncSelectedTtsFromInputs();
+					selectedTtsProviderId = item.id;
+					radioProbeState.tts = { busy: false, provider: item.provider, baseUrl: item.baseUrl, result: null };
+					loadSelectedTtsIntoInputs();
+					refreshTtsStudioUi();
+					syncRadioProbeUi();
+				});
+				providerBar.appendChild(rowBtn);
+			}
+		}
+
+		const ttsActionRow = document.createElement('div');
+		ttsActionRow.className = 'radio-probe-row provider-action-bar';
+		const ttsProbeBtn = document.createElement('button');
+		ttsProbeBtn.type = 'button';
+		ttsProbeBtn.id = 'radio-tts-probe-btn';
+		ttsProbeBtn.className = 'radio-probe-btn';
+		ttsProbeBtn.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="radio-probe-btn-label">探测可用音色</span>';
+
+		const previewBtn = document.createElement('button');
+		previewBtn.type = 'button';
+		previewBtn.id = 'radio-voice-preview-btn';
+		previewBtn.className = 'radio-voice-preview-btn';
+		previewBtn.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+		const previewLabel = document.createElement('span');
+		previewLabel.className = 'radio-voice-preview-label';
+		previewLabel.textContent = '试听当前音色';
+		previewBtn.appendChild(previewLabel);
+		const previewBadge = document.createElement('span');
+		previewBadge.id = 'radio-voice-preview-badge';
+		previewBadge.className = 'settings-pill radio-voice-preview-badge';
+		previewBadge.hidden = true;
+
+		const ttsSaveBtn = document.createElement('button');
+		ttsSaveBtn.type = 'button';
+		ttsSaveBtn.id = 'radio-tts-save-btn';
+		ttsSaveBtn.className = 'radio-primary-btn provider-save-btn';
+		ttsSaveBtn.textContent = '保存配置';
+		ttsSaveBtn.addEventListener('click', () => {
+			ttsSaveBtn.blur();
+			saveTtsChanges();
+		});
+		ttsActionRow.append(ttsProbeBtn, previewBtn, previewBadge, ttsSaveBtn);
+
+		const ttsStatusWrap = document.createElement('div');
+		ttsStatusWrap.className = 'provider-status-stack';
+		const ttsProbeStatus = document.createElement('span');
+		ttsProbeStatus.id = 'radio-tts-probe-status';
+		ttsProbeStatus.className = 'radio-probe-status';
+		ttsStatusWrap.appendChild(ttsProbeStatus);
+
+		const ttsFoot = document.createElement('div');
+		ttsFoot.className = 'provider-detail-foot';
+		const ttsNote = document.createElement('span');
+		ttsNote.className = 'settings-inline-note';
+		ttsNote.textContent = '试听播放一段固定测试语音（不调用大模型）；API Key 仅保存在本机设置中，留空保持不变。';
+		ttsFoot.appendChild(ttsNote);
 
 		ttsProviderSelect.addEventListener('change', () => {
 			applyProviderUi(ttsProviderSelect.value, true);
-			const nextVoice = ttsVoiceInput.value.trim();
-			const nextModel = ttsModelInput.value.trim();
-			if (settings && settings.radio) {
-				settings.radio.ttsProvider = ttsProviderSelect.value;
-				settings.radio.ttsVoice = nextVoice;
-				settings.radio.ttsModel = nextModel;
-			}
-			send({
-				type: 'setRadioConfig',
-				patch: {
-					ttsProvider: ttsProviderSelect.value,
-					ttsVoice: nextVoice,
-					ttsModel: nextModel,
-				},
-			});
-			syncSettingsLiveUi();
-			syncRadioProbeUi();
-			showToast('已切换语音引擎');
+			syncSelectedTtsFromInputs();
+			refreshTtsStudioUi();
+			markDirty();
 		});
 		ttsStyleSelect.addEventListener('change', () => {
-			if (settings && settings.radio) {
-				settings.radio.ttsStyle = ttsStyleSelect.value;
+			syncSelectedTtsFromInputs();
+			if (!radioDirty) {
+				saveTtsChanges('情感风格已更新');
+			} else {
+				markDirty();
 			}
-			send({ type: 'setRadioConfig', patch: { ttsStyle: ttsStyleSelect.value } });
-			showToast('情感风格已更新');
 		});
 		ttsProbeBtn.addEventListener('click', () => {
 			if (radioProbeState.tts.busy) {
@@ -8454,6 +10643,7 @@ function renderSettings() {
 				type: 'probeRadioService',
 				request: {
 					target: 'tts',
+					providerId: selectedTtsProviderId || undefined,
 					provider,
 					baseUrl,
 					apiKey: ttsKeyInput.value.trim(),
@@ -8463,40 +10653,6 @@ function renderSettings() {
 			});
 		});
 
-		const ttsGroup = makeGroup('主播语音 TTS');
-		ttsGroup.card.appendChild(
-			makeItem({
-				label: '语音引擎',
-				hint: '选择主播播报的声音来源，切换后立即生效',
-				control: ttsProviderSelect,
-			}),
-		);
-		ttsGroup.card.appendChild(ttsProviderNote);
-		ttsGroup.card.appendChild(ttsGrid);
-
-		const previewBar = document.createElement('div');
-		previewBar.className = 'radio-voice-preview-bar';
-		const previewActions = document.createElement('div');
-		previewActions.className = 'radio-voice-preview-actions';
-		const previewBtn = document.createElement('button');
-		previewBtn.type = 'button';
-		previewBtn.id = 'radio-voice-preview-btn';
-		previewBtn.className = 'radio-voice-preview-btn';
-		previewBtn.innerHTML =
-			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
-		const previewLabel = document.createElement('span');
-		previewLabel.className = 'radio-voice-preview-label';
-		previewLabel.textContent = '试听当前音色';
-		previewBtn.appendChild(previewLabel);
-		const previewBadge = document.createElement('span');
-		previewBadge.id = 'radio-voice-preview-badge';
-		previewBadge.className = 'settings-pill radio-voice-preview-badge';
-		previewBadge.hidden = true;
-		previewActions.append(previewBtn, previewBadge);
-		const previewHint = document.createElement('span');
-		previewHint.className = 'settings-inline-note';
-		previewHint.textContent = '播放一段固定测试语音，快速对比音色、语速与风格（不调用大模型）';
-		previewBar.append(previewActions, previewHint);
 		previewBtn.addEventListener('click', () => {
 			previewBtn.blur();
 			if (radioVoicePreview.state === 'preparing' || radioVoicePreview.state === 'speaking') {
@@ -8508,221 +10664,165 @@ function renderSettings() {
 			radioVoicePreview = { state: 'preparing', engineLabel: '', fallbackUsed: false };
 			syncVoicePreviewUi();
 			if (radioDirty) {
-				const patch = collectDirtyTextPatch();
+				const patch = buildTtsSavePatch();
 				radioDirty = false;
 				updateDirtyBar();
-				applyLocalRadioPatch(patch);
-				send({ type: 'previewRadioVoice', patch });
+				applyLocalTtsPatch();
+				send({ type: 'previewRadioVoice', patch, providerId: selectedTtsProviderId });
 			} else {
-				send({ type: 'previewRadioVoice' });
+				send({ type: 'previewRadioVoice', providerId: selectedTtsProviderId });
 			}
 		});
-		ttsGroup.card.appendChild(previewBar);
-		host.appendChild(ttsGroup.root);
+
+		detailPane.append(detailHead, ttsProviderNote, ttsGrid, ttsActionRow, ttsStatusWrap, ttsFoot);
+		studio.append(listPane, detailPane);
+		host.appendChild(studio);
+
+		// Global voice playback parameters (speed & volume)
+		const tuningGroup = makeGroup('全局播报声音参数', '对所有语音引擎生效，拖动后立即保存');
+		const speed = Number.isFinite(Number(cfg.ttsSpeed)) ? Number(cfg.ttsSpeed) : 1;
+		const speedWrap = document.createElement('div');
+		speedWrap.className = 'radio-range-row';
+		const speedInput = document.createElement('input');
+		speedInput.id = 'radio-cfg-tts-speed';
+		speedInput.className = 'radio-range';
+		speedInput.type = 'range';
+		speedInput.min = '0.85';
+		speedInput.max = '1.25';
+		speedInput.step = '0.05';
+		speedInput.value = String(speed);
+		speedInput.setAttribute('aria-label', '主播语速');
+		const speedValue = document.createElement('span');
+		speedValue.className = 'radio-range-value';
+		const formatSpeed = (v) => `${Number(v).toFixed(2)}x`;
+		speedValue.textContent = formatSpeed(speed);
+		speedInput.addEventListener('input', () => {
+			speedValue.textContent = formatSpeed(speedInput.value);
+		});
+		speedInput.addEventListener('change', () => {
+			const value = Number(speedInput.value) || 1;
+			speedValue.textContent = formatSpeed(value);
+			if (settings && settings.radio) {
+				settings.radio.ttsSpeed = value;
+			}
+			send({ type: 'setRadioConfig', patch: { ttsSpeed: value } });
+			showToast(`语速已设为 ${formatSpeed(value)}`);
+		});
+		speedWrap.append(speedInput, speedValue);
+
+		const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
+		const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1.5, Math.max(0.2, rawVolume)) : 1;
+		const volumeWrap = document.createElement('div');
+		volumeWrap.className = 'radio-range-row';
+		const voiceVolumeInput = document.createElement('input');
+		voiceVolumeInput.id = 'radio-cfg-voice-volume';
+		voiceVolumeInput.className = 'radio-range';
+		voiceVolumeInput.type = 'range';
+		voiceVolumeInput.min = '0.2';
+		voiceVolumeInput.max = '1.5';
+		voiceVolumeInput.step = '0.05';
+		voiceVolumeInput.value = String(voiceVolume);
+		voiceVolumeInput.setAttribute('aria-label', '主播音量');
+		voiceVolumeInput.title = '已开启广播响度均衡；100% 与音乐齐平，最高可调至 150%';
+		const voiceVolumeValue = document.createElement('span');
+		voiceVolumeValue.className = 'radio-range-value';
+		const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;
+		voiceVolumeValue.textContent = formatVolume(voiceVolume);
+		voiceVolumeInput.addEventListener('input', () => {
+			voiceVolumeValue.textContent = formatVolume(voiceVolumeInput.value);
+		});
+		voiceVolumeInput.addEventListener('change', () => {
+			const value = Number(voiceVolumeInput.value) || 1;
+			voiceVolumeValue.textContent = formatVolume(value);
+			if (settings && settings.radio) {
+				settings.radio.voiceVolume = value;
+			}
+			send({ type: 'setRadioConfig', patch: { voiceVolume: value } });
+			showToast(`主播音量已设为 ${formatVolume(value)}`);
+		});
+		volumeWrap.append(voiceVolumeInput, voiceVolumeValue);
+
+		const tuningGrid = document.createElement('div');
+		tuningGrid.className = 'radio-form-grid';
+		tuningGrid.append(makeField('语速', speedWrap), makeField('主播音量', volumeWrap));
+		tuningGroup.card.appendChild(tuningGrid);
+		host.appendChild(tuningGroup.root);
+
+		if (!ttsVoiceInput.value.trim()) {
+			ttsVoiceInput.value = defaultVoiceForProvider(initialProvider);
+		}
+		applyProviderUi(initialProvider, false);
+		refreshTtsStudioUi();
 		syncVoicePreviewUi();
-
-		// Group 3: collapsible LLM API card
-		const llmDetails = document.createElement('details');
-		llmDetails.className = 'settings-collapsible';
-		llmDetails.open = !!(radioLlmDetailsOpen || cfg.hasLlmApiKey || cfg.llmBaseUrl);
-		llmDetails.addEventListener('toggle', () => {
-			radioLlmDetailsOpen = llmDetails.open;
-		});
-		const llmSummary = document.createElement('summary');
-		llmSummary.className = 'settings-collapsible-summary';
-		const llmSummaryMain = document.createElement('span');
-		llmSummaryMain.className = 'settings-collapsible-main';
-		const llmSummaryTitle = document.createElement('span');
-		llmSummaryTitle.className = 'settings-collapsible-title';
-		llmSummaryTitle.textContent = '大模型文案 API（可选）';
-		const llmSummaryDesc = document.createElement('span');
-		llmSummaryDesc.className = 'settings-collapsible-desc';
-		llmSummaryDesc.textContent = '自定义 OpenAI 兼容接口生成更自然的个性化电台脚本';
-		llmSummaryMain.append(llmSummaryTitle, llmSummaryDesc);
-		const llmStatusPill = document.createElement('span');
-		if (cfg.hasLlmApiKey) {
-			llmStatusPill.className = 'settings-pill is-ok';
-			llmStatusPill.textContent = `已配置 · ${cfg.llmModel || 'LLM'}`;
-		} else {
-			llmStatusPill.className = 'settings-pill';
-			llmStatusPill.textContent = '使用内置模板';
-		}
-		const llmChevron = document.createElement('span');
-		llmChevron.className = 'settings-collapsible-chevron';
-		llmChevron.innerHTML =
-			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-		llmSummary.append(llmSummaryMain, llmStatusPill, llmChevron);
-		llmDetails.appendChild(llmSummary);
-
-		const llmBody = document.createElement('div');
-		llmBody.className = 'settings-collapsible-body';
-		const llmBaseUrlInput = makeRadioInput(
-			'radio-cfg-llm-base-url',
-			'https://api.deepseek.com/v1',
-			cfg.llmBaseUrl,
-		);
-		const llmModelCombo = makeComboInput('radio-cfg-llm-model', 'deepseek-chat', cfg.llmModel, {
-			options: RADIO_LLM_MODEL_SUGGESTIONS,
-			onSelect: () => {
-				markDirty();
-			},
-		});
-		const llmModelInput = llmModelCombo.input;
-		const llmKeyInput = makeRadioInput(
-			'radio-cfg-llm-key',
-			cfg.hasLlmApiKey ? '已配置（留空保持不变）' : '留空使用内置电台模板文案',
-			'',
-			'password',
-		);
-		let clearLlmBtn = null;
-		if (cfg.hasLlmApiKey) {
-			clearLlmBtn = makeButton('清空 Key', {
-				danger: true,
-				onClick: () => {
-					send({ type: 'setRadioConfig', patch: { llmApiKey: '' } });
-					if (settings && settings.radio) {
-						settings.radio.hasLlmApiKey = false;
-					}
-					if (clearLlmBtn) {
-						clearLlmBtn.hidden = true;
-					}
-					llmStatusPill.className = 'settings-pill';
-					llmStatusPill.textContent = '使用内置模板';
-					showToast('已清空大模型 API Key');
-				},
-			});
-			clearLlmBtn.classList.add('settings-inline-btn', 'radio-field-action');
-		}
-		bindDirtyInput(llmBaseUrlInput);
-		bindDirtyInput(llmModelInput);
-		bindDirtyInput(llmKeyInput);
-
-		const llmProbeRow = document.createElement('div');
-		llmProbeRow.className = 'radio-probe-row';
-		const llmProbeBtn = document.createElement('button');
-		llmProbeBtn.type = 'button';
-		llmProbeBtn.id = 'radio-llm-probe-btn';
-		llmProbeBtn.className = 'radio-probe-btn';
-		llmProbeBtn.innerHTML =
-			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="radio-probe-btn-label">探测可用模型</span>';
-		const llmProbeStatus = document.createElement('span');
-		llmProbeStatus.id = 'radio-llm-probe-status';
-		llmProbeStatus.className = 'radio-probe-status';
-		llmProbeRow.append(llmProbeBtn, llmProbeStatus);
-
-		llmProbeBtn.addEventListener('click', () => {
-			if (radioProbeState.llm.busy) {
-				return;
-			}
-			llmProbeBtn.blur();
-			if (activeRadioCombo) {
-				activeRadioCombo.close();
-			}
-			const baseUrl = llmBaseUrlInput.value.trim();
-			radioProbeState.llm = {
-				busy: true,
-				baseUrl,
-				result: radioProbeState.llm.result,
-			};
-			syncRadioProbeUi();
-			send({
-				type: 'probeRadioService',
-				request: {
-					target: 'llm',
-					provider: 'openai',
-					baseUrl,
-					apiKey: llmKeyInput.value.trim(),
-					model: llmModelInput.value.trim(),
-				},
-			});
-		});
-
-		const llmGrid = document.createElement('div');
-		llmGrid.className = 'radio-form-grid';
-		llmGrid.append(
-			makeField('Base URL', llmBaseUrlInput, 'is-full'),
-			makeField('API Key', llmKeyInput, '', clearLlmBtn),
-			makeField('Model', llmModelCombo.wrap),
-			llmProbeRow,
-		);
-		llmBody.appendChild(llmGrid);
-		const llmFoot = document.createElement('div');
-		llmFoot.className = 'settings-collapsible-foot';
-		const llmNote = document.createElement('span');
-		llmNote.className = 'settings-inline-note';
-		llmNote.textContent = 'API Key 仅保存在本机设置中，留空不会覆盖已保存的 Key';
-		llmFoot.appendChild(llmNote);
-		llmBody.appendChild(llmFoot);
-		llmDetails.appendChild(llmBody);
-		host.appendChild(llmDetails);
 
 		radioLiveUi = {
 			applyProbeResult(target, result, fresh = false) {
-				if (target === 'tts') {
-					if (result.provider && result.provider !== activeProvider) {
-						return;
+				if (target !== 'tts') {
+					return;
+				}
+				if (result.provider && result.provider !== activeProvider) {
+					return;
+				}
+				const models = mergeProbedModelOptions(result);
+				const voices = normalizeComboOptions(result.voices);
+				if (models.length) {
+					ttsModelCombo.setOptions(models);
+				}
+				if (voices.length) {
+					ttsVoiceCombo.setOptions(voices);
+				}
+				if (fresh && activeProvider === 'openai' && result.ok) {
+					const recommended = normalizeComboOptions(result.recommendedModels);
+					const currentModel = ttsModelInput.value.trim();
+					const modelValues = models.map((item) => item.value);
+					const shouldReplace =
+						!currentModel ||
+						(currentModel === 'tts-1' &&
+							result.vendorHint !== 'OpenAI' &&
+							!modelValues.includes('tts-1'));
+					if (recommended.length > 0 && shouldReplace) {
+						ttsModelInput.value = recommended[0].value;
+						syncSelectedTtsFromInputs();
+						markDirty();
+						ttsModelCombo.refresh();
 					}
-					const models = mergeProbedModelOptions(result);
-					const voices = normalizeComboOptions(result.voices);
-					if (models.length) {
-						ttsModelCombo.setOptions(models);
+					const currentVoice = ttsVoiceInput.value.trim();
+					const voiceValues = voices.map((item) => item.value);
+					const shouldReplaceVoice =
+						!currentVoice ||
+						(currentVoice === 'alloy' &&
+							result.vendorHint !== 'OpenAI' &&
+							!voiceValues.includes('alloy'));
+					if (voices.length > 0 && shouldReplaceVoice) {
+						ttsVoiceInput.value = voices[0].value;
+						syncSelectedTtsFromInputs();
+						markDirty();
+						ttsVoiceCombo.refresh();
 					}
-					if (voices.length) {
-						ttsVoiceCombo.setOptions(voices);
+				}
+				if (fresh && activeProvider === 'dashscope' && result.ok) {
+					const recommended = normalizeComboOptions(result.recommendedModels);
+					const currentModel = ttsModelInput.value.trim();
+					if (recommended.length > 0 && (!currentModel || currentModel === 'tts-1')) {
+						ttsModelInput.value = recommended[0].value;
+						syncSelectedTtsFromInputs();
+						markDirty();
+						ttsModelCombo.refresh();
 					}
-					if (fresh && activeProvider === 'openai' && result.ok) {
-						const recommended = normalizeComboOptions(result.recommendedModels);
-						const currentModel = ttsModelInput.value.trim();
-						const modelValues = models.map((item) => item.value);
-						const shouldReplace =
-							!currentModel ||
-							(currentModel === 'tts-1' &&
-								result.vendorHint !== 'OpenAI' &&
-								!modelValues.includes('tts-1'));
-						if (recommended.length > 0 && shouldReplace) {
-							ttsModelInput.value = recommended[0].value;
-							markDirty();
-							ttsModelCombo.refresh();
-						}
-						const currentVoice = ttsVoiceInput.value.trim();
-						const voiceValues = voices.map((item) => item.value);
-						const shouldReplaceVoice =
-							!currentVoice ||
-							(currentVoice === 'alloy' &&
-								result.vendorHint !== 'OpenAI' &&
-								!voiceValues.includes('alloy'));
-						if (voices.length > 0 && shouldReplaceVoice) {
-							ttsVoiceInput.value = voices[0].value;
-							markDirty();
-							ttsVoiceCombo.refresh();
-						}
+					const currentVoice = ttsVoiceInput.value.trim();
+					if (voices.length > 0 && (!currentVoice || currentVoice === 'alloy')) {
+						ttsVoiceInput.value = voices[0].value;
+						syncSelectedTtsFromInputs();
+						markDirty();
+						ttsVoiceCombo.refresh();
 					}
-					if (fresh && activeProvider === 'dashscope' && result.ok) {
-						const recommended = normalizeComboOptions(result.recommendedModels);
-						const currentModel = ttsModelInput.value.trim();
-						if (recommended.length > 0 && (!currentModel || currentModel === 'tts-1')) {
-							ttsModelInput.value = recommended[0].value;
-							markDirty();
-							ttsModelCombo.refresh();
-						}
-						const currentVoice = ttsVoiceInput.value.trim();
-						if (voices.length > 0 && (!currentVoice || currentVoice === 'alloy')) {
-							ttsVoiceInput.value = voices[0].value;
-							markDirty();
-							ttsVoiceCombo.refresh();
-						}
+				}
+				if (fresh) {
+					const selected = voices.find((item) => item.value === ttsVoiceInput.value.trim());
+					if (selected && Array.isArray(selected.styles) && selected.styles.length) {
+						applyStyleHints(selected.styles);
 					}
-					if (fresh) {
-						const selected = voices.find((item) => item.value === ttsVoiceInput.value.trim());
-						if (selected && Array.isArray(selected.styles) && selected.styles.length) {
-							applyStyleHints(selected.styles);
-						}
-					}
-				} else {
-					const list = mergeProbedModelOptions(result);
-					if (list.length) {
-						llmModelCombo.setOptions(list);
-					}
+					refreshTtsStudioUi();
 				}
 			},
 		};
@@ -8730,26 +10830,7 @@ function renderSettings() {
 		if (storedTtsResult && storedTtsResult.provider === initialProvider) {
 			radioLiveUi.applyProbeResult('tts', storedTtsResult, false);
 		}
-		if (radioProbeState.llm.result) {
-			radioLiveUi.applyProbeResult('llm', radioProbeState.llm.result, false);
-		}
 
-		// Test broadcast atomically saves any pending unsaved text/key patch before speaking
-		testBtn.addEventListener('click', () => {
-			testBtn.blur();
-			const patch = collectDirtyTextPatch();
-			if (radioDirty) {
-				radioDirty = false;
-				updateDirtyBar();
-				applyLocalRadioPatch(patch);
-				send({ type: 'testRadioBroadcast', patch });
-				showToast('已保存并开始试听主播播报');
-			} else {
-				send({ type: 'testRadioBroadcast' });
-			}
-		});
-
-		// Floating Liquid Glass unsaved bar
 		dirtyBar = document.createElement('div');
 		dirtyBar.className = 'settings-dirty-bar';
 		dirtyBar.hidden = !radioDirty;
@@ -8757,12 +10838,15 @@ function renderSettings() {
 		dirtyDot.className = 'settings-dirty-dot';
 		const dirtyText = document.createElement('span');
 		dirtyText.className = 'settings-dirty-text';
-		dirtyText.textContent = '有未保存的文本或密钥改动';
+		dirtyText.textContent = '有未保存的语音后端改动';
 		const discardBtn = document.createElement('button');
 		discardBtn.type = 'button';
 		discardBtn.className = 'settings-dirty-discard';
 		discardBtn.textContent = '放弃';
-		discardBtn.addEventListener('click', revertRadioChanges);
+		discardBtn.addEventListener('click', () => {
+			radioDirty = false;
+			renderSettings();
+		});
 		const saveBtn = document.createElement('button');
 		saveBtn.id = 'radio-save-btn';
 		saveBtn.type = 'button';
@@ -8770,7 +10854,7 @@ function renderSettings() {
 		saveBtn.textContent = '保存更改';
 		saveBtn.addEventListener('click', () => {
 			saveBtn.blur();
-			saveRadioChanges();
+			saveTtsChanges();
 		});
 		dirtyBar.append(dirtyDot, dirtyText, discardBtn, saveBtn);
 		host.appendChild(dirtyBar);
@@ -8851,6 +10935,10 @@ function renderSettings() {
 		renderAppearanceTab(panel);
 	} else if (settingsTab === 'radio') {
 		renderRadioTab(panel);
+	} else if (settingsTab === 'llm') {
+		renderLlmTab(panel);
+	} else if (settingsTab === 'tts') {
+		renderTtsTab(panel);
 	} else if (settingsTab === 'advanced') {
 		renderAdvancedTab(panel);
 	} else {
@@ -8858,21 +10946,156 @@ function renderSettings() {
 	}
 
 	content.replaceChildren(wrapper);
-	if (settingsTab === 'radio' && page === 'settings' && !detail) {
+	if ((settingsTab === 'radio' || settingsTab === 'llm' || settingsTab === 'tts') && page === 'settings' && !detail) {
 		syncRadioProbeUi();
 	}
 }
 
-const RADIO_TTS_PROVIDER_VALUES = ['edge', 'azure', 'google', 'dashscope', 'openai', 'system'];
+const RADIO_TTS_PROVIDER_VALUES = ['edge', 'azure', 'google', 'dashscope', 'elevenlabs', 'openai', 'system'];
 const RADIO_TTS_PROVIDER_NOTES = {
 	edge: '无需 API Key，直接使用微软 Edge 在线神经语音（晓晓 / 云希 / 云扬等），网络不可用时自动降级为系统语音。',
 	azure: '微软官方认知服务，免费层每月 50 万字符，延迟低且支持情感风格（需填写 Subscription Key 与区域）。',
 	google: 'Google Cloud 语音合成，免费层每月 100 万字符；如国内直连受限，可在下方填写海外反代 Endpoint。',
 	dashscope:
 		'阿里云百炼 / 千问原生 TTS 协议（支持 qwen-audio-3.1-tts-flash、qwen3-tts-flash 等），自动解析并下载 JSON 中的音频链接；可填完整端点 URL 或基础域名，留空默认使用 DashScope 官方地址。',
+	elevenlabs:
+		'ElevenLabs 超拟真多语种语音（使用 xi-api-key 认证），支持 eleven_multilingual_v2 / eleven_flash_v2_5 与你的克隆音色；点击探测可拉取账号音色库，如国内访问受限可填写反代 Base URL。',
 	openai: '支持标准 OpenAI /v1/audio/speech 兼容接口（SiliconFlow CosyVoice2、OpenAI TTS、本地 Kokoro、One-API 等）；阿里云百炼 / 千问原生 TTS 请选上方「阿里云百炼 / 千问 TTS」。API Key 留空时自动复用大模型 Key。',
 	system: '完全离线运行，直接调用系统内置语音（Windows 优先使用 Microsoft Yaoyao / Kangkang，macOS 使用系统 say）。',
 };
+const RADIO_ELEVENLABS_MODELS = [
+	{ value: 'eleven_multilingual_v2', label: 'eleven_multilingual_v2 · 多语种旗舰（中文推荐）', group: 'ElevenLabs 语音模型' },
+	{ value: 'eleven_flash_v2_5', label: 'eleven_flash_v2_5 · 超低延迟 / 32 语种', group: 'ElevenLabs 语音模型' },
+	{ value: 'eleven_turbo_v2_5', label: 'eleven_turbo_v2_5 · 高速均衡 / 32 语种', group: 'ElevenLabs 语音模型' },
+	{ value: 'eleven_v3', label: 'eleven_v3 · 最新高表现力模型', group: 'ElevenLabs 语音模型' },
+];
+const RADIO_ELEVENLABS_VOICES = [
+	{ value: '21m00Tcm4TlvDq8ikWAM', label: 'Rachel · 温暖叙事女声（推荐）', group: 'ElevenLabs 预置音色' },
+	{ value: 'EXAVITQu4vr4xnSDxMaL', label: 'Sarah · 自然亲切女声', group: 'ElevenLabs 预置音色' },
+	{ value: 'Xb7hH8MSUJpSbSDYk0k2', label: 'Alice · 清晰播报女声', group: 'ElevenLabs 预置音色' },
+	{ value: 'FGY2WhTYpPnrIDTdsKH5', label: 'Laura · 灵动活泼女声', group: 'ElevenLabs 预置音色' },
+	{ value: 'pNInz6obpgDQGcFmaJgB', label: 'Adam · 沉稳播音男声', group: 'ElevenLabs 预置音色' },
+	{ value: 'nPczCjzI2devNBz1zQrb', label: 'Brian · 深沉叙事男声', group: 'ElevenLabs 预置音色' },
+	{ value: 'cjVigY5qzO86Huf0OWal', label: 'Eric · 友好自然男声', group: 'ElevenLabs 预置音色' },
+	{ value: 'JBFqnCBsd6RMkjVDRZzb', label: 'George · 温暖磁性男声', group: 'ElevenLabs 预置音色' },
+];
+const RADIO_TTS_PROVIDER_SPECS = {
+	edge: {
+		shortLabel: 'Edge TTS',
+		defaultName: 'Edge 免费语音',
+		defaultModel: '',
+		requiresKey: false,
+		visible: { baseUrl: false, model: false, region: false, style: false, key: false },
+		fullWidth: { voice: true },
+		fieldOrder: ['name', 'provider', 'voice'],
+		placeholders: { voice: 'zh-CN-XiaoxiaoNeural 等，或自定义 ID' },
+		probeLabel: '刷新在线音色列表',
+		probeHint: '点击刷新在线音色列表',
+	},
+	elevenlabs: {
+		shortLabel: 'ElevenLabs',
+		defaultName: 'ElevenLabs',
+		defaultModel: 'eleven_multilingual_v2',
+		requiresKey: true,
+		visible: { baseUrl: true, model: true, region: false, style: false, key: true },
+		fullWidth: { baseUrl: true, key: true },
+		fieldOrder: ['name', 'provider', 'baseUrl', 'key', 'model', 'voice'],
+		labels: { baseUrl: '自定义代理 / Base URL（可选）', key: 'ElevenLabs API Key (xi-api-key)' },
+		placeholders: {
+			baseUrl: '留空默认 https://api.elevenlabs.io，或填反代地址',
+			key: 'ElevenLabs API Key（sk_...）',
+			model: 'eleven_multilingual_v2',
+			voice: '21m00Tcm4TlvDq8ikWAM（Rachel）或自定义 Voice ID',
+		},
+		probeLabel: '探测模型与音色',
+		probeHint: '填好 ElevenLabs API Key 后点击探测，拉取你的音色库与模型列表',
+	},
+	azure: {
+		shortLabel: 'Azure',
+		defaultName: 'Azure Speech',
+		defaultModel: '',
+		requiresKey: true,
+		visible: { baseUrl: true, model: false, region: true, style: true, key: true },
+		fullWidth: { baseUrl: true },
+		fieldOrder: ['name', 'provider', 'region', 'key', 'baseUrl', 'voice', 'style'],
+		labels: { baseUrl: '自定义 Endpoint（可选）', key: 'Azure Subscription Key' },
+		placeholders: {
+			baseUrl: '留空使用区域默认 Endpoint，也可填自定义地址',
+			key: 'Azure 门户获取的 Subscription Key',
+			voice: 'zh-CN-XiaoxiaoNeural 等，或自定义 ID',
+		},
+		probeLabel: '探测可用音色',
+		probeHint: '填好 Azure 区域与 Key 后点击探测可用音色',
+	},
+	google: {
+		shortLabel: 'Google',
+		defaultName: 'Google Cloud TTS',
+		defaultModel: '',
+		requiresKey: true,
+		visible: { baseUrl: true, model: false, region: false, style: false, key: true },
+		fullWidth: { baseUrl: false, voice: true },
+		fieldOrder: ['name', 'provider', 'key', 'baseUrl', 'voice'],
+		labels: { baseUrl: '自定义代理 / Endpoint（可选）', key: 'Google Cloud API Key' },
+		placeholders: {
+			baseUrl: '留空直连 googleapis，或填海外反代 URL',
+			key: 'Google Cloud Text-to-Speech API Key',
+			voice: 'cmn-CN-Wavenet-A 等，或自定义 ID',
+		},
+		probeLabel: '探测可用音色',
+		probeHint: '填好 Google Cloud API Key 后点击探测可用音色',
+	},
+	dashscope: {
+		shortLabel: 'DashScope',
+		defaultName: '阿里云百炼语音',
+		defaultModel: 'qwen-audio-3.1-tts-flash',
+		requiresKey: true,
+		visible: { baseUrl: true, model: true, region: false, style: false, key: true },
+		fullWidth: { baseUrl: true, key: true },
+		fieldOrder: ['name', 'provider', 'baseUrl', 'key', 'model', 'voice'],
+		labels: { baseUrl: 'Endpoint / Base URL（可选）', key: '百炼 API Key' },
+		placeholders: {
+			baseUrl: '留空默认 dashscope.aliyuncs.com，或填完整 SpeechSynthesizer / Workspace URL',
+			key: '阿里云百炼 / 千问 API Key（sk-...）',
+			model: 'qwen-audio-3.1-tts-flash',
+			voice: 'longanhuan_v3.1 / Cherry / 自定义音色 ID',
+		},
+		probeLabel: '探测模型与音色',
+		probeHint: '可填百炼 API Key 与地址后点击探测，或直接下拉选用推荐模型与音色',
+	},
+	openai: {
+		shortLabel: 'OpenAI 兼容',
+		defaultName: 'OpenAI 兼容语音',
+		defaultModel: 'tts-1',
+		requiresKey: true,
+		visible: { baseUrl: true, model: true, region: false, style: false, key: true },
+		fullWidth: { baseUrl: true, key: true },
+		fieldOrder: ['name', 'provider', 'baseUrl', 'key', 'model', 'voice'],
+		labels: { baseUrl: 'Base URL', key: 'API Key' },
+		placeholders: {
+			baseUrl: 'https://api.siliconflow.cn/v1',
+			key: '留空复用大模型 Key',
+			model: 'tts-1',
+			voice: 'alloy / nova / 自定义音色名',
+		},
+		probeLabel: '探测模型与音色',
+		probeHint: '填好 Base URL 与 Key 后点击探测，自动获取可用模型与音色',
+	},
+	system: {
+		shortLabel: '系统语音',
+		defaultName: '系统本地语音',
+		defaultModel: '',
+		requiresKey: false,
+		visible: { baseUrl: false, model: false, region: false, style: false, key: false },
+		fullWidth: { voice: true },
+		fieldOrder: ['name', 'provider', 'voice'],
+		placeholders: { voice: '留空自动选择最佳中文系统音色' },
+		probeLabel: '探测可用音色',
+		probeHint: '',
+	},
+};
+function getRadioTtsSpec(provider) {
+	return RADIO_TTS_PROVIDER_SPECS[provider] || RADIO_TTS_PROVIDER_SPECS.edge;
+}
 const RADIO_DASHSCOPE_MODELS = [
 	{ value: 'qwen-audio-3.1-tts-flash', label: 'qwen-audio-3.1-tts-flash · 超低延迟 / 3.1 新版', group: 'DashScope 语音模型' },
 	{ value: 'qwen-audio-3.1-tts-plus', label: 'qwen-audio-3.1-tts-plus · 高表现力 / 3.1 旗舰', group: 'DashScope 语音模型' },
@@ -8934,6 +11157,7 @@ const RADIO_VOICE_PRESETS = {
 		{ value: '__custom__', label: '自定义音色 ID…' },
 	],
 	dashscope: dashscopeVoicesForModelUi('qwen-audio-3.1-tts-flash'),
+	elevenlabs: RADIO_ELEVENLABS_VOICES,
 	openai: [
 		{ value: 'alloy', label: 'alloy（通用）' },
 		{ value: 'nova', label: 'nova（自然女声）' },
@@ -8959,6 +11183,188 @@ const RADIO_LLM_MODEL_SUGGESTIONS = [
 	{ value: 'qwen-max', label: 'qwen-max · 通义千问', group: '常用模型' },
 	{ value: 'gpt-4o-mini', label: 'gpt-4o-mini · OpenAI', group: '常用模型' },
 ];
+
+const RADIO_LLM_PROVIDER_PRESETS = [
+	{ key: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+	{
+		key: 'dashscope',
+		name: '阿里云百炼',
+		baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+		model: 'qwen-plus',
+	},
+	{
+		key: 'openrouter',
+		name: 'OpenRouter',
+		baseUrl: 'https://openrouter.ai/api/v1',
+		model: 'openrouter/free',
+	},
+	{
+		key: 'siliconflow',
+		name: '硅基流动',
+		baseUrl: 'https://api.siliconflow.cn/v1',
+		model: 'Qwen/Qwen2.5-7B-Instruct',
+	},
+	{ key: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+	{
+		key: 'anthropic',
+		name: 'Anthropic',
+		baseUrl: 'https://api.anthropic.com',
+		model: 'claude-3-5-haiku-latest',
+	},
+	{
+		key: 'gemini',
+		name: 'Google Gemini',
+		baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+		model: 'gemini-2.5-flash',
+	},
+	{ key: 'ollama', name: '本地 Ollama', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b' },
+	{ key: 'custom', name: '自定义', baseUrl: '', model: '' },
+];
+
+const RADIO_TTS_PROVIDER_PRESETS = [
+	{
+		key: 'edge',
+		name: 'Edge 免费语音',
+		provider: 'edge',
+		voice: 'zh-CN-XiaoxiaoNeural',
+	},
+	{
+		key: 'elevenlabs',
+		name: 'ElevenLabs',
+		provider: 'elevenlabs',
+		model: 'eleven_multilingual_v2',
+		voice: '21m00Tcm4TlvDq8ikWAM',
+	},
+	{
+		key: 'dashscope',
+		name: '阿里云百炼',
+		provider: 'dashscope',
+		model: 'qwen-audio-3.1-tts-flash',
+		voice: 'longanhuan_v3.1',
+	},
+	{
+		key: 'azure',
+		name: 'Azure Speech',
+		provider: 'azure',
+		region: 'eastasia',
+		voice: 'zh-CN-XiaoxiaoNeural',
+		style: 'chat',
+	},
+	{
+		key: 'google',
+		name: 'Google Cloud TTS',
+		provider: 'google',
+		voice: 'cmn-CN-Wavenet-A',
+	},
+	{
+		key: 'siliconflow-tts',
+		name: '硅基流动语音',
+		provider: 'openai',
+		baseUrl: 'https://api.siliconflow.cn/v1',
+		model: 'FunAudioLLM/CosyVoice2-0.5B',
+		voice: 'FunAudioLLM/CosyVoice2-0.5B:anna',
+	},
+	{
+		key: 'openai-tts',
+		name: 'OpenAI TTS',
+		provider: 'openai',
+		baseUrl: 'https://api.openai.com/v1',
+		model: 'tts-1',
+		voice: 'nova',
+	},
+	{
+		key: 'system',
+		name: '系统本地语音',
+		provider: 'system',
+		voice: '',
+	},
+];
+
+function radioTtsEngineShortLabel(provider) {
+	return getRadioTtsSpec(provider).shortLabel || String(provider || 'Edge TTS');
+}
+
+function inferRadioTtsProviderName(provider, baseUrl = '') {
+	if (provider === 'openai') {
+		const raw = String(baseUrl || '').trim().toLowerCase();
+		if (raw.includes('siliconflow')) {
+			return '硅基流动语音';
+		}
+		if (raw.includes('openai.com')) {
+			return 'OpenAI TTS';
+		}
+		if (isLocalRadioBaseUrl(baseUrl)) {
+			return '本地 TTS 服务';
+		}
+	}
+	return getRadioTtsSpec(provider).defaultName || 'OpenAI 兼容语音';
+}
+
+function isTtsProfileConfigured(item) {
+	if (!item) {
+		return false;
+	}
+	const spec = getRadioTtsSpec(item.provider);
+	if (!spec.requiresKey) {
+		return true;
+	}
+	const hasKey = item.clearApiKey ? false : !!(item.draftApiKey || item.hasApiKey);
+	if (item.provider === 'openai' && isLocalRadioBaseUrl(item.baseUrl)) {
+		return true;
+	}
+	return hasKey;
+}
+
+function isLocalRadioBaseUrl(url) {
+	try {
+		const host = new URL(String(url || '').trim()).hostname.toLowerCase();
+		return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+	} catch {
+		return false;
+	}
+}
+
+function inferRadioLlmProviderName(baseUrl) {
+	const raw = String(baseUrl || '').trim().toLowerCase();
+	if (!raw) {
+		return '默认提供者';
+	}
+	if (raw.includes('deepseek')) {
+		return 'DeepSeek';
+	}
+	if (raw.includes('dashscope') || raw.includes('aliyuncs')) {
+		return '阿里云百炼';
+	}
+	if (raw.includes('openrouter')) {
+		return 'OpenRouter';
+	}
+	if (raw.includes('siliconflow')) {
+		return '硅基流动';
+	}
+	if (raw.includes('moonshot')) {
+		return 'Moonshot';
+	}
+	if (raw.includes('bigmodel') || raw.includes('zhipu')) {
+		return '智谱 GLM';
+	}
+	if (raw.includes('googleapis.com')) {
+		return 'Google Gemini';
+	}
+	if (raw.includes('anthropic')) {
+		return 'Anthropic';
+	}
+	if (raw.includes('openai.com')) {
+		return 'OpenAI';
+	}
+	if (isLocalRadioBaseUrl(baseUrl)) {
+		return '本地 Ollama';
+	}
+	try {
+		return new URL(baseUrl).hostname || '自定义提供者';
+	} catch {
+		return '自定义提供者';
+	}
+}
 
 const RADIO_OPENAI_VENDOR_PRESETS = {
 	qwen: {
@@ -9124,29 +11530,11 @@ function radioTtsProbeLabel(provider, busy) {
 	if (busy) {
 		return '正在探测…';
 	}
-	if (provider === 'openai' || provider === 'dashscope') {
-		return '探测模型与音色';
-	}
-	if (provider === 'azure' || provider === 'google') {
-		return '探测可用音色';
-	}
-	if (provider === 'edge') {
-		return '刷新在线音色列表';
-	}
-	return '探测可用音色';
+	return getRadioTtsSpec(provider).probeLabel || '探测可用音色';
 }
 
 function radioTtsProbeHint(provider) {
-	if (provider === 'edge') {
-		return '点击刷新在线音色列表';
-	}
-	if (provider === 'system') {
-		return '';
-	}
-	if (provider === 'dashscope') {
-		return '可填百炼 API Key 与地址后点击探测，或直接下拉选用推荐模型与音色';
-	}
-	return '填好 Base URL 与 Key 后点击探测，自动获取可用模型与音色';
+	return getRadioTtsSpec(provider).probeHint ?? '';
 }
 
 function syncRadioProbeUi() {
@@ -9162,11 +11550,8 @@ function syncRadioProbeUi() {
 		}
 		ttsBtn.disabled = !!ttsState.busy;
 		ttsBtn.classList.toggle('is-busy', !!ttsState.busy);
-		const row = ttsBtn.closest('.radio-probe-row');
-		if (row) {
-			row.hidden = ttsProvider === 'system';
-			row.classList.toggle('hidden', ttsProvider === 'system');
-		}
+		ttsBtn.hidden = ttsProvider === 'system';
+		ttsBtn.classList.toggle('hidden', ttsProvider === 'system');
 	}
 	if (ttsStatus) {
 		let text = '';
@@ -9216,6 +11601,32 @@ function syncRadioProbeUi() {
 		llmStatus.className = 'radio-probe-status' + extra;
 		llmStatus.hidden = !text;
 	}
+	const llmTestBtn = document.getElementById('radio-llm-test-btn');
+	const llmTestStatus = document.getElementById('radio-llm-test-status');
+	const testState = radioLlmTestState;
+	if (llmTestBtn) {
+		const labelEl = llmTestBtn.querySelector('.radio-probe-btn-label');
+		if (labelEl) {
+			labelEl.textContent = testState.busy ? '正在测试…' : '测试模型响应';
+		}
+		llmTestBtn.disabled = !!testState.busy;
+		llmTestBtn.classList.toggle('is-busy', !!testState.busy);
+	}
+	if (llmTestStatus) {
+		let text = '';
+		let extra = '';
+		if (testState.busy) {
+			text = `正在测试 ${testState.model || '模型'} 响应…`;
+			extra = ' is-busy';
+		} else if (testState.result) {
+			const res = testState.result;
+			text = res.summary || res.error || (res.ok ? '模型响应正常' : '测试失败');
+			extra = res.ok ? ' is-ok' : ' is-error';
+		}
+		llmTestStatus.textContent = text;
+		llmTestStatus.className = 'radio-probe-status radio-llm-test-status' + extra;
+		llmTestStatus.hidden = !text;
+	}
 }
 
 function renderQueue() {
@@ -9250,12 +11661,17 @@ function renderQueue() {
 // ---------------------------------------------------------------- AI radio UI
 
 const RADIO_KIND_LABELS = {
-	'daily-opening': '每日开播 · 天气与简报',
+	'daily-opening': '每日开播 · 天气问候',
 	'slot-greeting': '时段问候',
 	'context-intro': '歌单导听',
-	'track-intro': '曲目简介',
+	'track-intro': '曲目衔接',
+	closing: '收尾告别',
 };
 let radioBannerHideTimer = null;
+let radioPrepareShowTimer = null;
+let radioLingerTimer = null;
+let radioTranscriptExpanded = false;
+let radioLingerStatus = null;
 
 function applyRadioSettingsConfig() {
 	const cfg = settings && settings.radio;
@@ -9363,48 +11779,138 @@ function syncRadioUi() {
 		clearTimeout(radioBannerHideTimer);
 		radioBannerHideTimer = null;
 	}
-	if (!phase || phase === 'idle') {
-		banner.classList.remove('is-visible');
-		radioBannerHideTimer = setTimeout(() => {
-			banner.hidden = true;
-			radioBannerHideTimer = null;
-		}, 220);
-		return;
+	if (radioPrepareShowTimer) {
+		clearTimeout(radioPrepareShowTimer);
+		radioPrepareShowTimer = null;
 	}
+
+	if (phase === 'speaking' && status.script) {
+		radioLingerStatus = { ...status };
+		if (radioLingerTimer) {
+			clearTimeout(radioLingerTimer);
+			radioLingerTimer = null;
+		}
+	} else if (phase === 'preparing') {
+		radioLingerStatus = null;
+		if (radioLingerTimer) {
+			clearTimeout(radioLingerTimer);
+			radioLingerTimer = null;
+		}
+	}
+
+	let displayStatus = status;
+	let displayPhase = phase;
+	if (!phase || phase === 'idle') {
+		if (radioTranscriptExpanded && radioLingerStatus && radioLingerStatus.script) {
+			displayStatus = radioLingerStatus;
+			displayPhase = 'ended';
+			if (!radioLingerTimer) {
+				radioLingerTimer = setTimeout(() => {
+					radioLingerTimer = null;
+					radioLingerStatus = null;
+					radioTranscriptExpanded = false;
+					syncRadioUi();
+				}, 6500);
+			}
+		} else {
+			if (radioLingerTimer) {
+				clearTimeout(radioLingerTimer);
+				radioLingerTimer = null;
+			}
+			radioLingerStatus = null;
+			radioTranscriptExpanded = false;
+			banner.classList.remove('is-visible', 'is-expanded', 'is-speaking', 'is-preparing', 'is-fading', 'is-ended');
+			radioBannerHideTimer = setTimeout(() => {
+				banner.hidden = true;
+				radioBannerHideTimer = null;
+			}, 220);
+			return;
+		}
+	}
+
+	const hostName = displayStatus.anchorName || '林溪';
+	const stationName = displayStatus.stationName || 'Code FM 音乐电台';
 	const meta = el('radio-banner-meta');
 	if (meta) {
-		meta.textContent = [status.anchorName || '林溪', status.stationName || 'Code FM 音乐电台']
-			.filter(Boolean)
-			.join(' · ');
+		meta.textContent = hostName;
+	}
+	const station = el('radio-banner-station');
+	if (station) {
+		station.textContent = stationName;
 	}
 	const kind = el('radio-banner-kind');
 	if (kind) {
-		const kindLabel = RADIO_KIND_LABELS[status.segmentKind] || '';
+		const kindLabel = RADIO_KIND_LABELS[displayStatus.segmentKind] || '';
 		kind.textContent = kindLabel;
 		kind.hidden = !kindLabel;
 	}
 	const engine = el('radio-banner-engine');
 	if (engine) {
-		const engineLabel = status.engineLabel || '';
+		const sourceTag =
+			displayStatus.usedLlm === true ? 'AI' : displayStatus.usedLlm === false ? '模板' : '';
+		const engineParts = [sourceTag, displayStatus.engineLabel || ''].filter(Boolean);
+		const engineLabel = engineParts.join(' · ');
 		engine.textContent = engineLabel;
 		engine.hidden = !engineLabel;
 	}
+	const scriptText =
+		displayPhase === 'preparing'
+			? displayStatus.trackTitle
+				? '正在为《' + displayStatus.trackTitle + '》准备电台播报…'
+				: '正在准备电台播报…'
+			: displayStatus.script || '';
 	const script = el('radio-banner-script');
-	if (script) {
-		const scriptText =
-			phase === 'preparing'
-				? status.trackTitle
-					? '正在为《' + status.trackTitle + '》准备电台播报…'
-					: '正在准备电台播报…'
-				: status.script || '';
-		if (script.textContent !== scriptText) {
-			script.textContent = scriptText;
+	if (script && script.textContent !== scriptText) {
+		script.textContent = scriptText;
+	}
+	const sub = el('radio-banner-sub');
+	if (sub) {
+		if (displayPhase === 'preparing') {
+			sub.textContent = displayStatus.trackTitle
+				? '正在准备《' + displayStatus.trackTitle + '》播报…'
+				: '正在准备播报…';
+		} else if (displayPhase === 'fading') {
+			sub.textContent = radioTranscriptExpanded ? '渐入音乐中 · 点击收起' : '渐入音乐中…';
+		} else if (displayPhase === 'ended') {
+			sub.textContent = '本段播报已结束 · 点击收起';
+		} else {
+			sub.textContent = radioTranscriptExpanded ? '正在播报 · 点击收起台词' : '正在播报 · 点击展开台词';
 		}
+	}
+
+	const transcript = el('radio-transcript');
+	const canExpand = Boolean(scriptText);
+	const expanded = canExpand && radioTranscriptExpanded;
+	if (transcript) {
+		transcript.hidden = !expanded;
+	}
+	const bar = el('radio-banner-bar');
+	if (bar) {
+		bar.setAttribute('aria-expanded', expanded ? 'true' : 'false');
 	}
 	const skip = el('radio-skip');
 	if (skip) {
-		skip.hidden = !(status.canSkip !== false && (phase === 'speaking' || phase === 'preparing'));
+		skip.hidden = !(displayStatus.canSkip !== false && (displayPhase === 'speaking' || displayPhase === 'preparing'));
 	}
+
+	banner.classList.toggle('is-expanded', expanded);
+	banner.classList.toggle('is-speaking', displayPhase === 'speaking');
+	banner.classList.toggle('is-preparing', displayPhase === 'preparing');
+	banner.classList.toggle('is-fading', displayPhase === 'fading');
+	banner.classList.toggle('is-ended', displayPhase === 'ended');
+
+	if (displayPhase === 'preparing' && banner.hidden) {
+		radioPrepareShowTimer = setTimeout(() => {
+			radioPrepareShowTimer = null;
+			if (radioState && radioState.phase === 'preparing') {
+				banner.hidden = false;
+				void banner.offsetWidth;
+				banner.classList.add('is-visible');
+			}
+		}, 350);
+		return;
+	}
+
 	banner.hidden = false;
 	void banner.offsetWidth;
 	banner.classList.add('is-visible');

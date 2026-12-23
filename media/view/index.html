@@ -122,6 +122,12 @@
 				<circle cx="15.5" cy="11.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/>
 				<path d="M8.5 13.3h7M6.5 18l1-2.5h9l1 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
 			</symbol>
+			<symbol id="ic-crystal" viewBox="0 0 24 24">
+				<rect x="3.5" y="4.5" width="17" height="15" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
+				<path d="M7.5 4.5v15" stroke="currentColor" stroke-width="1.5"/>
+				<circle cx="14" cy="12" r="4.6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+				<circle cx="14" cy="12" r="1.4" fill="none" stroke="currentColor" stroke-width="1.4"/>
+			</symbol>
 			<symbol id="ic-info" viewBox="0 0 24 24">
 				<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/>
 				<path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -263,6 +269,10 @@
 							<button type="button" class="seg-btn" data-view="tape" title="QQ 音乐风格磁带 Cover Flow">
 								<svg viewBox="0 0 24 24"><use href="#ic-tape"/></svg>
 								<span>磁带</span>
+							</button>
+							<button type="button" class="seg-btn" data-view="crystal" title="透明水晶 CD 盒 3D 流">
+								<svg viewBox="0 0 24 24"><use href="#ic-crystal"/></svg>
+								<span>透明 CD</span>
 							</button>
 						</div>
 						<button id="play-all" class="am-play" type="button">
@@ -487,14 +497,32 @@
 			</footer>
 		</div>
 		<div id="radio-banner" class="radio-banner" hidden role="status" aria-live="polite">
-			<div class="radio-banner-head">
-				<span class="radio-onair-pill"><span class="radio-onair-dot"></span>ON AIR</span>
-				<span id="radio-banner-meta" class="radio-banner-meta"></span>
-				<span id="radio-banner-kind" class="radio-banner-kind"></span>
-				<span id="radio-banner-engine" class="radio-banner-engine"></span>
-				<button id="radio-skip" class="radio-skip-btn" type="button" title="跳过当前旁白">跳过旁白</button>
+			<div id="radio-transcript" class="radio-transcript" hidden>
+				<div class="radio-transcript-meta">
+					<span class="radio-onair-pill"><span class="radio-onair-dot"></span>ON AIR</span>
+					<span id="radio-banner-station" class="radio-banner-station"></span>
+					<span id="radio-banner-engine" class="radio-banner-engine"></span>
+				</div>
+				<div id="radio-banner-script" class="radio-banner-script"></div>
 			</div>
-			<div id="radio-banner-script" class="radio-banner-script"></div>
+			<div id="radio-banner-bar" class="radio-banner-bar" role="button" tabindex="0" aria-expanded="false" title="点击展开或收起旁白台词">
+				<span class="radio-dj-orb" aria-hidden="true">
+					<span class="radio-eq-bars">
+						<i></i><i></i><i></i><i></i>
+					</span>
+				</span>
+				<span class="radio-pill-info">
+					<span class="radio-pill-title-row">
+						<span id="radio-banner-meta" class="radio-banner-meta"></span>
+						<span id="radio-banner-kind" class="radio-banner-kind"></span>
+					</span>
+					<span id="radio-banner-sub" class="radio-banner-sub"></span>
+				</span>
+				<span class="radio-expand-chevron" aria-hidden="true">
+					<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+				</span>
+				<button id="radio-skip" class="radio-skip-btn" type="button" title="跳过当前旁白">跳过</button>
+			</div>
 		</div>
 		<div id="am-toast" class="am-toast" hidden role="status" aria-live="polite"></div>
 	</div>

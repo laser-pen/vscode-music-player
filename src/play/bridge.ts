@@ -277,6 +277,50 @@ export class CdpBridge {
 		}
 	}
 
+	async close(): Promise<void> {
+		this.attached = false;
+		if (this.useDirectNative) {
+			this.nativeCloseSocket();
+			const profileDir = this.nativeProfileDir();
+			const wasRegistered = this.nativeRegistered;
+			this.nativeRegistered = false;
+			const lastClient = wasRegistered ? this.nativeUnregisterClient(profileDir) : true;
+			if (lastClient) {
+				try {
+					const res = await fetch(`http://127.0.0.1:${this.options.port}/json/version`);
+					if (res.ok) {
+						const ver = (await res.json()) as { webSocketDebuggerUrl?: string };
+						if (ver.webSocketDebuggerUrl) {
+							await new Promise<void>((resolve) => {
+								const sock = createCdpWebSocket(ver.webSocketDebuggerUrl!);
+								const t = setTimeout(() => {
+									sock.close();
+									resolve();
+								}, 1500);
+								sock.addEventListener('open', () => {
+									sock.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+									setTimeout(() => {
+										clearTimeout(t);
+										sock.close();
+										resolve();
+									}, 150);
+								});
+								sock.addEventListener('error', () => {
+									clearTimeout(t);
+									resolve();
+								});
+							});
+						}
+					}
+				} catch {
+					// ignore
+				}
+			}
+			return;
+		}
+		this.dispose();
+	}
+
 	dispose(): void {
 		const graceSeconds = this.options.graceSeconds ?? 300;
 		if (this.useDirectNative) {

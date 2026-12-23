@@ -81,9 +81,11 @@ interface RecGroup {
 	type?: string;
 	attributes?: {
 		title?: string | { stringForDisplay?: string; string?: string };
+		isGroupRecommendation?: boolean;
 	};
 	relationships?: {
 		contents?: { data?: Resource[] };
+		recommendations?: { data?: RecGroup[] };
 	};
 }
 
@@ -91,6 +93,9 @@ interface RecommendationsResponse {
 	data?: RecGroup[];
 	included?: Resource[];
 }
+
+const MAX_PERSONALIZED_SECTIONS = 12;
+const MAX_PERSONALIZED_ITEMS = 20;
 
 function withLanguage(path: string, language: string | undefined): string {
 	if (!language || language === 'storefront' || /[?&]l=/.test(path)) {
@@ -153,9 +158,15 @@ function mapCatalogSong(r: Resource): Track | undefined {
 	if (!r.id || !attrs?.name) {
 		return undefined;
 	}
+	const isLibrarySong = r.type === 'library-songs' || String(r.id).startsWith('i.');
+	const catalogId = isLibrarySong
+		? attrs.playParams?.catalogId
+			? String(attrs.playParams.catalogId)
+			: undefined
+		: String(r.id);
 	return {
-		id: `cat:${String(r.id)}`,
-		catalogId: String(r.id),
+		id: isLibrarySong ? String(r.id) : `cat:${String(r.id)}`,
+		catalogId,
 		title: attrs.name,
 		artist: attrs.artistName ?? '',
 		album: attrs.albumName ?? '',
@@ -489,21 +500,32 @@ export class AppleMusicCatalogClient {
 	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
 		const lang = this.language();
 		const encodedId = encodeURIComponent(catalogId);
-		const basePath =
-			kind === 'album'
+		const isLibraryId =
+			(kind === 'album' && catalogId.startsWith('l.')) ||
+			(kind === 'playlist' && catalogId.startsWith('p.'));
+		const basePath = isLibraryId
+			? kind === 'album'
+				? `/v1/me/library/albums/${encodedId}/tracks?limit=100`
+				: `/v1/me/library/playlists/${encodedId}/tracks?limit=100`
+			: kind === 'album'
 				? `/v1/catalog/${this.storefront}/albums/${encodedId}/tracks?limit=100`
 				: `/v1/catalog/${this.storefront}/playlists/${encodedId}/tracks?limit=100`;
 		const tracks = await this.withOptionalUser(async (dev, user) => {
+			if (isLibraryId && !user) {
+				return [];
+			}
 			const out: Track[] = [];
 			let next: string | undefined = withLanguage(basePath, lang);
 			for (let pageIndex = 0; pageIndex < 2 && next; pageIndex += 1) {
-				const page: PagedResources | undefined = await apiRequest<PagedResources>({
-					path: pathOf(next),
-					developer: dev,
-					user,
-					method: 'GET',
-					host: 'api',
-				});
+				const reqPath = pathOf(next);
+				const page: PagedResources | undefined = user
+					? await this.requestApiThenAmp<PagedResources>(reqPath, dev, user)
+					: await apiRequest<PagedResources>({
+							path: reqPath,
+							developer: dev,
+							method: 'GET',
+							host: 'api',
+						});
 				for (const row of page?.data ?? []) {
 					const track = mapCatalogSong(row);
 					if (track) {
@@ -621,13 +643,18 @@ export class AppleMusicCatalogClient {
 
 		const personalized = recSections.length > 0 || !!recentSection;
 		const ordered: RecommendationSection[] = [];
-		if (personalized) {
+		if (recSections.length > 0) {
 			ordered.push(...recSections);
 			if (recentSection) {
 				ordered.push(recentSection);
 			}
-		} else if (libraryHint?.artists?.length) {
-			ordered.push(...(await this.loadTasteFallback(libraryHint, lang)));
+		} else {
+			if (recentSection) {
+				ordered.push(recentSection);
+			}
+			if (libraryHint?.artists?.length) {
+				ordered.push(...(await this.loadTasteFallback(libraryHint, lang)));
+			}
 		}
 		ordered.push(...chartSections);
 
@@ -662,6 +689,18 @@ export class AppleMusicCatalogClient {
 			this.fetchPersonalizedShelves(lang),
 			this.fetchRecentPlayed(lang),
 		]);
+		if (recs.status === 'rejected') {
+			diagnostics.warn(
+				'catalog',
+				`personalized recommendation shelves failed: ${recs.reason instanceof Error ? recs.reason.message : String(recs.reason)}`,
+			);
+		}
+		if (recent.status === 'rejected') {
+			diagnostics.warn(
+				'catalog',
+				`recent played tracks failed: ${recent.reason instanceof Error ? recent.reason.message : String(recent.reason)}`,
+			);
+		}
 		return {
 			sections: recs.status === 'fulfilled' ? recs.value : [],
 			recent: recent.status === 'fulfilled' ? recent.value : undefined,
@@ -669,7 +708,7 @@ export class AppleMusicCatalogClient {
 	}
 
 	private async fetchPersonalizedShelves(lang: string): Promise<RecommendationSection[]> {
-		const path = withLanguage('/v1/me/recommendations?limit=12', lang);
+		const path = withLanguage('/v1/me/recommendations?limit=25', lang);
 		const body = await this.withOptionalUser(async (dev, user) => {
 			if (!user) {
 				return undefined;
@@ -680,14 +719,41 @@ export class AppleMusicCatalogClient {
 			return [];
 		}
 		const included = new Map<string, Resource>();
+		const includedGroups = new Map<string, RecGroup>();
 		for (const item of body.included ?? []) {
 			if (item.type && item.id) {
 				included.set(`${item.type}:${item.id}`, item);
+				includedGroups.set(`${item.type}:${item.id}`, item as unknown as RecGroup);
+			}
+		}
+		const expandedGroups: RecGroup[] = [];
+		for (const top of body.data ?? []) {
+			const direct = top.relationships?.contents?.data ?? [];
+			const nested = top.relationships?.recommendations?.data ?? [];
+			if (Array.isArray(direct) && direct.length > 0) {
+				expandedGroups.push(top);
+			}
+			if (Array.isArray(nested) && nested.length > 0) {
+				for (const sub of nested) {
+					const resolvedSub =
+						!sub.relationships?.contents?.data?.length && sub.type && sub.id
+							? includedGroups.get(`${sub.type}:${sub.id}`) ?? sub
+							: sub;
+					if (resolvedSub.relationships?.contents?.data?.length) {
+						expandedGroups.push({
+							...resolvedSub,
+							attributes: {
+								...resolvedSub.attributes,
+								title: resolvedSub.attributes?.title ?? top.attributes?.title,
+							},
+						});
+					}
+				}
 			}
 		}
 		const sections: RecommendationSection[] = [];
-		for (let i = 0; i < (body.data ?? []).length && sections.length < 4; i += 1) {
-			const group = body.data![i];
+		for (let i = 0; i < expandedGroups.length && sections.length < MAX_PERSONALIZED_SECTIONS; i += 1) {
+			const group = expandedGroups[i];
 			const rawContents = group.relationships?.contents?.data ?? [];
 			if (!Array.isArray(rawContents) || !rawContents.length) {
 				continue;
@@ -749,7 +815,7 @@ export class AppleMusicCatalogClient {
 				id: `rec-${group.id ?? i}`,
 				title,
 				layout: 'shelf',
-				items: items.slice(0, 12),
+				items: items.slice(0, MAX_PERSONALIZED_ITEMS),
 			});
 		}
 		return sections;

@@ -1,8 +1,38 @@
 export type RadioTransitionStyle = 'serial' | 'ducking';
 export type RadioTimeSlot = 'morning' | 'afternoon' | 'evening';
 export type RadioPhase = 'idle' | 'preparing' | 'speaking' | 'fading';
-export type RadioSegmentKind = 'daily-opening' | 'slot-greeting' | 'context-intro' | 'track-intro';
-export type RadioTtsProvider = 'edge' | 'azure' | 'google' | 'dashscope' | 'openai' | 'system';
+export type RadioSegmentKind = 'daily-opening' | 'slot-greeting' | 'context-intro' | 'track-intro' | 'closing';
+export type RadioTtsProvider =
+	| 'edge'
+	| 'azure'
+	| 'google'
+	| 'dashscope'
+	| 'elevenlabs'
+	| 'openai'
+	| 'system';
+
+export type RadioLlmProtocol = 'openai-compatible' | 'anthropic';
+
+export interface RadioLlmProvider {
+	id: string;
+	name: string;
+	baseUrl: string;
+	apiKey: string;
+	model: string;
+	protocol?: RadioLlmProtocol;
+}
+
+export interface RadioTtsProviderProfile {
+	id: string;
+	name: string;
+	provider: RadioTtsProvider;
+	baseUrl: string;
+	apiKey: string;
+	region: string;
+	model: string;
+	voice: string;
+	style: string;
+}
 
 export interface RadioConfig {
 	enabled: boolean;
@@ -15,6 +45,8 @@ export interface RadioConfig {
 	llmBaseUrl: string;
 	llmApiKey: string;
 	llmModel: string;
+	llmProviders?: RadioLlmProvider[];
+	activeLlmProviderId?: string;
 	ttsProvider?: RadioTtsProvider;
 	ttsRegion?: string;
 	ttsStyle?: string;
@@ -22,6 +54,8 @@ export interface RadioConfig {
 	ttsApiKey: string;
 	ttsModel: string;
 	ttsVoice: string;
+	ttsProviders?: RadioTtsProviderProfile[];
+	activeTtsProviderId?: string;
 	ttsSpeed: number;
 	voiceVolume: number;
 }
@@ -70,6 +104,7 @@ export interface RadioStatus {
 	anchorName?: string;
 	stationName?: string;
 	engineLabel?: string;
+	usedLlm?: boolean;
 	canSkip?: boolean;
 }
 
@@ -79,11 +114,13 @@ export const DEFAULT_RADIO_CONFIG: RadioConfig = {
 	stationName: 'Code FM 音乐电台',
 	hostName: '林溪',
 	city: '',
-	includeNews: true,
-	newsFeeds: ['https://36kr.com/feed', 'https://sspai.com/feed', 'https://www.ithome.com/rss/'],
+	includeNews: false,
+	newsFeeds: [],
 	llmBaseUrl: '',
 	llmApiKey: '',
 	llmModel: 'deepseek-chat',
+	llmProviders: [],
+	activeLlmProviderId: '',
 	ttsProvider: 'edge',
 	ttsRegion: 'eastasia',
 	ttsStyle: '',
@@ -91,6 +128,8 @@ export const DEFAULT_RADIO_CONFIG: RadioConfig = {
 	ttsApiKey: '',
 	ttsModel: 'tts-1',
 	ttsVoice: '',
+	ttsProviders: [],
+	activeTtsProviderId: '',
 	ttsSpeed: 1.0,
 	voiceVolume: 1.0,
 };

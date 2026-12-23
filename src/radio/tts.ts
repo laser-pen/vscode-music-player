@@ -5,14 +5,22 @@ import { diagnostics } from '../diagnostics';
 import { isWsl } from '../shared-paths';
 import { powershellPath, toWindowsPath } from '../play/bridge';
 import type { RadioConfig, RadioTtsProvider } from './types';
-import { normalizeWavBuffer, normalizeWavFile } from './audio-gain';
+import { normalizeWavFile } from './audio-gain';
+import type { EdgeWsTransport } from './tts-edge';
 import {
-	escapeXml,
-	formatProsodyRate,
-	formatProsodyVolume,
-	synthesizeEdgeSpeech,
-	type EdgeWsTransport,
-} from './tts-edge';
+	getTtsProviderAdapter,
+	normalizeDashScopeSpeechUrls,
+	resolveDashScopeVoice,
+	resolveVoiceForProvider,
+	shortVoiceLabel,
+} from './tts-providers';
+
+export {
+	normalizeDashScopeSpeechUrls,
+	resolveDashScopeVoice,
+	resolveVoiceForProvider,
+	shortVoiceLabel,
+};
 
 export interface SynthesizedClip {
 	path?: string;
@@ -29,97 +37,6 @@ export function voiceGainFromConfig(config: RadioConfig): number {
 }
 
 const CLOUD_TTS_TIMEOUT_MS = 20_000;
-const MICROSOFT_NEURAL_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}(?:-[a-z]+)?-.+Neural$/i;
-const GOOGLE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-.+/;
-
-const SHORT_VOICE_LABELS: Record<string, string> = {
-	'zh-CN-XiaoxiaoNeural': '晓晓',
-	'zh-CN-YunxiNeural': '云希',
-	'zh-CN-YunyangNeural': '云扬',
-	'zh-CN-XiaoyiNeural': '晓伊',
-	'zh-CN-YunjianNeural': '云健',
-	'zh-CN-liaoning-XiaobeiNeural': '晓北',
-	'zh-TW-HsiaoChenNeural': '曉臻',
-	'zh-HK-HiuGaaiNeural': '曉佳',
-};
-
-export function resolveVoiceForProvider(provider: RadioTtsProvider, rawVoice: string | undefined): string {
-	const voice = rawVoice?.trim() ?? '';
-	if (provider === 'edge' || provider === 'azure') {
-		if (
-			voice &&
-			(MICROSOFT_NEURAL_VOICE_RE.test(voice) || voice.includes('Microsoft Server Speech'))
-		) {
-			return voice;
-		}
-		return 'zh-CN-XiaoxiaoNeural';
-	}
-	if (provider === 'google') {
-		if (voice && GOOGLE_VOICE_RE.test(voice) && !/Neural$/i.test(voice)) {
-			return voice;
-		}
-		return 'cmn-CN-Wavenet-A';
-	}
-	if (provider === 'dashscope') {
-		return resolveDashScopeVoice(undefined, rawVoice);
-	}
-	if (provider === 'openai') {
-		return voice || 'alloy';
-	}
-	return voice;
-}
-
-export function resolveDashScopeVoice(model: string | undefined, rawVoice: string | undefined): string {
-	const voice = rawVoice?.trim() ?? '';
-	if (
-		voice &&
-		!MICROSOFT_NEURAL_VOICE_RE.test(voice) &&
-		!GOOGLE_VOICE_RE.test(voice) &&
-		!voice.includes('Microsoft Server Speech')
-	) {
-		return voice;
-	}
-	const modelName = model || '';
-	if (/qwen-audio-3\.1/i.test(modelName)) {
-		return 'longanhuan_v3.1';
-	}
-	if (/cosyvoice/i.test(modelName)) {
-		return 'longmiao';
-	}
-	if (/qwen3-tts|qwen-tts/i.test(modelName)) {
-		return 'Cherry';
-	}
-	return 'longanhuan_v3.1';
-}
-
-export function normalizeDashScopeSpeechUrls(baseUrl: string, model: string): string[] {
-	const trimmed = baseUrl.trim().replace(/\/+$/, '');
-	if (/\/api\/v1\/services\//i.test(trimmed)) {
-		return [trimmed];
-	}
-	let root = trimmed;
-	if (!root) {
-		root = 'https://dashscope.aliyuncs.com';
-	} else {
-		const trailingSuffixRe = /\/(?:compatible-mode\/v1|compatible-mode|api\/v1|v1|audio\/speech|models)$/i;
-		while (trailingSuffixRe.test(root)) {
-			root = root.replace(trailingSuffixRe, '');
-		}
-		if (!root) {
-			root = 'https://dashscope.aliyuncs.com';
-		}
-	}
-	const speechSynthesizerUrl = `${root}/api/v1/services/audio/tts/SpeechSynthesizer`;
-	const multimodalUrl = `${root}/api/v1/services/aigc/multimodal-generation/generation`;
-	if (/qwen-audio-3\.1|cosyvoice/i.test(model || '')) {
-		return [speechSynthesizerUrl, multimodalUrl];
-	}
-	return [multimodalUrl, speechSynthesizerUrl];
-}
-
-export function shortVoiceLabel(voice: string): string {
-	return SHORT_VOICE_LABELS[voice] ?? voice;
-}
 
 function clamp(value: number, min: number, max: number): number {
 	if (!Number.isFinite(value)) {
@@ -480,37 +397,29 @@ export class RadioVoiceEngine {
 		}
 
 		const provider: RadioTtsProvider = config.ttsProvider || 'edge';
-		const providerUsable =
-			provider !== 'system' &&
-			(provider !== 'openai' || Boolean(config.ttsBaseUrl?.trim()));
+		const adapter = getTtsProviderAdapter(provider);
 		let cloudFallbackReason: string | undefined;
-		if (providerUsable) {
+		if (adapter.synthesize && adapter.isUsable(config)) {
 			try {
-				switch (provider) {
-					case 'edge':
-						return await this.synthesizeEdge(text, config, signal);
-					case 'azure':
-						return await this.synthesizeAzure(text, config, signal);
-					case 'google':
-						return await this.synthesizeGoogle(text, config, signal);
-					case 'dashscope':
-						return await this.synthesizeDashScope(text, config, signal);
-					case 'openai':
-						return await this.synthesizeOpenAi(text, config, signal);
-				}
+				return await adapter.synthesize({
+					text,
+					config,
+					signal,
+					voiceGain: voiceGainFromConfig(config),
+					edgeTransport: this.opts.edgeTransport,
+					postTts: (url, body, headers, sig, timeoutMs) =>
+						this.postTts(url, body, headers, sig, timeoutMs),
+					saveTempAudio: (buffer, extension, txt, engineLabel, sig) =>
+						this.saveTempAudio(buffer, extension, txt, engineLabel, sig),
+					fetchBinary: (url, sig, timeoutMs) => this.fetchBinary(url, sig, timeoutMs),
+				});
 			} catch (error) {
 				if (signal?.aborted || isAbortError(error)) {
 					throw createAbortError();
 				}
-				const label =
-					provider === 'openai'
-						? 'OpenAI-compatible'
-						: provider === 'dashscope'
-							? 'DashScope'
-							: provider.charAt(0).toUpperCase() + provider.slice(1);
-				diagnostics.warn(
+				diagnostics.error(
 					'radio-tts',
-					`${label} TTS failed, falling back to system voice: ${errorMessage(error)}`,
+					`${adapter.displayName} TTS failed, falling back to system voice: ${errorMessage(error)}`,
 				);
 				cloudFallbackReason = errorMessage(error);
 			}
@@ -610,6 +519,46 @@ export class RadioVoiceEngine {
 		}
 	}
 
+	private async fetchBinary(
+		url: string,
+		signal: AbortSignal | undefined,
+		timeoutMs = CLOUD_TTS_TIMEOUT_MS,
+	): Promise<{ status: number; ok: boolean; buffer: Buffer; contentType: string }> {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		const onOuter = () => controller.abort();
+		if (signal) {
+			if (signal.aborted) {
+				controller.abort();
+			} else {
+				signal.addEventListener('abort', onOuter, { once: true });
+			}
+		}
+		const combined = controller.signal;
+		try {
+			const response = await raceAbort(fetch(url, { method: 'GET', signal: combined }), combined);
+			const status = typeof response?.status === 'number' ? response.status : 0;
+			const ok = Boolean(response) && response.ok !== false && status >= 200 && status < 300;
+			let buffer: Buffer;
+			const candidate = response as unknown as {
+				arrayBuffer?: () => Promise<ArrayBuffer>;
+				text?: () => Promise<string>;
+			};
+			if (typeof candidate?.arrayBuffer === 'function') {
+				buffer = Buffer.from(await raceAbort(candidate.arrayBuffer(), combined));
+			} else if (typeof candidate?.text === 'function') {
+				buffer = Buffer.from(await raceAbort(candidate.text(), combined));
+			} else {
+				buffer = Buffer.alloc(0);
+			}
+			const contentType = (response?.headers?.get?.('content-type') || '').toLowerCase();
+			return { status, ok, buffer, contentType };
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', onOuter);
+		}
+	}
+
 	private async saveTempAudio(
 		buffer: Buffer,
 		extension: string,
@@ -628,391 +577,6 @@ export class RadioVoiceEngine {
 			throw createAbortError();
 		}
 		return { path: filePath, text, engineLabel, temporary: true };
-	}
-
-	private async synthesizeEdge(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {
-		const voice = resolveVoiceForProvider('edge', config.ttsVoice);
-		const speed = clamp(Number(config.ttsSpeed ?? 1.0), 0.5, 2.0);
-		const buffer = await synthesizeEdgeSpeech({
-			text,
-			voice,
-			speed,
-			volume: voiceGainFromConfig(config),
-			signal,
-			transport: this.opts.edgeTransport,
-		});
-		if (signal?.aborted) {
-			throw createAbortError();
-		}
-		if (buffer.length === 0) {
-			throw new Error('empty Edge TTS audio response');
-		}
-		return this.saveTempAudio(buffer, 'mp3', text, `Edge ${shortVoiceLabel(voice)}`, signal);
-	}
-
-	private async synthesizeAzure(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {
-		const apiKey = config.ttsApiKey?.trim() || '';
-		if (!apiKey) {
-			throw new Error('Azure TTS requires music.radio.ttsApiKey');
-		}
-		const region = config.ttsRegion?.trim() || 'eastasia';
-		let endpoint = config.ttsBaseUrl?.trim() || '';
-		if (endpoint) {
-			const trimmed = endpoint.replace(/\/+$/, '');
-			endpoint = /\/v1$/i.test(trimmed) || /cognitiveservices\/v1$/i.test(trimmed)
-				? trimmed
-				: `${trimmed}/cognitiveservices/v1`;
-		} else {
-			endpoint = `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
-		}
-		const voice = resolveVoiceForProvider('azure', config.ttsVoice);
-		const langMatch = /^([a-z]{2,3}-[A-Z]{2})/.exec(voice);
-		const lang = langMatch ? langMatch[1] : 'zh-CN';
-		const rate = formatProsodyRate(Number(config.ttsSpeed ?? 1.0));
-		const volAttr = formatProsodyVolume(voiceGainFromConfig(config));
-		const style = config.ttsStyle?.trim() || '';
-		const buildSsml = (withStyle: boolean): string => {
-			const prosody = `<prosody rate="${escapeXml(rate)}" volume="${escapeXml(volAttr)}">${escapeXml(text)}</prosody>`;
-			const styled =
-				withStyle && style
-					? `<mstts:express-as style="${escapeXml(style)}">${prosody}</mstts:express-as>`
-					: prosody;
-			return (
-				'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" ' +
-				'xmlns:mstts="https://www.w3.org/2001/mstts" ' +
-				`xml:lang="${escapeXml(lang)}">` +
-				`<voice name="${escapeXml(voice)}">${styled}</voice></speak>`
-			);
-		};
-		const headers: Record<string, string> = {
-			'Ocp-Apim-Subscription-Key': apiKey,
-			'Content-Type': 'application/ssml+xml',
-			'X-Microsoft-OutputFormat': 'audio-24khz-96kbitrate-mono-mp3',
-			'User-Agent': 'vscode-music-player-radio',
-		};
-		let result = await this.postTts(endpoint, buildSsml(Boolean(style)), headers, signal);
-		if (result.status === 400 && style) {
-			result = await this.postTts(endpoint, buildSsml(false), headers, signal);
-		}
-		if (!result.ok) {
-			const detail = result.text ? `: ${result.text.slice(0, 200)}` : '';
-			throw new Error(`Azure TTS HTTP ${result.status}${detail}`);
-		}
-		if (result.buffer.length === 0) {
-			throw new Error('empty Azure TTS audio response');
-		}
-		return this.saveTempAudio(result.buffer, 'mp3', text, `Azure ${shortVoiceLabel(voice)}`, signal);
-	}
-
-	private async synthesizeGoogle(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {
-		const apiKey = config.ttsApiKey?.trim() || '';
-		if (!apiKey) {
-			throw new Error('Google Cloud TTS requires music.radio.ttsApiKey');
-		}
-		const voice = resolveVoiceForProvider('google', config.ttsVoice);
-		const langMatch = /^([a-z]{2,3}-[A-Z]{2})/.exec(voice);
-		const languageCode = langMatch ? langMatch[1] : 'cmn-CN';
-		let endpoint = config.ttsBaseUrl?.trim() || '';
-		if (endpoint) {
-			if (!endpoint.includes(':synthesize')) {
-				endpoint = `${endpoint.replace(/\/+$/, '')}/v1/text:synthesize`;
-			}
-		} else {
-			endpoint = 'https://texttospeech.googleapis.com/v1/text:synthesize';
-		}
-		let url = endpoint;
-		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-		if (apiKey.startsWith('ya29.')) {
-			headers.Authorization = `Bearer ${apiKey}`;
-		} else {
-			url += `${url.includes('?') ? '&' : '?'}key=${encodeURIComponent(apiKey)}`;
-		}
-		const speed = clamp(Number(config.ttsSpeed ?? 1.0), 0.25, 2.0);
-		const volumeGainDb = clamp(5 + (voiceGainFromConfig(config) - 1) * 8, -12, 10);
-		const buildBody = (withRate: boolean): string =>
-			JSON.stringify({
-				input: { text },
-				voice: { languageCode, name: voice },
-				audioConfig: {
-					audioEncoding: 'MP3',
-					...(withRate ? { speakingRate: speed, volumeGainDb } : {}),
-				},
-			});
-		let result = await this.postTts(url, buildBody(true), headers, signal);
-		if (result.status === 400 && (speed !== 1 || volumeGainDb !== 0)) {
-			result = await this.postTts(url, buildBody(false), headers, signal);
-		}
-		if (!result.ok) {
-			const detail = result.text ? `: ${result.text.slice(0, 200)}` : '';
-			throw new Error(`Google TTS HTTP ${result.status}${detail}`);
-		}
-		let parsed: { audioContent?: string };
-		try {
-			parsed = JSON.parse(result.text) as { audioContent?: string };
-		} catch {
-			throw new Error('Google TTS returned invalid JSON');
-		}
-		const audio = Buffer.from(parsed.audioContent || '', 'base64');
-		if (audio.length === 0) {
-			throw new Error('empty Google TTS audio response');
-		}
-		return this.saveTempAudio(audio, 'mp3', text, `Google ${voice}`, signal);
-	}
-
-	private async synthesizeDashScope(
-		text: string,
-		config: RadioConfig,
-		signal?: AbortSignal,
-	): Promise<SynthesizedClip> {
-		const apiKey = config.ttsApiKey?.trim() || '';
-		if (!apiKey) {
-			throw new Error('DashScope TTS requires music.radio.ttsApiKey');
-		}
-		const model = config.ttsModel?.trim() || 'qwen-audio-3.1-tts-flash';
-		const voice = resolveDashScopeVoice(model, config.ttsVoice);
-		const urls = normalizeDashScopeSpeechUrls(config.ttsBaseUrl || '', model);
-		const headers: Record<string, string> = {
-			Authorization: `Bearer ${apiKey}`,
-			'Content-Type': 'application/json',
-			Accept: 'application/json',
-		};
-		const buildPrimaryBody = (url: string): string =>
-			/SpeechSynthesizer$/i.test(url)
-				? JSON.stringify({ model, input: { text, voice, format: 'wav', sample_rate: 24000 } })
-				: JSON.stringify({ model, input: { text, voice, language_type: 'Chinese' } });
-		const minimalBody = JSON.stringify({ model, input: { text, voice } });
-
-		let result: { status: number; ok: boolean; buffer: Buffer; text: string } | undefined;
-		for (let index = 0; index < urls.length; index += 1) {
-			const url = urls[index];
-			let current = await this.postTts(url, buildPrimaryBody(url), headers, signal);
-			if (current.status === 400) {
-				current = await this.postTts(url, minimalBody, headers, signal);
-			}
-			if (current.status === 404 && index < urls.length - 1) {
-				continue;
-			}
-			result = current;
-			break;
-		}
-		if (!result) {
-			throw new Error('DashScope TTS request failed');
-		}
-		if (!result.ok) {
-			let detail = '';
-			try {
-				const parsedErr = JSON.parse(result.text) as {
-					message?: unknown;
-					error?: unknown;
-					code?: unknown;
-				};
-				const errObj = parsedErr?.error;
-				if (typeof parsedErr?.message === 'string') {
-					detail = parsedErr.message;
-				} else if (errObj && typeof errObj === 'object') {
-					const errMessage = (errObj as Record<string, unknown>).message;
-					if (typeof errMessage === 'string') {
-						detail = errMessage;
-					}
-				} else if (typeof errObj === 'string') {
-					detail = errObj;
-				}
-				if (!detail && typeof parsedErr?.code === 'string') {
-					detail = parsedErr.code;
-				}
-			} catch {
-				detail = result.text;
-			}
-			if (!detail) {
-				detail = result.text;
-			}
-			detail = detail.replace(/\s+/g, ' ').trim().slice(0, 200);
-			throw new Error(
-				detail ? `DashScope TTS HTTP ${result.status}: ${detail}` : `DashScope TTS HTTP ${result.status}`,
-			);
-		}
-
-		let parsed: { output?: { audio?: { data?: unknown; url?: unknown } } };
-		try {
-			parsed = JSON.parse(result.text) as typeof parsed;
-		} catch {
-			throw new Error('DashScope TTS returned invalid JSON');
-		}
-		const audio = parsed.output?.audio;
-		const audioData = typeof audio?.data === 'string' ? audio.data.trim() : '';
-		const audioUrl = typeof audio?.url === 'string' ? audio.url.trim() : '';
-
-		let buffer: Buffer;
-		let ext: 'mp3' | 'wav';
-		if (audioData) {
-			buffer = Buffer.from(audioData, 'base64');
-			ext = buffer.slice(0, 4).toString('ascii') === 'RIFF' ? 'wav' : 'mp3';
-		} else if (audioUrl) {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), CLOUD_TTS_TIMEOUT_MS);
-			const onOuter = () => controller.abort();
-			if (signal) {
-				if (signal.aborted) {
-					controller.abort();
-				} else {
-					signal.addEventListener('abort', onOuter, { once: true });
-				}
-			}
-			const combined = controller.signal;
-			try {
-				const dlResponse = await raceAbort(
-					fetch(audioUrl, { method: 'GET', signal: combined }),
-					combined,
-				);
-				const dlStatus = typeof dlResponse?.status === 'number' ? dlResponse.status : 0;
-				const dlOk = Boolean(dlResponse) && dlResponse.ok !== false && dlStatus >= 200 && dlStatus < 300;
-				if (!dlResponse || !dlOk) {
-					throw new Error(`DashScope audio download failed (HTTP ${dlStatus})`);
-				}
-				const candidate = dlResponse as unknown as {
-					arrayBuffer?: () => Promise<ArrayBuffer>;
-					text?: () => Promise<string>;
-				};
-				if (typeof candidate.arrayBuffer === 'function') {
-					buffer = Buffer.from(await raceAbort(candidate.arrayBuffer(), combined));
-				} else if (typeof candidate.text === 'function') {
-					buffer = Buffer.from(await raceAbort(candidate.text(), combined));
-				} else {
-					buffer = Buffer.alloc(0);
-				}
-				if (buffer.length === 0) {
-					throw new Error('DashScope audio download returned empty audio');
-				}
-				const contentType = (dlResponse.headers?.get?.('content-type') || '').toLowerCase();
-				let pathname = '';
-				try {
-					pathname = new URL(audioUrl).pathname.toLowerCase();
-				} catch {
-					pathname = '';
-				}
-				if (contentType.includes('wav')) {
-					ext = 'wav';
-				} else if (contentType.includes('mpeg') || contentType.includes('mp3')) {
-					ext = 'mp3';
-				} else if (/\.wav$/i.test(pathname)) {
-					ext = 'wav';
-				} else if (/\.mp3$/i.test(pathname)) {
-					ext = 'mp3';
-				} else {
-					ext = buffer.slice(0, 4).toString('ascii') === 'RIFF' ? 'wav' : 'mp3';
-				}
-			} finally {
-				clearTimeout(timer);
-				signal?.removeEventListener('abort', onOuter);
-			}
-		} else {
-			throw new Error('DashScope TTS returned no audio URL or data');
-		}
-
-		const gainApplied = ext === 'wav';
-		if (gainApplied) {
-			buffer = normalizeWavBuffer(buffer, voiceGainFromConfig(config));
-		}
-		const clip = await this.saveTempAudio(buffer, ext, text, `DashScope · ${model}/${voice}`, signal);
-		return gainApplied ? { ...clip, gainApplied: true } : clip;
-	}
-
-	private async synthesizeOpenAi(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {
-		const url = normalizeSpeechUrl(config.ttsBaseUrl);
-		const apiKey = config.ttsApiKey?.trim() || config.llmApiKey?.trim() || '';
-		const model = config.ttsModel?.trim() || 'tts-1';
-		const voice = resolveVoiceForProvider('openai', config.ttsVoice);
-		const speed = clamp(Number(config.ttsSpeed ?? 1.0), 0.75, 1.4);
-
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), CLOUD_TTS_TIMEOUT_MS);
-		const onOuter = () => controller.abort();
-		if (signal) {
-			if (signal.aborted) {
-				controller.abort();
-			} else {
-				signal.addEventListener('abort', onOuter, { once: true });
-			}
-		}
-		const combined = controller.signal;
-		try {
-			const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-			if (apiKey) {
-				headers.Authorization = `Bearer ${apiKey}`;
-			}
-			const response = await raceAbort(
-				fetch(url, {
-					method: 'POST',
-					headers,
-					body: JSON.stringify({
-						model,
-						input: text,
-						voice,
-						speed,
-						response_format: 'mp3',
-					}),
-					signal: combined,
-				}),
-				combined,
-			);
-			if (!response || response.ok === false) {
-				const status = response?.status ?? 0;
-				let detail = '';
-				try {
-					const raw = await readOpenAiErrorBody(response, combined);
-					const trimmed = raw.trim();
-					if (trimmed) {
-						try {
-							const parsed = JSON.parse(trimmed) as {
-								error?: { message?: unknown } | string;
-								message?: unknown;
-							};
-							if (typeof parsed?.error === 'string') {
-								detail = parsed.error;
-							} else if (typeof parsed?.error?.message === 'string') {
-								detail = parsed.error.message;
-							} else if (typeof parsed?.message === 'string') {
-								detail = parsed.message;
-							}
-						} catch {
-							detail = trimmed;
-						}
-					}
-				} catch {
-					// ignore body read failures
-				}
-				detail = detail.replace(/\s+/g, ' ').trim().slice(0, 200);
-				throw new Error(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`);
-			}
-			let buffer: Buffer;
-			if (typeof (response as unknown as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === 'function') {
-				buffer = Buffer.from(await raceAbort(response.arrayBuffer(), combined));
-			} else {
-				buffer = Buffer.from(await raceAbort(response.text(), combined));
-			}
-			if (buffer.length === 0) {
-				throw new Error('empty TTS audio response');
-			}
-			if (signal?.aborted) {
-				throw createAbortError();
-			}
-			await this.ensureTempDir();
-			const filePath = this.nextTempFile('mp3');
-			await fs.promises.writeFile(filePath, buffer);
-			if (signal?.aborted) {
-				await this.removeFileSafe(filePath);
-				throw createAbortError();
-			}
-			return {
-				path: filePath,
-				text,
-				engineLabel: `OpenAI TTS · ${model}/${voice}`,
-				temporary: true,
-			};
-		} finally {
-			clearTimeout(timer);
-			signal?.removeEventListener('abort', onOuter);
-		}
 	}
 
 	private async synthesizeWindows(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {

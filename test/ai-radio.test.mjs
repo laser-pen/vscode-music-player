@@ -16,7 +16,20 @@ const {
 	fetchNewsBrief,
 	resetBriefingCaches,
 } = require('../out/radio/briefing.js');
-const { buildFallbackScript, generateRadioScript } = require('../out/radio/script.js');
+const {
+	buildFallbackClosing,
+	buildFallbackPlaylistPlan,
+	buildFallbackScript,
+	generatePlaylistRadioPlan,
+	generateRadioScript,
+	inferLlmProviderName,
+	inferTtsProviderName,
+	mergeLlmProvidersPatch,
+	mergeTtsProvidersPatch,
+	normalizeLlmProviders,
+	normalizeTtsProviders,
+	testLlmConnection,
+} = require('../out/radio/script.js');
 const { normalizeWavBuffer, normalizeWavFile } = require('../out/radio/audio-gain.js');
 const {
 	RadioVoiceEngine,
@@ -36,6 +49,21 @@ const {
 	synthesizeEdgeSpeech,
 } = require('../out/radio/tts-edge.js');
 const { RadioController, VOICE_PREVIEW_TEXT, detectFallbackUsed } = require('../out/radio/controller.js');
+const {
+	ELEVENLABS_MODELS,
+	ELEVENLABS_VOICES,
+	getTtsProviderAdapter,
+	isValidTtsProvider,
+	listTtsProviderAdapters,
+	normalizeElevenLabsBaseUrl,
+	registerTtsProviderAdapter,
+	resolveElevenLabsVoice,
+} = require('../out/radio/tts-providers.js');
+const {
+	getLlmProtocolAdapter,
+	registerLlmProtocolAdapter,
+	resolveLlmProtocol,
+} = require('../out/radio/llm-providers.js');
 const {
 	normalizeModelsUrl,
 	normalizeVoiceListUrls,
@@ -416,6 +444,7 @@ function createController(options = {}) {
 		generateScriptFn:
 			options.generateScriptFn ??
 			(async ({ track }) => ({ script: `脚本-${track.id}`, usedLlm: false, segmentKind: 'track-intro' })),
+		generatePlaylistPlanFn: options.generatePlaylistPlanFn,
 		fadeStepMs: options.fadeStepMs ?? 0,
 		postSpeechPauseMs: options.postSpeechPauseMs,
 	});
@@ -762,8 +791,8 @@ describe('Radio script generation', () => {
 		assert.ok(script.includes('27'));
 		assert.ok(script.includes('18'));
 		assert.ok(script.includes(params.greeting.weather.tip));
-		assert.ok(script.includes(params.greeting.news[0].title));
-		assert.ok(script.includes('36氪'));
+		assert.ok(!script.includes(params.greeting.news[0].title), 'news briefing must be omitted');
+		assert.ok(!script.includes('36氪'), 'news source must be omitted');
 		assert.ok(script.includes('清晨通勤歌单'));
 		assert.ok(script.includes('12首歌'));
 		assert.ok(script.includes('周杰伦'));
@@ -2050,37 +2079,33 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(setConfigCase, /await applyRadioConfigPatch\(message\.patch \?\? \{\}\);/);
 	});
 
-	it('media/view/main.js parses and exposes all four persisted settings tabs with grouped controls', () => {
+	it('media/view/main.js parses and exposes all six persisted settings tabs with grouped controls', () => {
 		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
 		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
 		assert.equal(check.status, 0, check.stderr || check.stdout);
 
 		const source = fs.readFileSync(mainJsPath, 'utf8');
-		assert.match(source, /const SETTINGS_TAB_VALUES = \['general', 'appearance', 'radio', 'advanced'\];/);
+		assert.match(source, /const SETTINGS_TAB_VALUES = \['general', 'appearance', 'radio', 'llm', 'tts', 'advanced'\];/);
 		assert.match(
 			source,
 			/let settingsTab = SETTINGS_TAB_VALUES\.includes\(savedState\.settingsTab\) \? savedState\.settingsTab : 'general';/,
 		);
 		assert.match(source, /let radioDirty = false;/);
 
-		const tabDefs = sliceBetween(source, 'const tabDefs = [', '];');
-		for (const id of ['general', 'appearance', 'radio', 'advanced']) {
-			assert.match(tabDefs, new RegExp(`\\{ id: '${id}', label: '[^']+' \\}`), `missing settings tab ${id}`);
+		const navGroupsBlock = sliceBetween(source, 'const navGroups = [', 'const shell =');
+		for (const id of ['general', 'appearance', 'radio', 'llm', 'tts', 'advanced']) {
+			assert.match(navGroupsBlock, new RegExp(`\\{ id: '${id}', label: '[^']+' \\}`), `missing settings tab ${id}`);
 		}
-		assert.match(source, /tabBar\.className = 'settings-tabs';/);
+		assert.match(source, /tabBar\.className = 'settings-tabs settings-sidebar';/);
 		assert.match(source, /btn\.className = 'settings-tab';/);
 		assert.match(source, /btn\.dataset\.settingsTab = def\.id;/);
 		assert.match(source, /btn\.setAttribute\('role', 'tab'\);/);
 
-		const tabClick = sliceBetween(
-			source,
-			"btn.addEventListener('click', () => {\n\t\t\tif (settingsTab === def.id) {",
-			'tabBar.appendChild(btn);',
-		);
-		const setTabAt = tabClick.indexOf('settingsTab = def.id;');
-		const resetDirtyAt = tabClick.indexOf('radioDirty = false;');
-		const saveTabAt = tabClick.indexOf('saveUiState(true);');
-		const rerenderAt = tabClick.indexOf('renderSettings();');
+		const switchTabFn = sliceBetween(source, 'const switchSettingsTab = (nextTab) => {', 'const navGroups = [');
+		const setTabAt = switchTabFn.indexOf('settingsTab = nextTab;');
+		const resetDirtyAt = switchTabFn.indexOf('radioDirty = false;');
+		const saveTabAt = switchTabFn.indexOf('saveUiState(true);');
+		const rerenderAt = switchTabFn.indexOf('renderSettings();');
 		assert.ok(setTabAt >= 0 && resetDirtyAt >= 0 && saveTabAt >= 0 && rerenderAt >= 0);
 		assert.ok(setTabAt < saveTabAt && saveTabAt < rerenderAt, 'tab state must persist before rerendering');
 		assert.ok(resetDirtyAt < saveTabAt, 'switching tabs must clear pending radio dirty state');
@@ -2096,15 +2121,23 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 			/if \(SETTINGS_TAB_VALUES\.includes\(s\.settingsTab\)\) \{\s*settingsTab = s\.settingsTab;\s*\}/,
 			'restored webview state must restore settingsTab',
 		);
-		assert.match(source, /wrapper\.className = 'settings-shell';/);
+		assert.match(source, /wrapper\.className = 'settings-page';/);
+		assert.match(source, /shell\.className = 'settings-shell';/);
 		assert.match(source, /wrapper\.dataset\.settingsTab = settingsTab;/);
 		assert.match(source, /card\.className = 'settings-card';/);
 		assert.match(source, /panel\.dataset\.settingsPanel = settingsTab;/);
 		assert.match(
 			source,
-			/if \(settingsTab === 'appearance'\) \{\s*renderAppearanceTab\(panel\);\s*\} else if \(settingsTab === 'radio'\) \{\s*renderRadioTab\(panel\);\s*\} else if \(settingsTab === 'advanced'\) \{\s*renderAdvancedTab\(panel\);\s*\} else \{\s*renderGeneralTab\(panel\);\s*\}/,
+			/if \(settingsTab === 'appearance'\) \{\s*renderAppearanceTab\(panel\);\s*\} else if \(settingsTab === 'radio'\) \{\s*renderRadioTab\(panel\);\s*\} else if \(settingsTab === 'llm'\) \{\s*renderLlmTab\(panel\);\s*\} else if \(settingsTab === 'tts'\) \{\s*renderTtsTab\(panel\);\s*\} else if \(settingsTab === 'advanced'\) \{\s*renderAdvancedTab\(panel\);\s*\} else \{\s*renderGeneralTab\(panel\);\s*\}/,
 		);
-		for (const renderer of ['renderGeneralTab', 'renderAppearanceTab', 'renderRadioTab', 'renderAdvancedTab']) {
+		for (const renderer of [
+			'renderGeneralTab',
+			'renderAppearanceTab',
+			'renderRadioTab',
+			'renderLlmTab',
+			'renderTtsTab',
+			'renderAdvancedTab',
+		]) {
 			assert.match(source, new RegExp(`const ${renderer} = \\(host\\) => \\{`), `missing ${renderer}`);
 		}
 
@@ -2114,12 +2147,12 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		assert.match(switchFactory, /btn\.setAttribute\('aria-checked', checked \? 'true' : 'false'\);/);
 		assert.match(switchFactory, /btn\.classList\.toggle\('is-on', next\);/);
 		const switchCalls = source.match(/makeSwitch\(/g) || [];
-		assert.ok(switchCalls.length >= 3, 'settings page should render switch toggles via makeSwitch');
-		for (const id of ['radio-cfg-enabled', 'radio-cfg-news', 'settings-statusbar-switch']) {
+		assert.ok(switchCalls.length >= 2, 'settings page should render switch toggles via makeSwitch');
+		for (const id of ['radio-cfg-enabled', 'settings-statusbar-switch']) {
 			assert.ok(source.includes(`'${id}'`), `missing switch #${id}`);
 		}
 
-		const stylePickerFactory = sliceBetween(source, 'const makeStylePicker =', 'const tabDefs = [');
+		const stylePickerFactory = sliceBetween(source, 'const makeStylePicker =', 'const makeRadioInput =');
 		assert.match(stylePickerFactory, /picker\.className = 'style-picker';/);
 		assert.match(stylePickerFactory, /card\.className = 'style-card';/);
 		assert.match(stylePickerFactory, /card\.dataset\.styleValue = opt\.value;/);
@@ -2145,9 +2178,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 
 		const transitionBlock = sliceBetween(source, 'const transitionSelect = makeSelect(', 'programGroup.card.appendChild(');
 		assert.match(transitionBlock, /send\(\{ type: 'setRadioConfig', patch: \{ transitionStyle: style \} \}\);/);
-
-		const newsBlock = sliceBetween(source, 'const newsSwitch = makeSwitch(', 'programGroup.card.appendChild(');
-		assert.match(newsBlock, /send\(\{ type: 'setRadioConfig', patch: \{ includeNews: next \} \}\);/);
+		assert.ok(!source.includes("makeSwitch(\n\t\t\t'radio-cfg-news'"), 'news toggle should be removed from settings UI');
 
 		const providerChange = sliceBetween(
 			source,
@@ -2155,28 +2186,25 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 			"ttsStyleSelect.addEventListener('change'",
 		);
 		assert.match(providerChange, /applyProviderUi\(ttsProviderSelect\.value, true\);/);
-		assert.match(
-			providerChange,
-			/send\(\{\s*type: 'setRadioConfig',\s*patch: \{\s*ttsProvider: ttsProviderSelect\.value,\s*ttsVoice: nextVoice,\s*ttsModel: nextModel,?\s*\},?\s*\}\);/,
-		);
+		assert.match(providerChange, /syncSelectedTtsFromInputs\(\);/);
 
 		const voiceComboBlock = sliceBetween(
 			source,
 			'const ttsVoiceCombo = makeComboInput(',
 			'const ttsBaseUrlInput =',
 		);
-		assert.match(voiceComboBlock, /makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice/);
+		assert.match(voiceComboBlock, /makeComboInput\(\s*'radio-cfg-tts-voice',\s*'留空自动'/);
 		assert.match(voiceComboBlock, /onSelect: \(opt\) => handleVoiceSelect\(opt\)/);
 		const voiceSelectBlock = sliceBetween(source, 'function handleVoiceSelect(opt) {', 'const applyFieldLayout');
-		assert.match(voiceSelectBlock, /send\(\{ type: 'setRadioConfig', patch: \{ ttsVoice: value \} \}\);/);
+		assert.match(voiceSelectBlock, /saveTtsChanges\('音色已更新'\);/);
 		assert.match(voiceSelectBlock, /applyStyleHints\(opt\.styles\);/);
 
 		const styleChange = sliceBetween(
 			source,
 			"ttsStyleSelect.addEventListener('change'",
-			'const ttsGroup = makeGroup(',
+			"ttsProbeBtn.addEventListener('click'",
 		);
-		assert.match(styleChange, /send\(\{ type: 'setRadioConfig', patch: \{ ttsStyle: ttsStyleSelect\.value \} \}\);/);
+		assert.match(styleChange, /saveTtsChanges\('情感风格已更新'\);/);
 
 		const speedBlock = sliceBetween(
 			source,
@@ -2204,64 +2232,40 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 
 		assert.match(source, /function updateDirtyBar\(\) \{\s*if \(!dirtyBar\) \{\s*return;\s*\}\s*dirtyBar\.hidden = !radioDirty;\s*dirtyBar\.classList\.toggle\('is-visible', !!radioDirty\);\s*\}/);
 		assert.match(source, /function markDirty\(\) \{\s*radioDirty = true;\s*updateDirtyBar\(\);\s*\}/);
-		assert.match(source, /function revertRadioChanges\(\) \{\s*radioDirty = false;\s*renderSettings\(\);\s*\}/);
 		assert.match(source, /if \(page !== 'settings'\) \{\s*radioDirty = false;\s*\}/);
 		assert.match(
 			source,
-			/const radioSettingsProtected =\s*page === 'settings' && !detail && settingsTab === 'radio' && \(radioDirty \|\| isEditingRadioSettings\(\)\);/,
+			/const radioSettingsProtected =\s*page === 'settings' &&\s*!detail &&\s*\(settingsTab === 'radio' \|\| settingsTab === 'llm' \|\| settingsTab === 'tts'\) &&\s*\(radioDirty \|\| isEditingRadioSettings\(\)\);/,
 		);
 
 		const bindDirty = sliceBetween(source, 'const bindDirtyInput = (input) => {', '// Hero card controls');
 		assert.match(bindDirty, /input\.addEventListener\('input', markDirty\);/);
-		assert.match(bindDirty, /input\.addEventListener\('keydown', \(event\) => \{\s*if \(event\.key === 'Enter'\) \{\s*event\.preventDefault\(\);\s*saveRadioChanges\(\);/);
+		assert.match(bindDirty, /input\.addEventListener\('keydown', \(event\) => \{\s*if \(event\.key === 'Enter'\) \{\s*event\.preventDefault\(\);\s*saveProgramChanges\(\);/);
 
-		const collectPatch = sliceBetween(source, 'function collectDirtyTextPatch()', 'function buildFullRadioPatch()');
+		const programPatch = sliceBetween(source, 'function collectProgramPatch()', 'function applyLocalProgramPatch');
 		for (const field of [
-			'ttsProvider: ttsProviderSelect.value',
-			'ttsRegion: ttsRegionInput.value.trim()',
-			'ttsStyle: ttsStyleSelect.value',
 			'stationName: stationInput.value.trim()',
 			'hostName: hostInput.value.trim()',
 			'city: cityInput.value.trim()',
-			'llmBaseUrl: llmBaseUrlInput.value.trim()',
-			'llmModel: llmModelInput.value.trim()',
-			'ttsBaseUrl: ttsBaseUrlInput.value.trim()',
-			'ttsModel: ttsModelInput.value.trim()',
-			'ttsVoice: ttsVoiceInput.value.trim()',
 		]) {
-			assert.ok(collectPatch.includes(field), `collectDirtyTextPatch missing ${field}`);
+			assert.ok(programPatch.includes(field), `collectProgramPatch missing ${field}`);
 		}
-		assert.match(collectPatch, /if \(llmKey\) \{\s*patch\.llmApiKey = llmKey;\s*\}/);
-		assert.match(collectPatch, /if \(ttsKey\) \{\s*patch\.ttsApiKey = ttsKey;\s*\}/);
 
-		const buildPatch = sliceBetween(source, 'function buildFullRadioPatch()', 'function updateDirtyBar()');
-		assert.match(buildPatch, /enabled: enabledSwitch\.classList\.contains\('is-on'\),/);
-		assert.match(buildPatch, /transitionStyle: transitionSelect\.value === 'ducking' \? 'ducking' : 'serial',/);
-		assert.match(buildPatch, /includeNews: newsSwitch\.classList\.contains\('is-on'\),/);
-		assert.match(buildPatch, /ttsSpeed: Number\(speedInput\.value\) \|\| 1,/);
-		assert.match(buildPatch, /voiceVolume: Number\(voiceVolumeInput\.value\) \|\| 1,/);
-		assert.match(buildPatch, /\.\.\.collectDirtyTextPatch\(\),/);
-
-		const saveBlock = sliceBetween(source, 'function saveRadioChanges()', 'const makeRadioInput');
-		assert.match(saveBlock, /const patch = buildFullRadioPatch\(\);/);
+		const saveBlock = sliceBetween(source, 'function saveProgramChanges()', 'const bindDirtyInput');
 		assert.match(saveBlock, /send\(\{ type: 'setRadioConfig', patch \}\);/);
 		assert.match(saveBlock, /radioDirty = false;\s*updateDirtyBar\(\);/);
-		assert.match(saveBlock, /applyLocalRadioPatch\(patch\);/);
 
 		const dirtyBarBlock = sliceBetween(source, "dirtyBar = document.createElement('div');", 'host.appendChild(dirtyBar);');
 		assert.match(dirtyBarBlock, /dirtyBar\.className = 'settings-dirty-bar';/);
 		assert.match(dirtyBarBlock, /dirtyBar\.hidden = !radioDirty;/);
-		assert.match(dirtyBarBlock, /dirtyText\.textContent = '有未保存的文本或密钥改动';/);
-		assert.match(dirtyBarBlock, /discardBtn\.addEventListener\('click', revertRadioChanges\);/);
 		assert.match(dirtyBarBlock, /saveBtn\.id = 'radio-save-btn';/);
-		assert.match(dirtyBarBlock, /saveBtn\.addEventListener\('click', \(\) => \{\s*saveBtn\.blur\(\);\s*saveRadioChanges\(\);/);
 
-		const testBlock = sliceBetween(source, "testBtn.addEventListener('click'", '// Floating Liquid Glass unsaved bar');
+		const testBlock = sliceBetween(source, "testBtn.addEventListener('click'", "dirtyBar = document.createElement('div');");
 		assert.match(testBlock, /testBtn\.blur\(\);/);
-		assert.match(testBlock, /const patch = collectDirtyTextPatch\(\);/);
+		assert.match(testBlock, /const patch = collectProgramPatch\(\);/);
 		assert.match(
 			testBlock,
-			/if \(radioDirty\) \{\s*radioDirty = false;\s*updateDirtyBar\(\);\s*applyLocalRadioPatch\(patch\);\s*send\(\{ type: 'testRadioBroadcast', patch \}\);\s*showToast\('已保存并开始试听主播播报'\);\s*\} else \{\s*send\(\{ type: 'testRadioBroadcast' \}\);\s*\}/,
+			/if \(radioDirty\) \{\s*radioDirty = false;\s*updateDirtyBar\(\);\s*applyLocalProgramPatch\(patch\);\s*send\(\{ type: 'testRadioBroadcast', patch \}\);\s*showToast\('已保存并开始试听主播播报'\);\s*\} else \{\s*send\(\{ type: 'testRadioBroadcast' \}\);\s*\}/,
 		);
 		assert.ok(
 			!testBlock.includes("type: 'setRadioConfig'"),
@@ -2274,7 +2278,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 
 		assert.match(
 			source,
-			/const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'dashscope', 'openai', 'system'\];/,
+			/const RADIO_TTS_PROVIDER_VALUES = \['edge', 'azure', 'google', 'dashscope', 'elevenlabs', 'openai', 'system'\];/,
 		);
 		for (const id of [
 			'radio-cfg-tts-provider',
@@ -2291,10 +2295,10 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		}
 
 		const ttsComboBlock = sliceBetween(source, 'const ttsVoiceCombo = makeComboInput(', 'const ttsBaseUrlInput =');
-		assert.match(ttsComboBlock, /makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice/);
+		assert.match(ttsComboBlock, /makeComboInput\(\s*'radio-cfg-tts-voice',\s*'留空自动'/);
 		assert.match(ttsComboBlock, /onSelect: \(opt\) => handleVoiceSelect\(opt\)/);
 		const ttsModelBlock = sliceBetween(source, 'const ttsModelCombo = makeComboInput(', 'const ttsModelField');
-		assert.match(ttsModelBlock, /makeComboInput\('radio-cfg-tts-model', 'tts-1', cfg\.ttsModel/);
+		assert.match(ttsModelBlock, /makeComboInput\(\s*'radio-cfg-tts-model',\s*'tts-1'/);
 		assert.match(source, /makeField\('音色 \(Voice ID\)', ttsVoiceCombo\.wrap\);/);
 
 		const notesBlock = sliceBetween(source, 'const RADIO_TTS_PROVIDER_NOTES = {', '\n};');
@@ -2308,7 +2312,7 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 
 		assert.match(
 			source,
-			/makeRadioInput\(\s*'radio-cfg-tts-region',\s*'eastasia \/ eastus \/ japaneast',\s*cfg\.ttsRegion \|\| 'eastasia',?\s*\)/,
+			/makeRadioInput\(\s*'radio-cfg-tts-region',\s*'eastasia \/ eastus \/ japaneast',/,
 		);
 		assert.match(source, /makeField\('Azure 区域 \(Region\)', ttsRegionInput\)/);
 
@@ -2330,13 +2334,14 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 			);
 		}
 
-		const visibilityBlock = sliceBetween(source, 'const providerVisibility = {', 'const setFieldVisible');
-		assert.match(visibilityBlock, /edge: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
-		assert.match(visibilityBlock, /azure: \{ baseUrl: true, model: false, region: true, style: true, key: true \}/);
-		assert.match(visibilityBlock, /google: \{ baseUrl: true, model: false, region: false, style: false, key: true \}/);
-		assert.match(visibilityBlock, /dashscope: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
-		assert.match(visibilityBlock, /openai: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
-		assert.match(visibilityBlock, /system: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
+		const specsBlock = sliceBetween(source, 'const RADIO_TTS_PROVIDER_SPECS = {', 'function getRadioTtsSpec');
+		assert.match(specsBlock, /edge:[\s\S]*?visible: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
+		assert.match(specsBlock, /elevenlabs:[\s\S]*?visible: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
+		assert.match(specsBlock, /azure:[\s\S]*?visible: \{ baseUrl: true, model: false, region: true, style: true, key: true \}/);
+		assert.match(specsBlock, /google:[\s\S]*?visible: \{ baseUrl: true, model: false, region: false, style: false, key: true \}/);
+		assert.match(specsBlock, /dashscope:[\s\S]*?visible: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
+		assert.match(specsBlock, /openai:[\s\S]*?visible: \{ baseUrl: true, model: true, region: false, style: false, key: true \}/);
+		assert.match(specsBlock, /system:[\s\S]*?visible: \{ baseUrl: false, model: false, region: false, style: false, key: false \}/);
 
 		const microsoftPresets = sliceBetween(
 			source,
@@ -3595,9 +3600,9 @@ describe('Run 13 probe UI, settings layout, and extension wiring', () => {
 		const source = readSource('media', 'view', 'main.js');
 		assert.match(source, /const makeComboInput = \(id, placeholder, value, opts = \{\}\) => \{/);
 		assert.match(source, /const input = makeRadioInput\(id, placeholder, value\);/);
-		assert.match(source, /const ttsVoiceCombo = makeComboInput\('radio-cfg-tts-voice', '留空自动', cfg\.ttsVoice,/);
-		assert.match(source, /const ttsModelCombo = makeComboInput\('radio-cfg-tts-model', 'tts-1', cfg\.ttsModel,/);
-		assert.match(source, /const llmModelCombo = makeComboInput\('radio-cfg-llm-model', 'deepseek-chat', cfg\.llmModel,/);
+		assert.match(source, /const ttsVoiceCombo = makeComboInput\(\s*'radio-cfg-tts-voice',\s*'留空自动'/);
+		assert.match(source, /const ttsModelCombo = makeComboInput\(\s*'radio-cfg-tts-model',\s*'tts-1'/);
+		assert.match(source, /const llmModelCombo = makeComboInput\(\s*'radio-cfg-llm-model',\s*'deepseek-chat'/);
 		assert.match(source, /makeField\('音色 \(Voice ID\)', ttsVoiceCombo\.wrap\)/);
 		assert.match(source, /ttsProbeBtn\.id = 'radio-tts-probe-btn';/);
 		assert.match(source, /llmProbeBtn\.id = 'radio-llm-probe-btn';/);
@@ -3627,7 +3632,7 @@ describe('Run 13 probe UI, settings layout, and extension wiring', () => {
 		const ttsProbeBlock = sliceBetween(
 			source,
 			"ttsProbeBtn.addEventListener('click'",
-			"const ttsGroup = makeGroup(",
+			"previewBtn.addEventListener('click'",
 		);
 		assert.match(
 			ttsProbeBlock,
@@ -3635,7 +3640,7 @@ describe('Run 13 probe UI, settings layout, and extension wiring', () => {
 		);
 		assert.match(
 			ttsProbeBlock,
-			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'tts',\s*provider,\s*baseUrl,\s*apiKey: ttsKeyInput\.value\.trim\(\),\s*region: ttsRegionInput\.value\.trim\(\),\s*model: ttsModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
+			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'tts',\s*providerId: selectedTtsProviderId \|\| undefined,\s*provider,\s*baseUrl,\s*apiKey: ttsKeyInput\.value\.trim\(\),\s*region: ttsRegionInput\.value\.trim\(\),\s*model: ttsModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
 		);
 
 		const llmProbeBlock = sliceBetween(
@@ -3649,14 +3654,15 @@ describe('Run 13 probe UI, settings layout, and extension wiring', () => {
 		);
 		assert.match(
 			llmProbeBlock,
-			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'llm',\s*provider: 'openai',\s*baseUrl,\s*apiKey: llmKeyInput\.value\.trim\(\),\s*model: llmModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
+			/send\(\{\s*type: 'probeRadioService',\s*request: \{\s*target: 'llm',\s*providerId: selectedLlmProviderId \|\| undefined,\s*provider: 'openai',\s*baseUrl,\s*apiKey: llmKeyInput\.value\.trim\(\),\s*model: llmModelInput\.value\.trim\(\),\s*\},\s*\}\);/,
 		);
 
-		const liveUiBlock = sliceBetween(source, 'radioLiveUi = {', 'const storedTtsResult');
-		assert.match(liveUiBlock, /ttsModelCombo\.setOptions\(models\);/);
-		assert.match(liveUiBlock, /ttsVoiceCombo\.setOptions\(voices\);/);
-		assert.match(liveUiBlock, /llmModelCombo\.setOptions\(list\);/);
-		assert.match(liveUiBlock, /applyStyleHints\(selected\.styles\);/);
+		const ttsTabSrc = sliceBetween(source, 'const renderTtsTab = (host) => {', 'const renderAdvancedTab = (host) => {');
+		assert.match(ttsTabSrc, /ttsModelCombo\.setOptions\(models\);/);
+		assert.match(ttsTabSrc, /ttsVoiceCombo\.setOptions\(voices\);/);
+		assert.match(ttsTabSrc, /applyStyleHints\(selected\.styles\);/);
+		const llmTabSrc = sliceBetween(source, 'const renderLlmTab = (host) => {', 'const renderTtsTab = (host) => {');
+		assert.match(llmTabSrc, /llmModelCombo\.setOptions\(list\);/);
 	});
 
 	it('media/view/main.js and media/view/style.css implement the 2-column form grid and inline field-head actions', () => {
@@ -4792,5 +4798,1279 @@ describe('Run 15 voice volume UI and schema allow 150%', () => {
 		assert.equal(voiceVolumeProp.minimum, 0.2);
 		assert.equal(voiceVolumeProp.maximum, 1.5);
 		assert.match(voiceVolumeProp.description, /Broadcast loudness normalization/);
+	});
+});
+
+describe('Run 16 multi-provider LLM management and model response test', () => {
+	it('testLlmConnection() sends a chat completions check using provider saved key and reports latency & reply', async () => {
+		const calls = [];
+		const fetchImpl = async (url, init) => {
+			calls.push({ url, init });
+			return {
+				ok: true,
+				status: 200,
+				text: async () =>
+					JSON.stringify({
+						choices: [{ message: { role: 'assistant', content: '收到' } }],
+					}),
+			};
+		};
+		const savedConfig = {
+			...DEFAULT_RADIO_CONFIG,
+			llmProviders: [
+				{
+					id: 'p-ds',
+					name: 'DeepSeek',
+					baseUrl: 'https://api.deepseek.com/v1',
+					apiKey: 'sk-deepseek-saved',
+					model: 'deepseek-chat',
+				},
+				{
+					id: 'p-qwen',
+					name: '阿里云百炼',
+					baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+					apiKey: 'sk-qwen-saved',
+					model: 'qwen-plus',
+				},
+			],
+			activeLlmProviderId: 'p-ds',
+			llmBaseUrl: 'https://api.deepseek.com/v1',
+			llmApiKey: 'sk-deepseek-saved',
+			llmModel: 'deepseek-chat',
+		};
+
+		const result = await testLlmConnection(
+			{
+				providerId: 'p-qwen',
+				baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+				apiKey: '',
+				model: 'qwen-max',
+			},
+			savedConfig,
+			{ fetchImpl },
+		);
+
+		assert.equal(result.ok, true);
+		assert.equal(result.providerId, 'p-qwen');
+		assert.equal(result.model, 'qwen-max');
+		assert.equal(result.reply, '收到');
+		assert.ok(result.latencyMs >= 1);
+		assert.match(result.summary, /模型响应正常/);
+		assert.equal(calls.length, 1);
+		assert.equal(
+			calls[0].url,
+			'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+		);
+		assert.equal(calls[0].init.headers.Authorization, 'Bearer sk-qwen-saved');
+		const body = JSON.parse(calls[0].init.body);
+		assert.equal(body.model, 'qwen-max');
+	});
+
+	it('testLlmConnection() surfaces HTTP error details and reasoning_content fallback', async () => {
+		const errRes = await testLlmConnection(
+			{ baseUrl: 'https://api.openai.com/v1', apiKey: 'bad-key', model: 'gpt-4o-mini' },
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async () => ({
+					ok: false,
+					status: 401,
+					text: async () =>
+						JSON.stringify({ error: { message: 'Incorrect API key', code: 'invalid_api_key' } }),
+				}),
+			},
+		);
+		assert.equal(errRes.ok, false);
+		assert.match(errRes.error, /HTTP 401: Incorrect API key \(invalid_api_key\)/);
+
+		const reasoningRes = await testLlmConnection(
+			{ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-ok', model: 'deepseek-reasoner' },
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async () => ({
+					ok: true,
+					status: 200,
+					text: async () =>
+						JSON.stringify({
+							choices: [{ message: { role: 'assistant', content: '', reasoning_content: '收到' } }],
+						}),
+				}),
+			},
+		);
+		assert.equal(reasoningRes.ok, true);
+		assert.equal(reasoningRes.reply, '收到');
+
+		const missingUrl = await testLlmConnection({ baseUrl: '' }, DEFAULT_RADIO_CONFIG);
+		assert.equal(missingUrl.ok, false);
+		assert.equal(missingUrl.error, '缺少 Base URL');
+	});
+
+	it('testLlmConnection() handles OpenRouter keepalive comments, HTTP 200 error payloads, and reasoning_details', async () => {
+		const keepaliveRes = await testLlmConnection(
+			{
+				baseUrl: 'https://openrouter.ai/api/v1',
+				apiKey: 'sk-or-test',
+				model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+			},
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async (_url, init) => {
+					assert.equal(init.headers['X-Title'], 'VS Code Music Player');
+					return {
+						ok: true,
+						status: 200,
+						text: async () =>
+							': OPENROUTER PROCESSING\n\n: OPENROUTER PROCESSING\n\n' +
+							JSON.stringify({
+								choices: [
+									{
+										message: {
+											role: 'assistant',
+											content: '',
+											reasoning_details: [{ text: '收到' }],
+										},
+									},
+								],
+							}),
+					};
+				},
+			},
+		);
+		assert.equal(keepaliveRes.ok, true);
+		assert.equal(keepaliveRes.reply, '收到');
+
+		const http200Err = await testLlmConnection(
+			{
+				baseUrl: 'https://openrouter.ai/api/v1',
+				apiKey: 'sk-or-test',
+				model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+			},
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async () => ({
+					ok: true,
+					status: 200,
+					text: async () =>
+						JSON.stringify({
+							error: {
+								message: 'Provider returned error',
+								code: 429,
+								metadata: { raw: 'Upstream rate limit exceeded' },
+							},
+						}),
+				}),
+			},
+		);
+		assert.equal(http200Err.ok, false);
+		assert.match(http200Err.summary, /Provider returned error \(429\) - Upstream rate limit exceeded/);
+	});
+
+	it('does not leak saved OpenRouter API key when probing or testing a newly added different provider', async () => {
+		const savedConfig = {
+			...DEFAULT_RADIO_CONFIG,
+			llmProviders: [
+				{
+					id: 'p-or',
+					name: 'OpenRouter',
+					baseUrl: 'https://openrouter.ai/api/v1',
+					apiKey: 'sk-or-secret',
+					model: 'openrouter/free',
+				},
+			],
+			activeLlmProviderId: 'p-or',
+			llmBaseUrl: 'https://openrouter.ai/api/v1',
+			llmApiKey: 'sk-or-secret',
+			llmModel: 'openrouter/free',
+		};
+
+		let probeAuthHeader;
+		await probeRadioService(
+			{ target: 'llm', baseUrl: 'https://api.siliconflow.cn/v1', apiKey: '' },
+			savedConfig,
+			{
+				fetchImpl: async (_url, init) => {
+					probeAuthHeader = init?.headers?.Authorization;
+					return {
+						ok: false,
+						status: 401,
+						text: async () => JSON.stringify({ message: 'Token is invalid' }),
+					};
+				},
+			},
+		);
+		assert.equal(probeAuthHeader, undefined);
+
+		let testCalled = false;
+		const missingKeyRes = await testLlmConnection(
+			{
+				providerId: 'llm-siliconflow-new',
+				baseUrl: 'https://api.siliconflow.cn/v1',
+				apiKey: '',
+				model: 'Qwen/Qwen2.5-7B-Instruct',
+			},
+			savedConfig,
+			{
+				fetchImpl: async () => {
+					testCalled = true;
+					throw new Error('should not be called');
+				},
+			},
+		);
+		assert.equal(testCalled, false);
+		assert.equal(missingKeyRes.ok, false);
+		assert.equal(missingKeyRes.error, '缺少 API Key');
+	});
+
+	it('prioritizes :free models on OpenRouter probes and records failures in diagnostics.recentFailures()', async () => {
+		const { diagnostics } = require('../out/diagnostics.js');
+		const probeRes = await probeRadioService(
+			{ target: 'llm', baseUrl: 'https://openrouter.ai/api/v1' },
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async () => ({
+					ok: true,
+					status: 200,
+					text: async () =>
+						JSON.stringify({
+							data: [
+								{ id: 'openai/gpt-4o' },
+								{ id: 'nvidia/nemotron-3.5-super-vl:free' },
+								{ id: 'openrouter/free' },
+							],
+						}),
+				}),
+			},
+		);
+		assert.equal(probeRes.ok, true);
+		assert.deepEqual(
+			probeRes.recommendedModels.map((m) => m.value),
+			['nvidia/nemotron-3.5-super-vl:free', 'openrouter/free', 'openai/gpt-4o'],
+		);
+
+		await testLlmConnection(
+			{ baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'sk-test', model: 'paid/model' },
+			DEFAULT_RADIO_CONFIG,
+			{
+				fetchImpl: async () => ({
+					ok: false,
+					status: 402,
+					text: async () => JSON.stringify({ error: { message: 'Insufficient credits' } }),
+				}),
+			},
+		);
+		const failures = diagnostics.recentFailures(10);
+		assert.ok(
+			failures.some((f) => f.scope === 'radio-llm' && f.message.includes('HTTP 402: Insufficient credits')),
+			'expected radio-llm HTTP 402 failure to be recorded in diagnostics.recentFailures()',
+		);
+	});
+
+	it('mergeLlmProvidersPatch() preserves saved API keys across provider switches and edits', () => {
+		const normalized = normalizeLlmProviders([
+			{
+				id: 'p-1',
+				name: 'DeepSeek',
+				baseUrl: 'https://api.deepseek.com/v1',
+				apiKey: 'sk-1',
+				model: 'deepseek-chat',
+			},
+			{
+				id: 'p-2',
+				name: 'OpenAI',
+				baseUrl: 'https://api.openai.com/v1',
+				apiKey: 'sk-2',
+				model: 'gpt-4o-mini',
+			},
+		]);
+		assert.equal(normalized.length, 2);
+		assert.equal(inferLlmProviderName('https://dashscope.aliyuncs.com/compatible-mode/v1'), '阿里云百炼');
+
+		const switched = mergeLlmProvidersPatch(
+			{
+				llmProviders: normalized,
+				activeLlmProviderId: 'p-1',
+				llmBaseUrl: 'https://api.deepseek.com/v1',
+				llmApiKey: 'sk-1',
+				llmModel: 'deepseek-chat',
+			},
+			{
+				activeLlmProviderId: 'p-2',
+				llmProviders: [
+					{ id: 'p-1', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+					{ id: 'p-2', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
+				],
+			},
+		);
+		assert.equal(switched.activeLlmProviderId, 'p-2');
+		assert.equal(switched.llmBaseUrl, 'https://api.openai.com/v1');
+		assert.equal(switched.llmApiKey, 'sk-2');
+		assert.equal(switched.llmModel, 'gpt-4.1-mini');
+		assert.equal(switched.llmProviders[0].apiKey, 'sk-1');
+		assert.equal(switched.llmProviders[1].apiKey, 'sk-2');
+
+		const cleared = mergeLlmProvidersPatch(switched, {
+			activeLlmProviderId: 'p-2',
+			llmProviders: [
+				{ id: 'p-1', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+				{
+					id: 'p-2',
+					name: 'OpenAI',
+					baseUrl: 'https://api.openai.com/v1',
+					model: 'gpt-4.1-mini',
+					clearApiKey: true,
+				},
+			],
+		});
+		assert.equal(cleared.llmApiKey, '');
+		assert.equal(cleared.llmProviders[0].apiKey, 'sk-1');
+		assert.equal(cleared.llmProviders[1].apiKey, '');
+	});
+
+	it('wires multi-provider UI, test button, and extension handler cleanly', () => {
+		const extSource = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+		assert.match(extSource, /\| \{ type: 'testRadioLlm'; request: RadioLlmTestRequest \}/);
+		assert.match(extSource, /case 'testRadioLlm':/);
+		assert.match(extSource, /radio\.llmProviders/);
+		assert.match(extSource, /radio\.activeLlmProviderId/);
+
+		const mainSource = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSource, /llmTestBtn\.id = 'radio-llm-test-btn';/);
+		assert.match(mainSource, /type: 'testRadioLlm'/);
+		assert.match(mainSource, /message\.type === 'radioLlmTestResult'/);
+		assert.match(mainSource, /radio-llm-provider-bar/);
+		assert.match(mainSource, /radio-llm-add-provider-btn/);
+	});
+});
+
+describe('Run 17 proactive radio prefetch and live capsule UI', () => {
+	it('joins an in-flight playlist plan & TTS prefetch instead of duplicating generation', async () => {
+		const backend = createBackend();
+		const voice = createVoiceEngine();
+		let releasePlan;
+		const planGate = new Promise((resolve) => {
+			releasePlan = resolve;
+		});
+		let planCalls = 0;
+		const { controller, statuses } = createController({
+			config: makeRadioConfig(),
+			backend,
+			voice,
+			daily: createDailyStore({ needSlotGreeting: false, needDailyBrief: false }),
+			generatePlaylistPlanFn: async (params) => {
+				planCalls += 1;
+				await planGate;
+				return {
+					key: params.key,
+					opening: 'joined-opening',
+					transitions: { 't-join-2': 'joined-script-t-join-2' },
+					closing: 'joined-closing',
+					usedLlm: true,
+					createdAt: Date.now(),
+				};
+			},
+		});
+		try {
+			const t1 = makeTrack('t-join-1', '七里香');
+			const t2 = makeTrack('t-join-2', '晴天');
+			controller.warmUp({
+				queueItems: [t1, t2],
+				queueIndex: 0,
+				repeatMode: 'off',
+				contextLabel: '测试歌单',
+				currentTrack: t1,
+			});
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(planCalls, 1, 'warmUp should kick off batch playlist plan immediately');
+
+			const transition = controller.transitionToTrack({
+				track: t2,
+				previousTrack: t1,
+				context: makeContext({ isNewContext: false, label: '测试歌单' }),
+				startMusic: async () => {},
+				wasPlaying: false,
+				queueTracks: [t1, t2],
+				trackIndex: 1,
+			});
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(planCalls, 1, 'transitionToTrack must join in-flight playlist plan, not duplicate it');
+
+			releasePlan();
+			await transition;
+			assert.equal(planCalls, 1);
+			const speaking = statuses.find((s) => s.phase === 'speaking');
+			assert.equal(speaking?.script, 'joined-script-t-join-2');
+			assert.equal(speaking?.usedLlm, true);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('warmUp() pre-warms weather and synthesizes 2-track lookahead TTS from the batch playlist plan', async () => {
+		const backend = createBackend();
+		const voice = createVoiceEngine();
+		let weatherCalls = 0;
+		let planCalls = 0;
+		const { controller } = createController({
+			config: makeRadioConfig({ includeNews: false }),
+			backend,
+			voice,
+			daily: createDailyStore({ needSlotGreeting: false, needDailyBrief: true }),
+			fetchWeatherFn: async () => {
+				weatherCalls += 1;
+				return { city: '上海', condition: '晴', tempC: 22 };
+			},
+			generatePlaylistPlanFn: async (params) => {
+				planCalls += 1;
+				return {
+					key: params.key,
+					opening: 'warm-opening',
+					transitions: { 't-warm-2': 'warm-t2', 't-warm-3': 'warm-t3' },
+					closing: 'warm-closing',
+					usedLlm: true,
+					createdAt: Date.now(),
+				};
+			},
+		});
+		try {
+			const t1 = makeTrack('t-warm-1', '歌1');
+			const t2 = makeTrack('t-warm-2', '歌2');
+			const t3 = makeTrack('t-warm-3', '歌3');
+			controller.warmUp({
+				queueItems: [t1, t2, t3],
+				queueIndex: 0,
+				repeatMode: 'off',
+				contextLabel: '歌单',
+				currentTrack: t1,
+			});
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.ok(weatherCalls >= 1, 'expected weather to be pre-warmed');
+			assert.equal(planCalls, 1, 'expected a single batch playlist plan call');
+			assert.ok(voice.state.synthesizeCalls >= 2, 'expected TTS prefetch for t2 and t3');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('renders compact live DJ capsule with click-to-expand transcript and preparing debounce', () => {
+		const html = fs.readFileSync(path.join(ROOT, 'media/view/index.html'), 'utf8');
+		assert.match(html, /id="radio-banner-bar"/);
+		assert.match(html, /class="radio-dj-orb"/);
+		assert.match(html, /class="radio-eq-bars"/);
+		assert.match(html, /id="radio-transcript"/);
+
+		const mainJs = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainJs, /let radioTranscriptExpanded = false;/);
+		assert.match(mainJs, /let radioPrepareShowTimer = null;/);
+		assert.match(mainJs, /banner\.classList\.toggle\('is-expanded', expanded\)/);
+
+		const css = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+		assert.match(css, /\.radio-dj-orb\s*\{/);
+		assert.match(css, /\.radio-eq-bars\s*\{/);
+		assert.match(css, /\.radio-banner\.is-expanded\s*\{/);
+	});
+});
+
+describe('Run 18 batch playlist script planning, closing farewell, and news removal', () => {
+	it('generatePlaylistRadioPlan() sends one batch LLM request for opening, ordered transitions, and closing without news', async () => {
+		const calls = [];
+		globalThis.fetch = async (url, init) => {
+			calls.push({ url, init });
+			return {
+				ok: true,
+				status: 200,
+				text: async () =>
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									role: 'assistant',
+									content: JSON.stringify({
+										opening: '晚上好，欢迎来到Code FM，先听周杰伦的《晴天》。',
+										transitions: [
+											'听完晴天，接着换首轻快的《稻香》。',
+											'最后一首送上陈奕迅的《十年》。',
+										],
+										closing: '今天的歌单到这里就全部播完啦，晚安，下次见。',
+									}),
+								},
+							},
+						],
+					}),
+			};
+		};
+
+		const tracks = [
+			makeTrack('p1', '晴天', '周杰伦'),
+			makeTrack('p2', '稻香', '周杰伦'),
+			makeTrack('p3', '十年', '陈奕迅'),
+		];
+		const plan = await generatePlaylistRadioPlan({
+			key: 'test-plan-1',
+			config: makeRadioConfig({
+				llmBaseUrl: 'https://llm.example.com/v1',
+				llmApiKey: 'sk-batch-test',
+				llmModel: 'deepseek-chat',
+			}),
+			tracks,
+			context: makeContext({ label: '深夜民谣', trackCount: 3, isNewContext: true }),
+			greeting: {
+				needSlotGreeting: true,
+				needDailyBrief: true,
+				slot: 'evening',
+				dateText: '12月23日',
+				weekdayText: '星期三',
+				timeText: '21点45分',
+				weather: { city: '上海', condition: '多云', tempC: 12 },
+				news: [{ title: '不该出现的新闻', source: '36氪' }],
+			},
+		});
+
+		assert.equal(calls.length, 1, 'must make exactly one LLM request for the whole playlist');
+		const sentBody = JSON.parse(calls[0].init.body);
+		const userMsg = sentBody.messages[1].content;
+		assert.ok(userMsg.includes('1. 周杰伦 - 《晴天》'));
+		assert.ok(userMsg.includes('2. 周杰伦 - 《稻香》'));
+		assert.ok(userMsg.includes('3. 陈奕迅 - 《十年》'));
+		assert.ok(!userMsg.includes('不该出现的新闻'), 'news must not be sent in playlist prompt');
+
+		assert.equal(plan.usedLlm, true);
+		assert.equal(plan.opening, '晚上好，欢迎来到Code FM，先听周杰伦的《晴天》。');
+		assert.equal(plan.transitions.p2, '听完晴天，接着换首轻快的《稻香》。');
+		assert.equal(plan.transitions.p3, '最后一首送上陈奕迅的《十年》。');
+		assert.equal(plan.closing, '今天的歌单到这里就全部播完啦，晚安，下次见。');
+	});
+
+	it('RadioController uses a single batch playlist plan across all songs and speaks closing farewell at the end', async () => {
+		const backend = createBackend({ initialVolume: 0.9 });
+		const voice = createVoiceEngine();
+		let planCalls = 0;
+		let singleScriptCalls = 0;
+		const tracks = [
+			makeTrack('b1', '第一首', '歌手A'),
+			makeTrack('b2', '第二首', '歌手B'),
+			makeTrack('b3', '第三首', '歌手C'),
+		];
+		const { controller, statuses } = createController({
+			config: makeRadioConfig({ transitionStyle: 'serial' }),
+			backend,
+			voice,
+			daily: createDailyStore({ needSlotGreeting: true, needDailyBrief: false }),
+			generateScriptFn: async () => {
+				singleScriptCalls += 1;
+				return { script: 'unexpected-single', usedLlm: false, segmentKind: 'track-intro' };
+			},
+			generatePlaylistPlanFn: async (params) => {
+				planCalls += 1;
+				return {
+					key: params.key,
+					opening: '整单开场词：第一首来啦',
+					transitions: {
+						b2: '衔接词：接下来是第二首',
+						b3: '衔接词：最后送上第三首',
+					},
+					closing: '告别语：歌单播完啦，下次见',
+					usedLlm: true,
+					createdAt: Date.now(),
+				};
+			},
+		});
+
+		try {
+			await controller.transitionToTrack({
+				track: tracks[0],
+				context: makeContext({ label: '测试专辑', trackCount: 3, isNewContext: true }),
+				startMusic: async () => {},
+				wasPlaying: false,
+				queueTracks: tracks,
+				trackIndex: 0,
+			});
+			await controller.transitionToTrack({
+				track: tracks[1],
+				previousTrack: tracks[0],
+				context: makeContext({ label: '测试专辑', trackCount: 3, isNewContext: false }),
+				startMusic: async () => {},
+				wasPlaying: true,
+				queueTracks: tracks,
+				trackIndex: 1,
+			});
+			await controller.transitionToTrack({
+				track: tracks[2],
+				previousTrack: tracks[1],
+				context: makeContext({ label: '测试专辑', trackCount: 3, isNewContext: false }),
+				startMusic: async () => {},
+				wasPlaying: true,
+				queueTracks: tracks,
+				trackIndex: 2,
+			});
+			await controller.playClosingBroadcast(tracks[2], undefined, '测试专辑');
+
+			assert.equal(planCalls, 1, 'only one batch playlist LLM plan call should be made for the whole playlist');
+			assert.equal(singleScriptCalls, 0, 'per-track single LLM calls should not be needed');
+
+			const spokenScripts = statuses
+				.filter((s) => s.phase === 'speaking')
+				.map((s) => ({ kind: s.segmentKind, script: s.script }));
+			assert.deepEqual(spokenScripts, [
+				{ kind: 'slot-greeting', script: '整单开场词：第一首来啦' },
+				{ kind: 'track-intro', script: '衔接词：接下来是第二首' },
+				{ kind: 'track-intro', script: '衔接词：最后送上第三首' },
+				{ kind: 'closing', script: '告别语：歌单播完啦，下次见' },
+			]);
+			assert.equal(backend.state.volume, 0.9);
+			assert.equal(controller.getStatus().phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('buildFallbackPlaylistPlan() generates complete opening, transitions, and closing offline', () => {
+		const tracks = [makeTrack('f1', '歌A', '艺人A'), makeTrack('f2', '歌B', '艺人B')];
+		const plan = buildFallbackPlaylistPlan({
+			key: 'fb-1',
+			config: makeRadioConfig(),
+			tracks,
+			context: makeContext({ label: '复古金曲', trackCount: 2, isNewContext: true }),
+			greeting: {
+				needSlotGreeting: false,
+				needDailyBrief: false,
+				slot: 'evening',
+				dateText: '12月23日',
+				weekdayText: '星期三',
+				timeText: '22点00分',
+			},
+		});
+		assert.equal(plan.usedLlm, false);
+		assert.ok(plan.opening.includes('歌A'));
+		assert.ok(plan.transitions.f2.includes('歌B'));
+		assert.ok(plan.closing.includes('复古金曲'));
+		assert.ok(buildFallbackClosing(makeRadioConfig(), makeContext({ label: '复古金曲' }), tracks[1], 1).includes('歌B'));
+	});
+});
+
+describe('Run 19 Pi-style settings workspace and multi-provider TTS profiles', () => {
+	it('normalizeTtsProviders() & mergeTtsProvidersPatch() preserve keys across switches and sync active backend', () => {
+		assert.equal(inferTtsProviderName('edge'), 'Edge 免费语音');
+		assert.equal(inferTtsProviderName('dashscope'), '阿里云百炼语音');
+		assert.equal(inferTtsProviderName('openai', 'https://api.siliconflow.cn/v1'), '硅基流动语音');
+
+		const normalized = normalizeTtsProviders([
+			{
+				id: 'tts-edge',
+				name: 'Edge 免费语音',
+				provider: 'edge',
+				baseUrl: '',
+				apiKey: '',
+				region: '',
+				style: '',
+				model: '',
+				voice: 'zh-CN-XiaoxiaoNeural',
+			},
+			{
+				id: 'tts-dash',
+				name: '阿里云百炼',
+				provider: 'dashscope',
+				baseUrl: '',
+				apiKey: 'sk-dash-secret',
+				region: '',
+				style: '',
+				model: 'qwen-audio-3.1-tts-flash',
+				voice: 'longanhuan_v3.1',
+			},
+		]);
+		assert.equal(normalized.length, 2);
+
+		const switched = mergeTtsProvidersPatch(
+			{
+				ttsProviders: normalized,
+				activeTtsProviderId: 'tts-edge',
+				ttsProvider: 'edge',
+				ttsBaseUrl: '',
+				ttsApiKey: '',
+				ttsRegion: '',
+				ttsStyle: '',
+				ttsModel: '',
+				ttsVoice: 'zh-CN-XiaoxiaoNeural',
+			},
+			{
+				activeTtsProviderId: 'tts-dash',
+				ttsProviders: [
+					{ id: 'tts-edge', name: 'Edge 免费语音', provider: 'edge', voice: 'zh-CN-XiaoxiaoNeural' },
+					{
+						id: 'tts-dash',
+						name: '阿里云百炼',
+						provider: 'dashscope',
+						model: 'qwen-audio-3.1-tts-plus',
+						voice: 'longxiaochun_v3.1',
+					},
+				],
+			},
+		);
+		assert.equal(switched.activeTtsProviderId, 'tts-dash');
+		assert.equal(switched.ttsProvider, 'dashscope');
+		assert.equal(switched.ttsApiKey, 'sk-dash-secret');
+		assert.equal(switched.ttsModel, 'qwen-audio-3.1-tts-plus');
+		assert.equal(switched.ttsVoice, 'longxiaochun_v3.1');
+		assert.equal(switched.ttsProviders[1].apiKey, 'sk-dash-secret');
+
+		const cleared = mergeTtsProvidersPatch(switched, {
+			activeTtsProviderId: 'tts-dash',
+			ttsProviders: [
+				{ id: 'tts-edge', name: 'Edge 免费语音', provider: 'edge', voice: 'zh-CN-XiaoxiaoNeural' },
+				{
+					id: 'tts-dash',
+					name: '阿里云百炼',
+					provider: 'dashscope',
+					model: 'qwen-audio-3.1-tts-plus',
+					voice: 'longxiaochun_v3.1',
+					clearApiKey: true,
+				},
+			],
+		});
+		assert.equal(cleared.ttsApiKey, '');
+		assert.equal(cleared.ttsProviders[1].apiKey, '');
+	});
+
+	it('probeRadioService() isolates saved TTS API keys by providerId across profiles', async () => {
+		const savedConfig = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-saved',
+			ttsProviders: [
+				{
+					id: 'tts-dash-1',
+					name: '百炼主账号',
+					provider: 'dashscope',
+					baseUrl: '',
+					apiKey: 'sk-dash-saved',
+					region: '',
+					style: '',
+					model: 'qwen-audio-3.1-tts-flash',
+					voice: 'longanhuan_v3.1',
+				},
+				{
+					id: 'tts-dash-2',
+					name: '百炼备用空Key',
+					provider: 'dashscope',
+					baseUrl: '',
+					apiKey: '',
+					region: '',
+					style: '',
+					model: 'qwen-audio-3.1-tts-flash',
+					voice: 'longanhuan_v3.1',
+				},
+			],
+			activeTtsProviderId: 'tts-dash-1',
+		});
+
+		let seenAuth = '';
+		const okRes = await probeRadioService(
+			{ target: 'tts', providerId: 'tts-dash-1', provider: 'dashscope', baseUrl: '', apiKey: '' },
+			savedConfig,
+			{
+				fetchImpl: async (_url, init) => {
+					seenAuth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+					return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ id: 'qwen-audio-3.1-tts-flash' }] }) };
+				},
+			},
+		);
+		assert.equal(seenAuth, 'Bearer sk-dash-saved');
+		assert.equal(okRes.ok, true);
+
+		const emptyDashRes = await probeRadioService(
+			{ target: 'tts', providerId: 'tts-dash-2', provider: 'dashscope', baseUrl: '', apiKey: '' },
+			savedConfig,
+			{
+				fetchImpl: async () => {
+					throw new Error('should not send network request when profile has empty key');
+				},
+			},
+		);
+		assert.equal(emptyDashRes.modelsSource, 'none');
+
+		const savedAzureConfig = makeRadioConfig({
+			ttsProvider: 'azure',
+			ttsApiKey: 'az-key-1',
+			ttsProviders: [
+				{
+					id: 'tts-az-1',
+					name: 'Azure 主账号',
+					provider: 'azure',
+					baseUrl: '',
+					apiKey: 'az-key-1',
+					region: 'eastasia',
+					style: '',
+					model: '',
+					voice: 'zh-CN-XiaoxiaoNeural',
+				},
+				{
+					id: 'tts-az-2',
+					name: 'Azure 空Key',
+					provider: 'azure',
+					baseUrl: '',
+					apiKey: '',
+					region: 'eastasia',
+					style: '',
+					model: '',
+					voice: 'zh-CN-XiaoxiaoNeural',
+				},
+			],
+			activeTtsProviderId: 'tts-az-1',
+		});
+		const emptyAzRes = await probeRadioService(
+			{ target: 'tts', providerId: 'tts-az-2', provider: 'azure', region: 'eastasia', apiKey: '' },
+			savedAzureConfig,
+			{
+				fetchImpl: async () => {
+					throw new Error('should not leak az-key-1 to tts-az-2');
+				},
+			},
+		);
+		assert.equal(emptyAzRes.ok, false);
+		assert.match(emptyAzRes.error || emptyAzRes.summary, /Key/);
+	});
+
+	it('wires Pi-style settings sidebar, LLM & TTS provider studios, and package.json config schema', () => {
+		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+		const props = pkg.contributes.configuration.properties;
+		assert.ok(props['music.radio.ttsProviders'], 'package.json must declare music.radio.ttsProviders');
+		assert.ok(props['music.radio.activeTtsProviderId'], 'package.json must declare music.radio.activeTtsProviderId');
+
+		const extSource = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+		assert.match(extSource, /radio\.ttsProviders/);
+		assert.match(extSource, /radio\.activeTtsProviderId/);
+		assert.match(extSource, /mergeTtsProvidersPatch/);
+		assert.match(extSource, /type: 'previewRadioVoice'; patch\?: RadioConfigPatch; providerId\?: string/);
+
+		const mainSource = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSource, /settings-sidebar/);
+		assert.match(mainSource, /provider-studio/);
+		assert.match(mainSource, /radio-overview-grid/);
+		assert.match(mainSource, /radio-llm-activate-btn/);
+		assert.match(mainSource, /radio-tts-provider-bar/);
+		assert.match(mainSource, /radio-tts-activate-btn/);
+		assert.match(mainSource, /RADIO_TTS_PROVIDER_PRESETS/);
+
+		const cssSource = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+		assert.match(cssSource, /\.settings-page > \.settings-shell/);
+		assert.match(cssSource, /\.provider-studio \{/);
+		assert.match(cssSource, /\.provider-list-item\.is-selected/);
+		assert.match(cssSource, /\.radio-overview-card/);
+	});
+});
+
+describe('Run 20 ElevenLabs TTS adapter and extensible provider registries', () => {
+	const originalFetch = globalThis.fetch;
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	it('TTS provider registry registers ElevenLabs and all core providers cleanly', () => {
+		const ids = listTtsProviderAdapters().map((a) => a.id);
+		for (const expected of ['edge', 'azure', 'google', 'dashscope', 'elevenlabs', 'openai', 'system']) {
+			assert.ok(ids.includes(expected), `registry missing TTS adapter ${expected}`);
+			assert.equal(isValidTtsProvider(expected), true);
+		}
+		assert.equal(isValidTtsProvider('unknown-engine'), false);
+		assert.equal(typeof registerTtsProviderAdapter, 'function');
+		assert.equal(normalizeElevenLabsBaseUrl(''), 'https://api.elevenlabs.io');
+		assert.equal(normalizeElevenLabsBaseUrl('https://proxy.example.com/v1/text-to-speech/abc'), 'https://proxy.example.com');
+		assert.equal(resolveElevenLabsVoice('zh-CN-XiaoxiaoNeural'), '21m00Tcm4TlvDq8ikWAM');
+		assert.equal(resolveElevenLabsVoice('myCustomVoiceId123'), 'myCustomVoiceId123');
+		assert.ok(ELEVENLABS_MODELS.length >= 3);
+		assert.ok(ELEVENLABS_VOICES.length >= 6);
+		assert.equal(getTtsProviderAdapter('elevenlabs').displayName, 'ElevenLabs');
+	});
+
+	it('RadioVoiceEngine synthesizes via ElevenLabs xi-api-key endpoint and retries without speed on HTTP 422', async () => {
+		const calls = [];
+		const fakeMp3 = Buffer.from('ID3-elevenlabs-audio-payload');
+		globalThis.fetch = async (url, init) => {
+			calls.push({ url: String(url), headers: init?.headers, body: JSON.parse(String(init?.body || '{}')) });
+			if (calls.length === 1) {
+				return {
+					ok: false,
+					status: 422,
+					text: async () => JSON.stringify({ detail: { status: 'invalid_speed', message: 'speed not supported' } }),
+				};
+			}
+			return {
+				ok: true,
+				status: 200,
+				arrayBuffer: async () => fakeMp3.buffer.slice(fakeMp3.byteOffset, fakeMp3.byteOffset + fakeMp3.byteLength),
+			};
+		};
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radio-el-'));
+		const engine = new RadioVoiceEngine({ windowsAudioScriptPath: '', cacheDir: tmpDir });
+		try {
+			const clip = await engine.synthesize(
+				'欢迎来到深夜电台',
+				makeRadioConfig({
+					ttsProvider: 'elevenlabs',
+					ttsApiKey: 'sk_eleven_secret',
+					ttsBaseUrl: 'https://proxy.eleven.test/v1',
+					ttsModel: 'eleven_flash_v2_5',
+					ttsVoice: 'EXAVITQu4vr4xnSDxMaL',
+					ttsSpeed: 1.15,
+				}),
+			);
+			assert.equal(calls.length, 2, 'should retry once without speed on HTTP 422');
+			assert.equal(
+				calls[0].url,
+				'https://proxy.eleven.test/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL?output_format=mp3_44100_128',
+			);
+			assert.equal(calls[0].headers['xi-api-key'], 'sk_eleven_secret');
+			assert.equal(calls[0].body.model_id, 'eleven_flash_v2_5');
+			assert.equal(calls[0].body.voice_settings.speed, 1.15);
+			assert.equal(calls[1].body.voice_settings.speed, undefined);
+			assert.ok(clip.path && fs.existsSync(clip.path));
+			assert.match(clip.engineLabel, /ElevenLabs/);
+			assert.deepEqual(fs.readFileSync(clip.path), fakeMp3);
+		} finally {
+			engine.dispose();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it('probeRadioService() probes ElevenLabs /v1/voices and /v1/models with xi-api-key and prioritizes cloned voices', async () => {
+		const requested = [];
+		const res = await probeRadioService(
+			{
+				target: 'tts',
+				provider: 'elevenlabs',
+				baseUrl: '',
+				apiKey: 'sk_el_probe',
+			},
+			makeRadioConfig(),
+			{
+				fetchImpl: async (url, init) => {
+					requested.push({ url: String(url), key: init?.headers?.['xi-api-key'] });
+					if (String(url).endsWith('/v1/voices')) {
+						return {
+							ok: true,
+							status: 200,
+							text: async () =>
+								JSON.stringify({
+									voices: [
+										{ voice_id: 'pre-1', name: 'Rachel', category: 'premade', labels: { gender: 'female' } },
+										{ voice_id: 'clone-1', name: 'My DJ Voice', category: 'cloned', labels: { accent: 'chinese' } },
+									],
+								}),
+						};
+					}
+					return {
+						ok: true,
+						status: 200,
+						text: async () =>
+							JSON.stringify([
+								{ model_id: 'eleven_multilingual_v2', name: 'Eleven Multilingual v2', can_do_text_to_speech: true },
+								{ model_id: 'eleven_sts_only', name: 'STS Only', can_do_text_to_speech: false },
+							]),
+					};
+				},
+			},
+		);
+		assert.equal(res.ok, true);
+		assert.equal(res.provider, 'elevenlabs');
+		assert.equal(res.voicesSource, 'api');
+		assert.equal(res.modelsSource, 'api');
+		assert.equal(res.voices[0].value, 'clone-1', 'cloned voices should appear before premade voices');
+		assert.equal(res.models.length, 1, 'non-TTS models should be filtered out');
+		assert.equal(res.models[0].value, 'eleven_multilingual_v2');
+		assert.ok(requested.every((r) => r.key === 'sk_el_probe'));
+	});
+
+	it('LLM protocol registry supports OpenAI-compatible and Anthropic native /v1/messages + /v1/models', async () => {
+		assert.equal(typeof registerLlmProtocolAdapter, 'function');
+		assert.equal(resolveLlmProtocol('https://api.openai.com/v1'), 'openai-compatible');
+		assert.equal(resolveLlmProtocol('https://api.anthropic.com'), 'anthropic');
+
+		const anthropic = getLlmProtocolAdapter('https://api.anthropic.com');
+		const req = anthropic.buildChatRequest({
+			baseUrl: 'https://api.anthropic.com',
+			apiKey: 'sk-ant-test',
+			model: 'claude-3-5-haiku-latest',
+			messages: [
+				{ role: 'system', content: '你是电台主播' },
+				{ role: 'user', content: '打个招呼' },
+			],
+			maxTokens: 256,
+		});
+		assert.equal(req.url, 'https://api.anthropic.com/v1/messages');
+		assert.equal(req.headers['x-api-key'], 'sk-ant-test');
+		assert.equal(req.headers['anthropic-version'], '2023-06-01');
+		const parsedBody = JSON.parse(req.body);
+		assert.equal(parsedBody.system, '你是电台主播');
+		assert.equal(parsedBody.messages.length, 1);
+
+		const parsedRes = anthropic.parseChatResponse(
+			JSON.stringify({
+				id: 'msg_1',
+				type: 'message',
+				content: [{ type: 'text', text: '晚上好，欢迎收听。' }],
+			}),
+		);
+		assert.equal(parsedRes.content, '晚上好，欢迎收听。');
+
+		const testRes = await testLlmConnection(
+			{
+				baseUrl: 'https://api.anthropic.com',
+				apiKey: 'sk-ant-test',
+				model: 'claude-3-5-haiku-latest',
+			},
+			makeRadioConfig(),
+			{
+				fetchImpl: async (url, init) => {
+					assert.equal(String(url), 'https://api.anthropic.com/v1/messages');
+					assert.equal(init?.headers?.['x-api-key'], 'sk-ant-test');
+					return {
+						ok: true,
+						status: 200,
+						text: async () => JSON.stringify({ content: [{ type: 'text', text: '收到' }] }),
+					};
+				},
+			},
+		);
+		assert.equal(testRes.ok, true);
+		assert.equal(testRes.reply, '收到');
+	});
+
+	it('wires ElevenLabs into package.json schema and Webview declarative RADIO_TTS_PROVIDER_SPECS', () => {
+		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+		assert.ok(pkg.contributes.configuration.properties['music.radio.ttsProvider'].enum.includes('elevenlabs'));
+		assert.ok(
+			pkg.contributes.configuration.properties['music.radio.ttsProviders'].items.properties.provider.enum.includes(
+				'elevenlabs',
+			),
+		);
+		const mainSource = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSource, /const RADIO_TTS_PROVIDER_SPECS = \{/);
+		assert.match(mainSource, /RADIO_ELEVENLABS_MODELS/);
+		assert.match(mainSource, /RADIO_ELEVENLABS_VOICES/);
+		assert.match(mainSource, /key: 'elevenlabs'/);
+		assert.match(mainSource, /key: 'anthropic'/);
+	});
+});
+
+describe('Run 21 playlist switch playback integrity after AI radio intro', () => {
+	it('RadioController rethrows startMusic failures instead of swallowing them or double-calling startMusic', async () => {
+		const backend = createBackend();
+		const voice = createVoiceEngine();
+		const { controller } = createController({
+			config: makeRadioConfig({ transitionStyle: 'serial' }),
+			backend,
+			voice,
+			daily: createDailyStore({ needSlotGreeting: false, needDailyBrief: false }),
+		});
+		let startCalls = 0;
+		try {
+			await assert.rejects(
+				controller.transitionToTrack({
+					track: makeTrack('new-pl-1', '新歌单第一首'),
+					previousTrack: makeTrack('old-1', '之前的歌'),
+					context: makeContext({ label: '新歌单', isNewContext: true }),
+					wasPlaying: true,
+					startMusic: async () => {
+						startCalls += 1;
+						throw new Error('未在 macOS 资料库中找到曲目');
+					},
+				}),
+				/未在 macOS 资料库中找到曲目/,
+			);
+			assert.equal(startCalls, 1, 'startMusic must not be retried blindly when it explicitly fails');
+			assert.equal(backend.state.volume, 0.9, 'volume should still be restored on startMusic failure');
+			assert.equal(controller.getStatus().phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('guards queue index against stale pushes during radio transition and prevents JXA_OPEN_CATALOG_SONG from resuming the old track', () => {
+		const extSrc = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+		assert.match(extSrc, /const radioTransitioning = Boolean\(radioController\?\.isTransitioning\(\)\);/);
+		assert.match(extSrc, /if \(state\?\.trackId && !radioTransitioning\)/);
+		assert.match(extSrc, /const targetIndex = queue\.currentIndex;/);
+		assert.match(extSrc, /const targetTracks = \[\.\.\.queue\.items\];/);
+		assert.match(extSrc, /queue\.jump\(targetIndex\);\s*emitOptimisticTrack\(first, targetIndex\);\s*await backend\?\.setQueue\(targetTracks, targetIndex,/);
+
+		const macSrc = fs.readFileSync(path.join(ROOT, 'src/play/macos-music-backend.ts'), 'utf8');
+		assert.match(macSrc, /if \(switched && ps !== "playing"\)/, 'must only call app.play() when currentTrack actually switched');
+		assert.match(macSrc, /nativeTitle: track\.nativeTitle \|\| ''/);
+		assert.match(macSrc, /cls !== "subscriptionPlaylist" && cls !== "userPlaylist"/);
+
+		const swiftSrc = fs.readFileSync(path.join(ROOT, 'bridge/macos-music-helper.swift'), 'utf8');
+		assert.match(swiftSrc, /every user playlist/);
+		assert.match(swiftSrc, /every subscription playlist/);
+		assert.match(swiftSrc, /req\["nativeTitle"\]/);
+	});
+});
+
+describe('Run 22 Mufaced Transparent Crystal CD Jewel Case 3D Album Flow', () => {
+	it('wires crystal albumView across package.json, extension.ts, index.html, and Settings Appearance picker', () => {
+		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+		assert.ok(pkg.contributes.configuration.properties['music.albumView'].enum.includes('crystal'));
+
+		const extSrc = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+		assert.match(extSrc, /rawAlbumView === 'crystal'/);
+		assert.match(extSrc, /value: 'grid' \| 'coverflow' \| 'shelf' \| 'tape' \| 'crystal'/);
+
+		const htmlSrc = fs.readFileSync(path.join(ROOT, 'media/view/index.html'), 'utf8');
+		assert.match(htmlSrc, /<symbol id="ic-crystal"/);
+		assert.match(htmlSrc, /data-view="crystal"/);
+
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSrc, /value: 'crystal', title: '透明 CD 盒'/);
+		assert.match(mainSrc, /view === 'crystal'/);
+	});
+
+	it('replicates Mufaced isometric diagonal staircase geometry, focus pull-out, and opening spread in cfTransform', () => {
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		const start = mainSrc.indexOf('function smoothstep(');
+		const end = mainSrc.indexOf('class CoverFlow {');
+		assert.ok(start > 0 && end > start, 'cfTransform source block should exist');
+		const snippet = `const CF_HALF = 7;\n${mainSrc.slice(start, end)}\nreturn cfTransform;`;
+		const cfTransform = new Function(snippet)();
+
+		const H = 200;
+		const center = cfTransform(0, H, 'crystal', 0);
+		assert.equal(center.rx, -28);
+		assert.equal(center.ry, -41);
+		assert.equal(center.perspective, 12000);
+		assert.equal(center.scale, 1);
+		assert.equal(center.opacity, 1);
+		assert.ok(Math.abs(center.x - H * 0.33) < 0.01, 'focused crystal case pulls out +0.33*H in X');
+		assert.ok(Math.abs(center.y - H * 0.21) < 0.01, 'focused crystal case pulls out +0.21*H in Y');
+
+		const backOne = cfTransform(1, H, 'crystal', 0);
+		assert.ok(Math.abs(backOne.x - H * 0.43) < 0.01, 'k=+1 steps +0.43*H up-right');
+		assert.ok(Math.abs(backOne.y - -H * 0.37) < 0.01, 'k=+1 steps -0.37*H up-right');
+		assert.equal(backOne.z, -28);
+
+		const openingHero = cfTransform(0, H, 'crystal', 2);
+		assert.equal(openingHero.rx, -4);
+		assert.equal(openingHero.ry, -6);
+		assert.equal(openingHero.perspective, 1600);
+		assert.equal(openingHero.scale, 1.06);
+		assert.equal(openingHero.z, 72);
+		assert.equal(openingHero.opacity, 1);
+
+		const openingNeighbor = cfTransform(1, H, 'crystal', -2);
+		assert.ok(openingNeighbor.x > backOne.x + H * 0.55, 'opening spreads top-right neighbors clear');
+		assert.ok(openingNeighbor.y < backOne.y - H * 0.4, 'opening spreads top-right neighbors upward');
+		assert.equal(openingNeighbor.opacity, 0.26);
+	});
+
+	it('wires hollow crystal case layers, 3-stage CD extraction & symmetrical return, and balanced CSS', () => {
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSrc, /cf-crystal-box/);
+		assert.match(mainSrc, /cf-crystal-tray/);
+		assert.match(mainSrc, /cf-crystal-disc-overlay/);
+		assert.match(mainSrc, /cf-crystal-disc-rosette/);
+		assert.match(mainSrc, /cf-crystal-wall-top/);
+		assert.match(mainSrc, /cf-crystal-spine-thumb/);
+		assert.match(mainSrc, /cf-crystal-rail/);
+		assert.match(mainSrc, /cf-crystal-lid-lip-right/);
+		assert.match(mainSrc, /cf-crystal-info-title/);
+		assert.match(mainSrc, /function getCrystalTextures\(/);
+		assert.match(mainSrc, /function buildCrystalDiscHtml\(/);
+		assert.match(mainSrc, /function runCrystalCdReturnTransition\(/);
+		assert.match(mainSrc, /viewMode === 'crystal' && returnFly\.isCrystalCd/);
+		assert.match(mainSrc, /viewMode === 'crystal' \? 'crystal-cd'/);
+
+		const cssSrc = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+		assert.match(cssSrc, /\.cf-wrap\.is-crystal/);
+		assert.match(cssSrc, /rotateY\(-115deg\)/);
+		assert.match(cssSrc, /\.cf-crystal-info\s*\{[\s\S]*?rotateX\(-28deg\) rotateY\(-41deg\)/);
+		assert.match(cssSrc, /body\.vscode-light \.cf-wrap\.is-crystal/);
+		assert.match(cssSrc, /\.hero-crystal-disc\.crystal-cd-fly/);
+
+		let depth = 0;
+		for (const ch of cssSrc) {
+			if (ch === '{') {
+				depth += 1;
+			} else if (ch === '}') {
+				depth -= 1;
+				assert.ok(depth >= 0, 'CSS braces must never underflow');
+			}
+		}
+		assert.equal(depth, 0, 'media/view/style.css must have balanced braces');
+	});
+});
+
+describe('Run 23 Windows playback parity fixes and 3D Flow macOS performance optimizations', () => {
+	it('guards Windows daemon queue sync, optimisticTarget, jump/skip snapshots, PowerShell bridges, and MusicKit jump drift', () => {
+		const extSrc = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+		assert.match(
+			extSrc,
+			/unsubQueueSync = backend\.onQueueSync\?\.\([\s\S]{0,220}if \(radioController\?\.isTransitioning\(\)\) \{/,
+			'Windows daemon onQueueSync must not overwrite newly selected playlist during AI Radio transition',
+		);
+		assert.match(
+			extSrc,
+			/runtime\?\.id === 'windows-app' && !radioTransitioning && !!state && !state\.loading/,
+			'Windows optimisticTarget must not be cleared by stale SMTC ticks during AI Radio transition',
+		);
+		assert.match(
+			extSrc,
+			/queue\.jump\(idx\);\s*emitOptimisticTrack\(activeTrack, idx\);\s*await backend\?\.jump\(idx, targetTracks\);/,
+			'skip() must snapshot targetTracks and re-sync queue.jump inside startMusic',
+		);
+		assert.match(
+			extSrc,
+			/queue\.jump\(index\);\s*emitOptimisticTrack\(track, index\);\s*await backend\?\.jump\(index, targetTracks\);/,
+			'case jump must snapshot targetTracks and re-sync queue.jump inside startMusic',
+		);
+
+		const winBridgePs1 = fs.readFileSync(path.join(ROOT, 'bridge/windows-music-bridge.ps1'), 'utf8');
+		assert.match(
+			winBridgePs1,
+			/throw "Apple Music client did not switch to target track: \$title"/,
+			'Windows Play-Track must throw instead of calling TryPlayAsync() on the old paused track',
+		);
+		assert.match(
+			winBridgePs1,
+			/if \(\$switchedToTarget -and \$state -and \$state\.session -and \$state\.status -eq 'Paused'\)/,
+			'Windows Play-Track must only call TryPlayAsync() when the track actually switched',
+		);
+
+		const winRadioPs1 = fs.readFileSync(path.join(ROOT, 'bridge/windows-radio-audio.ps1'), 'utf8');
+		assert.match(
+			winRadioPs1,
+			/throw "mci play failed/,
+			'Windows radio MCI play must check LastError and throw on failure',
+		);
+
+		const mkSrc = fs.readFileSync(path.join(ROOT, 'src/play/musickit-backend.ts'), 'utf8');
+		assert.match(mkSrc, /const windowDrifted =/, 'MusicKitBackend.jump must detect drifted queueWindow');
+
+		const swiftSrc = fs.readFileSync(path.join(ROOT, 'bridge/macos-music-helper.swift'), 'utf8');
+		assert.doesNotMatch(
+			swiftSrc,
+			/repeat with up in\b/,
+			'AppleScript must never use reserved constant `up` as a loop variable',
+		);
+		assert.match(swiftSrc, /repeat with usrPl in \(every user playlist\)/);
+		assert.match(swiftSrc, /repeat with subPl in \(every subscription playlist\)/);
+	});
+
+	it('optimizes 3D Flow GPU layers, ambient blur fill-rate, full-bleed immersive layout, and scroll-time work', () => {
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSrc, /has-lowres-fallback/);
+		assert.match(mainSrc, /mzstatic\\\.com/);
+		assert.match(mainSrc, /function getCrystalTextures\(/);
+		assert.match(mainSrc, /scheduleSettledUpdates\(\)/);
+		assert.match(mainSrc, /this\.crystalHalf = Math\.max\(3/);
+
+		const cssSrc = fs.readFileSync(path.join(ROOT, 'media/view/style.css'), 'utf8');
+		assert.match(cssSrc, /\.cf-ambient-fallback/);
+		assert.match(cssSrc, /\.main\.is-coverflow\s*\{[\s\S]{0,160}padding:\s*0 !important/);
+		assert.match(cssSrc, /\.main\.is-coverflow \.head\s*\{[\s\S]{0,160}position:\s*absolute/);
+		assert.match(cssSrc, /\.cf-wrap\s*\{[\s\S]{0,160}border-radius:\s*0/);
+		assert.match(cssSrc, /body\.vscode-light\.is-cf-moving \.bar[\s\S]{0,120}backdrop-filter: none !important/);
+		assert.match(cssSrc, /\.cf-wrap\.is-crystal\.is-moving \.cf-crystal-wall-left/);
+		assert.match(cssSrc, /\.cf-item\.is-pool-hidden/);
+		assert.doesNotMatch(
+			cssSrc,
+			/\.cf-crystal-disc-sheen[\s\S]{0,600}mix-blend-mode:\s*screen/,
+			'Crystal CD disc overlay must not use mix-blend-mode: screen inside preserve-3d',
+		);
 	});
 });

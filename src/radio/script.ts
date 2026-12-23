@@ -1,13 +1,27 @@
 import type { Track } from '../core/model';
 import { diagnostics } from '../diagnostics';
+import {
+	extractLlmErrorMessage,
+	getLlmProtocolAdapter,
+	hasLlmPayloadError,
+	inferLlmProviderName,
+	isLocalLlmBaseUrl,
+	parseLlmResponsePayload,
+} from './llm-providers';
+import { getTtsProviderAdapter, inferTtsProviderName, isValidTtsProvider } from './tts-providers';
 import type {
 	NewsHeadline,
 	RadioConfig,
 	RadioContextInfo,
 	RadioGreetingContext,
+	RadioLlmProvider,
 	RadioSegmentKind,
+	RadioTtsProvider,
+	RadioTtsProviderProfile,
 	WeatherBrief,
 } from './types';
+
+export { inferLlmProviderName, inferTtsProviderName };
 
 export interface RadioScriptParams {
 	config: RadioConfig;
@@ -24,7 +38,7 @@ export interface RadioScriptResult {
 	segmentKind: RadioSegmentKind;
 }
 
-const LLM_TIMEOUT_MS = 12_000;
+const LLM_TIMEOUT_MS = 25_000;
 
 function determineSegmentKind(greeting: RadioGreetingContext, context: RadioContextInfo): RadioSegmentKind {
 	if (greeting.needDailyBrief) {
@@ -226,13 +240,8 @@ export function buildFallbackScript(params: RadioScriptParams): string {
 	if (greeting.needSlotGreeting) {
 		parts.push(buildGreetingSentence(config, greeting, seed));
 	}
-	if (greeting.needDailyBrief) {
-		if (greeting.weather) {
-			parts.push(buildWeatherSentence(greeting.weather, seed));
-		}
-		if (config.includeNews && greeting.news && greeting.news.length > 0) {
-			parts.push(buildNewsBlock(greeting.news, seed));
-		}
+	if (greeting.needDailyBrief && greeting.weather) {
+		parts.push(buildWeatherSentence(greeting.weather, seed));
 	}
 	if (context.isNewContext) {
 		parts.push(buildContextSentence(context, seed));
@@ -265,14 +274,6 @@ export function sanitizeSpokenScript(input: string): string {
 	text = text.replace(/\s+/g, ' ').trim();
 	text = text.replace(/^["'“”‘’「」『』]+/, '').replace(/["'“”‘’「」『』]+$/, '').trim();
 	return text;
-}
-
-function normalizeChatCompletionsUrl(baseUrl: string): string {
-	const trimmed = baseUrl.trim().replace(/\/+$/, '');
-	if (trimmed.endsWith('/chat/completions')) {
-		return trimmed;
-	}
-	return `${trimmed}/chat/completions`;
 }
 
 function createAbortError(): Error {
@@ -313,6 +314,8 @@ function lengthHintFor(segmentKind: RadioSegmentKind): string {
 			return '100到160个汉字';
 		case 'context-intro':
 			return '80到130个汉字';
+		case 'closing':
+			return '45到85个汉字';
 		default:
 			return '45到85个汉字';
 	}
@@ -363,14 +366,6 @@ function buildUserPrompt(
 		} else {
 			lines.push('- 天气：暂无可用信息（不要编造天气）');
 		}
-		if (config.includeNews && greeting.news && greeting.news.length > 0) {
-			lines.push('- 今日新闻（可自然带过，不要逐字照搬）：');
-			greeting.news.slice(0, 3).forEach((headline, index) => {
-				lines.push(`  ${index + 1}. ${headline.title}（来源：${headline.source}）`);
-			});
-		} else {
-			lines.push('- 今日新闻：无（不要编造新闻）');
-		}
 	}
 	if (context.isNewContext) {
 		lines.push(
@@ -393,28 +388,6 @@ function buildUserPrompt(
 	return lines.join('\n');
 }
 
-function extractAssistantContent(payload: unknown): string {
-	const choices = (payload as { choices?: { message?: { content?: unknown } }[] } | undefined)?.choices;
-	const content = choices?.[0]?.message?.content;
-	if (typeof content === 'string') {
-		return content;
-	}
-	if (Array.isArray(content)) {
-		return content
-			.map((part) => {
-				if (typeof part === 'string') {
-					return part;
-				}
-				if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
-					return (part as { text: string }).text;
-				}
-				return '';
-			})
-			.join(' ');
-	}
-	return '';
-}
-
 export async function generateRadioScript(params: RadioScriptParams): Promise<RadioScriptResult> {
 	const { config, greeting, context, signal } = params;
 	const segmentKind = determineSegmentKind(greeting, context);
@@ -426,11 +399,34 @@ export async function generateRadioScript(params: RadioScriptParams): Promise<Ra
 
 	const baseUrl = config.llmBaseUrl?.trim() ?? '';
 	const apiKey = config.llmApiKey?.trim() ?? '';
-	if (!baseUrl || !apiKey) {
+	if (!baseUrl || (!apiKey && !isLocalLlmBaseUrl(baseUrl))) {
+		diagnostics.info(
+			'radio-script',
+			`LLM skipped (${!baseUrl ? 'missing baseUrl' : 'missing apiKey'}), using built-in template (${segmentKind})`,
+		);
 		return fallback();
 	}
 
-	const url = normalizeChatCompletionsUrl(baseUrl);
+	const model = config.llmModel?.trim() || 'deepseek-chat';
+	const activeProvider = (config.llmProviders ?? []).find((p) => p.id === config.activeLlmProviderId);
+	const adapter = getLlmProtocolAdapter(baseUrl, activeProvider?.protocol);
+	const reqSpec = adapter.buildChatRequest({
+		baseUrl,
+		apiKey,
+		model,
+		messages: [
+			{ role: 'system', content: buildSystemPrompt(config) },
+			{ role: 'user', content: buildUserPrompt(params, segmentKind) },
+		],
+		temperature: 0.85,
+		maxTokens: 1200,
+	});
+	const url = reqSpec.url;
+	const startedAt = Date.now();
+	diagnostics.info(
+		'radio-script',
+		`LLM request start model=${model} protocol=${adapter.protocol} segment=${segmentKind} url=${url}`,
+	);
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
 	const onOuter = () => controller.abort();
@@ -439,46 +435,994 @@ export async function generateRadioScript(params: RadioScriptParams): Promise<Ra
 	}
 	const combinedSignal = controller.signal;
 	try {
-		const model = config.llmModel?.trim() || 'deepseek-chat';
-		const body = JSON.stringify({
-			model,
-			messages: [
-				{ role: 'system', content: buildSystemPrompt(config) },
-				{ role: 'user', content: buildUserPrompt(params, segmentKind) },
-			],
-			temperature: 0.85,
-			max_tokens: 420,
-		});
 		const response = await raceAbort(
 			fetch(url, {
 				method: 'POST',
-				headers: {
-					Authorization: `Bearer ${apiKey}`,
-					'Content-Type': 'application/json',
-				},
-				body,
+				headers: reqSpec.headers,
+				body: reqSpec.body,
 				signal: combinedSignal,
 			}),
 			combinedSignal,
 		);
 		if (!response || response.ok === false) {
-			throw new Error(`HTTP ${response?.status ?? 0}`);
+			const errText =
+				response && typeof response.text === 'function'
+					? await raceAbort(response.text().catch(() => ''), combinedSignal)
+					: '';
+			const errPayload = errText ? parseLlmResponsePayload(errText) : undefined;
+			const errDetail = errText ? extractLlmErrorMessage(errPayload, errText) : '';
+			throw new Error(
+				errDetail ? `HTTP ${response?.status ?? 0}: ${errDetail}` : `HTTP ${response?.status ?? 0}`,
+			);
 		}
-		const payload = await raceAbort(response.json() as Promise<unknown>, combinedSignal);
-		const raw = extractAssistantContent(payload);
-		const cleaned = sanitizeSpokenScript(raw);
+		const rawText = await raceAbort(
+			typeof response.text === 'function'
+				? response.text()
+				: response.json().then((data) => JSON.stringify(data)),
+			combinedSignal,
+		);
+		const parsedRes = adapter.parseChatResponse(rawText);
+		if (parsedRes.error) {
+			throw new Error(parsedRes.error);
+		}
+		const cleaned = sanitizeSpokenScript(parsedRes.content);
 		if (!cleaned) {
-			throw new Error('empty LLM response');
+			const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 180);
+			throw new Error(
+				parsedRes.reasoning
+					? `empty LLM content (reasoning model exhausted output tokens: ${model})`
+					: `empty LLM response${snippet ? ` (body: ${snippet})` : ' (empty body)'}`,
+			);
 		}
+		diagnostics.info(
+			'radio-script',
+			`LLM script OK (${Date.now() - startedAt}ms, ${cleaned.length} chars) model=${model} segment=${segmentKind}`,
+		);
 		return { script: cleaned, usedLlm: true, segmentKind };
 	} catch (error) {
 		if (signal?.aborted) {
+			diagnostics.info(
+				'radio-script',
+				`LLM request cancelled by caller (${Date.now() - startedAt}ms) model=${model}`,
+			);
 			throw createAbortError();
 		}
-		diagnostics.warn('radio-script', `LLM script generation failed, using template fallback: ${String(error)}`);
+		const latencyMs = Date.now() - startedAt;
+		const reason = isAbortError(error)
+			? `timeout after ${Math.round(LLM_TIMEOUT_MS / 1000)}s`
+			: error instanceof Error
+				? error.message
+				: String(error);
+		diagnostics.error(
+			'radio-script',
+			`LLM script generation failed (${latencyMs}ms) model=${model} url=${url}: ${reason} — falling back to template`,
+		);
 		return fallback();
 	} finally {
 		clearTimeout(timer);
 		signal?.removeEventListener('abort', onOuter);
 	}
+}
+
+export const MAX_PLAYLIST_PLAN_TRACKS = 24;
+const PLAYLIST_PLAN_TIMEOUT_MS = 55_000;
+
+export interface RadioPlaylistPlan {
+	key: string;
+	opening: string;
+	transitions: Record<string, string>;
+	closing: string;
+	usedLlm: boolean;
+	createdAt: number;
+}
+
+export interface RadioPlaylistPlanParams {
+	key: string;
+	config: RadioConfig;
+	tracks: readonly Track[];
+	context: RadioContextInfo;
+	greeting: RadioGreetingContext;
+	signal?: AbortSignal;
+}
+
+export function buildFallbackClosing(
+	config: RadioConfig,
+	context: RadioContextInfo,
+	lastTrack: Track | undefined,
+	seed: number,
+): string {
+	const host = config.hostName.trim() || '林溪';
+	const station = config.stationName.trim() || 'Code FM 音乐电台';
+	const label = context.label.trim();
+	const lastPart = lastTrack
+		? `刚刚这首是${lastTrack.artist || '群星'}的《${lastTrack.title}》。`
+		: '';
+	const listPart = label ? `《${label}》的全部曲目到这里就播完啦。` : '这一轮歌单到这里就全部播完啦。';
+	const farewells = [
+		`感谢你的收听，我是${station}的${host}，祝你接下来一切顺心，我们下次再见。`,
+		`谢谢你陪我听完这一程音乐，我是${host}，期待在${station}与你再次相遇。`,
+		`今天的陪伴就到这里，我是${host}，愿好音乐继续陪伴你的每一天，下次见。`,
+	];
+	return `${lastPart}${listPart}${pickVariant(farewells, seed, 11)}`;
+}
+
+export function buildFallbackPlaylistPlan(params: RadioPlaylistPlanParams): RadioPlaylistPlan {
+	const { key, config, tracks, context, greeting } = params;
+	const firstTrack = tracks[0];
+	const opening = firstTrack
+		? buildFallbackScript({
+				config,
+				track: firstTrack,
+				context: { ...context, isNewContext: true },
+				greeting,
+			})
+		: '';
+	const transitions: Record<string, string> = {};
+	const plainGreeting: RadioGreetingContext = {
+		...greeting,
+		needSlotGreeting: false,
+		needDailyBrief: false,
+	};
+	for (let i = 1; i < tracks.length; i += 1) {
+		transitions[tracks[i].id] = buildFallbackScript({
+			config,
+			track: tracks[i],
+			previousTrack: tracks[i - 1],
+			context: { ...context, isNewContext: false },
+			greeting: plainGreeting,
+		});
+	}
+	const lastTrack = tracks[tracks.length - 1];
+	const closing = buildFallbackClosing(
+		config,
+		context,
+		lastTrack,
+		hashSeed(`${key}|${lastTrack?.id ?? ''}|closing`),
+	);
+	return {
+		key,
+		opening,
+		transitions,
+		closing,
+		usedLlm: false,
+		createdAt: Date.now(),
+	};
+}
+
+function buildPlaylistPlanSystemPrompt(config: RadioConfig): string {
+	const host = config.hostName.trim() || '林溪';
+	const station = config.stationName.trim() || 'Code FM 音乐电台';
+	return (
+		`你是${station}的电台主持人${host}。请为接下来按顺序播放的整份歌单一次性编写连贯、温暖、有节奏感的中文电台节目串词。` +
+		'请严格输出合法 JSON 对象，不要包含 Markdown 代码块、解释或多余文字。' +
+		'JSON 结构必须为：{"opening":"开场词","transitions":["第1首到第2首的衔接词",...],"closing":"最后一首歌播完后的告别语"}。' +
+		'要求：每段文案均为可直接朗读的纯中文口语正文，不要列表符号、表情符号、括号舞台提示；不要播报新闻；不要编造没有提供的事实；各段衔接自然不重复。'
+	);
+}
+
+function buildPlaylistPlanUserPrompt(params: RadioPlaylistPlanParams): string {
+	const { config, tracks, context, greeting } = params;
+	const lines: string[] = [];
+	lines.push(`电台名称：${config.stationName || 'Code FM 音乐电台'}；主持人：${config.hostName || '林溪'}`);
+	if (greeting.needSlotGreeting) {
+		const slotLabel = greeting.slot === 'morning' ? '早晨' : greeting.slot === 'afternoon' ? '下午' : '晚间';
+		lines.push(`时段问候：${slotLabel}（${greeting.dateText} ${greeting.weekdayText} ${greeting.timeText}）`);
+	}
+	if (greeting.needDailyBrief && greeting.weather) {
+		const w = greeting.weather;
+		const temps: string[] = [];
+		if (w.minTempC !== undefined) {
+			temps.push(`最低${Math.round(w.minTempC)}度`);
+		}
+		if (w.maxTempC !== undefined) {
+			temps.push(`最高${Math.round(w.maxTempC)}度`);
+		}
+		lines.push(
+			`天气：${w.city}，${w.condition}，当前${Math.round(w.tempC)}度` +
+				(temps.length ? `，${temps.join('，')}` : '') +
+				(w.tip ? `，建议：${w.tip}` : ''),
+		);
+	}
+	lines.push(`当前播放列表：${context.label || '当前歌单'}（共 ${tracks.length} 首，请严格按以下播放顺序编写）：`);
+	tracks.forEach((track, idx) => {
+		const albumPart = track.album && track.album !== track.title ? `（专辑：${track.album}）` : '';
+		lines.push(`${idx + 1}. ${track.artist || '群星'} - 《${track.title}》${albumPart}`);
+	});
+	lines.push('');
+	lines.push('字段要求：');
+	lines.push(
+		`- opening：开场词（${greeting.needSlotGreeting || greeting.needDailyBrief ? '90到160字，包含问候、天气（如有）、歌单介绍，并自然引出第1首歌' : '50到100字，简短介绍歌单并自然引出第1首歌'}）。`,
+	);
+	lines.push(
+		`- transitions：长度必须恰好为 ${Math.max(0, tracks.length - 1)} 的字符串数组；第 i 项（从0开始）是播完第 i+1 首后、引出第 i+2 首的衔接词（每段30到65字，承上启下，风格不雷同）。`,
+	);
+	lines.push('- closing：播完最后一首歌后的告别语（40到85字，温暖收尾并期待下次相见）。');
+	lines.push('请直接输出 JSON：');
+	return lines.join('\n');
+}
+
+function parsePlaylistPlanJson(rawContent: string): {
+	opening?: string;
+	transitions?: unknown[];
+	closing?: string;
+} | undefined {
+	const cleaned = (rawContent || '')
+		.trim()
+		.replace(/^```(?:json)?\s*/i, '')
+		.replace(/\s*```$/i, '')
+		.trim();
+	if (!cleaned) {
+		return undefined;
+	}
+	try {
+		const parsed = JSON.parse(cleaned);
+		if (parsed && typeof parsed === 'object') {
+			return parsed as { opening?: string; transitions?: unknown[]; closing?: string };
+		}
+	} catch {
+		// Try extracting outermost JSON object
+	}
+	const start = cleaned.indexOf('{');
+	const end = cleaned.lastIndexOf('}');
+	if (start >= 0 && end > start) {
+		try {
+			const parsed = JSON.parse(cleaned.slice(start, end + 1));
+			if (parsed && typeof parsed === 'object') {
+				return parsed as { opening?: string; transitions?: unknown[]; closing?: string };
+			}
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+export async function generatePlaylistRadioPlan(
+	params: RadioPlaylistPlanParams,
+): Promise<RadioPlaylistPlan> {
+	const { key, config, tracks, signal } = params;
+	const fallback = () => buildFallbackPlaylistPlan(params);
+
+	if (signal?.aborted) {
+		throw createAbortError();
+	}
+	if (!tracks.length) {
+		return fallback();
+	}
+
+	const baseUrl = config.llmBaseUrl?.trim() ?? '';
+	const apiKey = config.llmApiKey?.trim() ?? '';
+	if (!baseUrl || (!apiKey && !isLocalLlmBaseUrl(baseUrl))) {
+		diagnostics.info(
+			'radio-script',
+			`playlist LLM plan skipped (${!baseUrl ? 'missing baseUrl' : 'missing apiKey'}), using built-in template (${tracks.length} tracks)`,
+		);
+		return fallback();
+	}
+
+	const model = config.llmModel?.trim() || 'deepseek-chat';
+	const activeProvider = (config.llmProviders ?? []).find((p) => p.id === config.activeLlmProviderId);
+	const adapter = getLlmProtocolAdapter(baseUrl, activeProvider?.protocol);
+	const maxTokens = Math.min(4096, Math.max(1400, tracks.length * 140 + 600));
+	const reqSpec = adapter.buildChatRequest({
+		baseUrl,
+		apiKey,
+		model,
+		messages: [
+			{ role: 'system', content: buildPlaylistPlanSystemPrompt(config) },
+			{ role: 'user', content: buildPlaylistPlanUserPrompt(params) },
+		],
+		temperature: 0.85,
+		maxTokens,
+	});
+	const url = reqSpec.url;
+	const startedAt = Date.now();
+	diagnostics.info(
+		'radio-script',
+		`playlist LLM plan start: tracks=${tracks.length} model=${model} protocol=${adapter.protocol} url=${url}`,
+	);
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), PLAYLIST_PLAN_TIMEOUT_MS);
+	const onOuter = () => controller.abort();
+	if (signal) {
+		signal.addEventListener('abort', onOuter, { once: true });
+	}
+	const combinedSignal = controller.signal;
+	try {
+		const response = await raceAbort(
+			fetch(url, {
+				method: 'POST',
+				headers: reqSpec.headers,
+				body: reqSpec.body,
+				signal: combinedSignal,
+			}),
+			combinedSignal,
+		);
+		if (!response || response.ok === false) {
+			const errText =
+				response && typeof response.text === 'function'
+					? await raceAbort(response.text().catch(() => ''), combinedSignal)
+					: '';
+			const errPayload = errText ? parseLlmResponsePayload(errText) : undefined;
+			const errDetail = errText ? extractLlmErrorMessage(errPayload, errText) : '';
+			throw new Error(
+				errDetail ? `HTTP ${response?.status ?? 0}: ${errDetail}` : `HTTP ${response?.status ?? 0}`,
+			);
+		}
+		const rawText = await raceAbort(
+			typeof response.text === 'function'
+				? response.text()
+				: response.json().then((data) => JSON.stringify(data)),
+			combinedSignal,
+		);
+		const parsedRes = adapter.parseChatResponse(rawText);
+		if (parsedRes.error) {
+			throw new Error(parsedRes.error);
+		}
+		const rawContent = parsedRes.content;
+		const parsed = parsePlaylistPlanJson(rawContent);
+		if (!parsed) {
+			const snippet = rawContent.replace(/\s+/g, ' ').trim().slice(0, 180);
+			throw new Error(
+				snippet
+					? `invalid playlist JSON from LLM (${snippet})`
+					: 'empty playlist JSON from LLM',
+			);
+		}
+		const fb = fallback();
+		const opening = sanitizeSpokenScript(typeof parsed.opening === 'string' ? parsed.opening : '') || fb.opening;
+		const closing = sanitizeSpokenScript(typeof parsed.closing === 'string' ? parsed.closing : '') || fb.closing;
+		const rawTransitions = Array.isArray(parsed.transitions) ? parsed.transitions : [];
+		const transitions: Record<string, string> = {};
+		let llmFilled = 0;
+		for (let i = 1; i < tracks.length; i += 1) {
+			const candidate = rawTransitions[i - 1];
+			const cleaned = typeof candidate === 'string' ? sanitizeSpokenScript(candidate) : '';
+			if (cleaned) {
+				transitions[tracks[i].id] = cleaned;
+				llmFilled += 1;
+			} else {
+				transitions[tracks[i].id] = fb.transitions[tracks[i].id];
+			}
+		}
+		const usedLlm =
+			Boolean(typeof parsed.opening === 'string' && sanitizeSpokenScript(parsed.opening)) ||
+			llmFilled > 0 ||
+			Boolean(typeof parsed.closing === 'string' && sanitizeSpokenScript(parsed.closing));
+		if (!usedLlm) {
+			throw new Error('LLM playlist JSON contained no usable scripts');
+		}
+		diagnostics.info(
+			'radio-script',
+			`playlist LLM plan OK (${Date.now() - startedAt}ms) model=${model} tracks=${tracks.length} transitions=${llmFilled}/${Math.max(0, tracks.length - 1)}`,
+		);
+		return {
+			key,
+			opening,
+			transitions,
+			closing,
+			usedLlm: true,
+			createdAt: Date.now(),
+		};
+	} catch (error) {
+		if (signal?.aborted) {
+			diagnostics.info(
+				'radio-script',
+				`playlist LLM plan cancelled (${Date.now() - startedAt}ms) model=${model}`,
+			);
+			throw createAbortError();
+		}
+		const latencyMs = Date.now() - startedAt;
+		const reason = isAbortError(error)
+			? `timeout after ${Math.round(PLAYLIST_PLAN_TIMEOUT_MS / 1000)}s`
+			: error instanceof Error
+				? error.message
+				: String(error);
+		diagnostics.error(
+			'radio-script',
+			`playlist LLM plan failed (${latencyMs}ms) model=${model} url=${url}: ${reason} — falling back to template`,
+		);
+		return fallback();
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener('abort', onOuter);
+	}
+}
+
+export interface RadioLlmTestRequest {
+	providerId?: string;
+	baseUrl?: string;
+	apiKey?: string;
+	model?: string;
+}
+
+export interface RadioLlmTestResult {
+	ok: boolean;
+	providerId?: string;
+	model: string;
+	latencyMs: number;
+	reply?: string;
+	summary: string;
+	error?: string;
+}
+
+export async function testLlmConnection(
+	request: RadioLlmTestRequest,
+	savedConfig: RadioConfig,
+	opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<RadioLlmTestResult> {
+	const providerId = request.providerId?.trim() || undefined;
+	const savedProviders = Array.isArray(savedConfig.llmProviders) ? savedConfig.llmProviders : [];
+	const matchedProvider = providerId
+		? savedProviders.find((item) => item.id === providerId)
+		: undefined;
+	const requestedBaseUrl = request.baseUrl?.trim() || '';
+	const baseUrl =
+		requestedBaseUrl ||
+		matchedProvider?.baseUrl?.trim() ||
+		savedConfig.llmBaseUrl?.trim() ||
+		'';
+	const normBase = baseUrl.replace(/\/+$/, '').toLowerCase();
+	const matchedByUrl =
+		!matchedProvider && normBase
+			? savedProviders.find(
+					(item) => item.baseUrl.trim().replace(/\/+$/, '').toLowerCase() === normBase,
+				)
+			: undefined;
+	const sameAsLegacyBase =
+		!requestedBaseUrl ||
+		(!!normBase && normBase === (savedConfig.llmBaseUrl || '').trim().replace(/\/+$/, '').toLowerCase());
+	const apiKey =
+		request.apiKey?.trim() ||
+		matchedProvider?.apiKey?.trim() ||
+		matchedByUrl?.apiKey?.trim() ||
+		(sameAsLegacyBase && (!providerId || providerId === 'default')
+			? savedConfig.llmApiKey?.trim() || ''
+			: '');
+	const model =
+		request.model?.trim() ||
+		matchedProvider?.model?.trim() ||
+		savedConfig.llmModel?.trim() ||
+		'deepseek-chat';
+
+	if (!baseUrl) {
+		diagnostics.error('radio-llm', `LLM test aborted: missing Base URL (model=${model})`);
+		return {
+			ok: false,
+			providerId,
+			model,
+			latencyMs: 0,
+			summary: '测试失败：请先填写大模型 Base URL',
+			error: '缺少 Base URL',
+		};
+	}
+	if (!apiKey && !isLocalLlmBaseUrl(baseUrl)) {
+		diagnostics.error('radio-llm', `LLM test aborted: missing API Key (model=${model} url=${baseUrl})`);
+		return {
+			ok: false,
+			providerId,
+			model,
+			latencyMs: 0,
+			summary: '测试失败：请先填写该提供者的 API Key',
+			error: '缺少 API Key',
+		};
+	}
+
+	const adapter = getLlmProtocolAdapter(baseUrl, matchedProvider?.protocol ?? matchedByUrl?.protocol);
+	const reqSpec = adapter.buildChatRequest({
+		baseUrl,
+		apiKey,
+		model,
+		messages: [{ role: 'user', content: '请仅回复“收到”两个字。' }],
+		temperature: 0,
+		maxTokens: 128,
+	});
+	const url = reqSpec.url;
+	const timeoutMs = opts.timeoutMs ?? 25_000;
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const startedAt = Date.now();
+	diagnostics.info(
+		'radio-llm',
+		`LLM test start model=${model} protocol=${adapter.protocol} url=${url} hasKey=${Boolean(apiKey)}`,
+	);
+	try {
+		const response = await fetchImpl(url, {
+			method: 'POST',
+			headers: { Accept: 'application/json', ...reqSpec.headers },
+			body: reqSpec.body,
+			signal: controller.signal,
+		});
+		const latencyMs = Math.max(1, Date.now() - startedAt);
+		const rawText = await response.text().catch(() => '');
+		const payload = parseLlmResponsePayload(rawText);
+		if (!response.ok) {
+			const detail = extractLlmErrorMessage(payload, rawText);
+			const error = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`;
+			const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 200);
+			diagnostics.error(
+				'radio-llm',
+				`LLM test FAILED (${latencyMs}ms) model=${model} url=${url}: ${error}`,
+				snippet && snippet !== detail ? `raw: ${snippet}` : undefined,
+			);
+			return {
+				ok: false,
+				providerId,
+				model,
+				latencyMs,
+				summary: `测试失败：${error}`,
+				error,
+			};
+		}
+		const parsedRes = adapter.parseChatResponse(rawText);
+		if (parsedRes.error || hasLlmPayloadError(payload)) {
+			const detail = parsedRes.error || extractLlmErrorMessage(payload, rawText) || '服务端返回错误';
+			diagnostics.error(
+				'radio-llm',
+				`LLM test HTTP 200 error (${latencyMs}ms) model=${model} url=${url}: ${detail}`,
+			);
+			return {
+				ok: false,
+				providerId,
+				model,
+				latencyMs,
+				summary: `测试失败：${detail}`,
+				error: detail,
+			};
+		}
+		const reply = (parsedRes.content || parsedRes.reasoning || '').replace(/\s+/g, ' ').trim();
+		const hasChoices =
+			Array.isArray((payload as { choices?: unknown[] } | undefined)?.choices) ||
+			Array.isArray((payload as { content?: unknown[] } | undefined)?.content);
+		if (!reply && !hasChoices) {
+			const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 200);
+			const contentType = response.headers?.get?.('content-type') || '';
+			diagnostics.error(
+				'radio-llm',
+				`LLM test unexpected response (${latencyMs}ms) model=${model} url=${url} status=${response.status}${contentType ? ` content-type=${contentType}` : ''}: ${snippet || '<empty body>'}`,
+			);
+			const detail = snippet ? `响应格式异常：${snippet.slice(0, 120)}` : '接口返回空响应体';
+			return {
+				ok: false,
+				providerId,
+				model,
+				latencyMs,
+				summary: `测试失败：${detail}`,
+				error: detail,
+			};
+		}
+		const preview = reply.length > 24 ? `${reply.slice(0, 24)}…` : reply;
+		diagnostics.info(
+			'radio-llm',
+			`LLM test OK (${latencyMs}ms) model=${model}${preview ? ` reply="${preview}"` : ''}`,
+		);
+		return {
+			ok: true,
+			providerId,
+			model,
+			latencyMs,
+			reply: preview,
+			summary: preview
+				? `模型响应正常（${latencyMs} ms）· 回复：“${preview}”`
+				: `模型响应正常（${latencyMs} ms）`,
+		};
+	} catch (error) {
+		const latencyMs = Math.max(1, Date.now() - startedAt);
+		const cause =
+			error instanceof Error && (error as { cause?: unknown }).cause
+				? String((error as { cause?: unknown }).cause)
+				: '';
+		const msg =
+			isAbortError(error)
+				? `请求超时（${Math.round(timeoutMs / 1000)}s）`
+				: error instanceof Error
+					? error.message
+					: String(error);
+		diagnostics.error(
+			'radio-llm',
+			`LLM test exception (${latencyMs}ms) model=${model} url=${url}: ${msg}`,
+			cause ? `cause: ${cause}` : undefined,
+		);
+		return {
+			ok: false,
+			providerId,
+			model,
+			latencyMs,
+			summary: `测试失败：${msg}`,
+			error: msg,
+		};
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+export interface RadioLlmProviderPatch {
+	id: string;
+	name?: string;
+	baseUrl?: string;
+	apiKey?: string | null;
+	model?: string;
+	clearApiKey?: boolean;
+}
+
+export function normalizeLlmProviders(raw: unknown): RadioLlmProvider[] {
+	if (!Array.isArray(raw)) {
+		return [];
+	}
+	const out: RadioLlmProvider[] = [];
+	const seen = new Set<string>();
+	for (let i = 0; i < raw.length; i += 1) {
+		const item = raw[i];
+		if (!item || typeof item !== 'object') {
+			continue;
+		}
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `llm-${i + 1}`;
+		if (seen.has(id)) {
+			continue;
+		}
+		seen.add(id);
+		const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
+		const model = typeof rec.model === 'string' ? rec.model.trim() : '';
+		const apiKey = typeof rec.apiKey === 'string' ? rec.apiKey.trim() : '';
+		const name =
+			typeof rec.name === 'string' && rec.name.trim()
+				? rec.name.trim()
+				: inferLlmProviderName(baseUrl);
+		out.push({ id, name, baseUrl, apiKey, model });
+	}
+	return out;
+}
+
+export function mergeLlmProvidersPatch(
+	current: {
+		llmProviders: readonly RadioLlmProvider[];
+		activeLlmProviderId: string;
+		llmBaseUrl: string;
+		llmApiKey: string;
+		llmModel: string;
+	},
+	patch: {
+		llmProviders?: RadioLlmProviderPatch[];
+		activeLlmProviderId?: string;
+		llmBaseUrl?: string;
+		llmModel?: string;
+		llmApiKey?: string | null;
+		clearLlmApiKey?: boolean;
+	},
+): {
+	llmProviders: RadioLlmProvider[];
+	activeLlmProviderId: string;
+	llmBaseUrl: string;
+	llmApiKey: string;
+	llmModel: string;
+} {
+	const existingById = new Map<string, RadioLlmProvider>();
+	for (const item of current.llmProviders) {
+		existingById.set(item.id, item);
+	}
+
+	const resolvePatchedSecret = (
+		existingKey: string,
+		incoming: string | null | undefined,
+		clear?: boolean,
+	): string => {
+		if (clear || incoming === null || incoming === '') {
+			return '';
+		}
+		if (typeof incoming === 'string') {
+			const trimmed = incoming.trim();
+			if (!trimmed) {
+				return existingKey;
+			}
+			if (trimmed === '__CLEAR__' || trimmed === '__clear__') {
+				return '';
+			}
+			return trimmed;
+		}
+		return existingKey;
+	};
+
+	let nextProviders: RadioLlmProvider[];
+	if (Array.isArray(patch.llmProviders)) {
+		const seen = new Set<string>();
+		nextProviders = [];
+		for (let i = 0; i < patch.llmProviders.length; i += 1) {
+			const item = patch.llmProviders[i];
+			if (!item || typeof item !== 'object') {
+				continue;
+			}
+			const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `llm-${i + 1}`;
+			if (seen.has(id)) {
+				continue;
+			}
+			seen.add(id);
+			const prev = existingById.get(id);
+			const baseUrl =
+				typeof item.baseUrl === 'string' ? item.baseUrl.trim() : (prev?.baseUrl ?? '');
+			const model =
+				typeof item.model === 'string' ? item.model.trim() : (prev?.model ?? '');
+			const fallbackKey =
+				prev?.apiKey ??
+				(current.llmProviders.length === 0 &&
+				(id === 'default' || (baseUrl && baseUrl === current.llmBaseUrl.trim()))
+					? current.llmApiKey
+					: '');
+			const apiKey = resolvePatchedSecret(fallbackKey, item.apiKey, item.clearApiKey);
+			const name =
+				typeof item.name === 'string' && item.name.trim()
+					? item.name.trim()
+					: prev?.name || inferLlmProviderName(baseUrl);
+			nextProviders.push({ id, name, baseUrl, apiKey, model });
+		}
+	} else {
+		nextProviders = current.llmProviders.map((item) => ({ ...item }));
+	}
+
+	let nextActiveId =
+		typeof patch.activeLlmProviderId === 'string'
+			? patch.activeLlmProviderId.trim()
+			: current.activeLlmProviderId.trim();
+	if (nextProviders.length > 0) {
+		if (!nextProviders.some((p) => p.id === nextActiveId)) {
+			nextActiveId = nextProviders[0].id;
+		}
+		const activeIdx = nextProviders.findIndex((p) => p.id === nextActiveId);
+		const active = { ...nextProviders[activeIdx] };
+		if (!Array.isArray(patch.llmProviders) && patch.activeLlmProviderId === undefined) {
+			if (typeof patch.llmBaseUrl === 'string') {
+				active.baseUrl = patch.llmBaseUrl.trim();
+			}
+			if (typeof patch.llmModel === 'string') {
+				active.model = patch.llmModel.trim();
+			}
+			active.apiKey = resolvePatchedSecret(active.apiKey, patch.llmApiKey, patch.clearLlmApiKey);
+			nextProviders[activeIdx] = active;
+		}
+		return {
+			llmProviders: nextProviders,
+			activeLlmProviderId: active.id,
+			llmBaseUrl: active.baseUrl,
+			llmApiKey: active.apiKey,
+			llmModel: active.model || 'deepseek-chat',
+		};
+	}
+
+	const nextBaseUrl =
+		typeof patch.llmBaseUrl === 'string'
+			? patch.llmBaseUrl.trim()
+			: Array.isArray(patch.llmProviders)
+				? ''
+				: current.llmBaseUrl;
+	const nextModel =
+		typeof patch.llmModel === 'string'
+			? patch.llmModel.trim()
+			: Array.isArray(patch.llmProviders)
+				? 'deepseek-chat'
+				: current.llmModel;
+	const nextApiKey = Array.isArray(patch.llmProviders)
+		? ''
+		: resolvePatchedSecret(current.llmApiKey, patch.llmApiKey, patch.clearLlmApiKey);
+	return {
+		llmProviders: [],
+		activeLlmProviderId: '',
+		llmBaseUrl: nextBaseUrl,
+		llmApiKey: nextApiKey,
+		llmModel: nextModel,
+	};
+}
+
+export interface RadioTtsProviderPatch {
+	id: string;
+	name?: string;
+	provider?: RadioTtsProvider;
+	baseUrl?: string;
+	apiKey?: string | null;
+	region?: string;
+	model?: string;
+	voice?: string;
+	style?: string;
+	clearApiKey?: boolean;
+}
+
+function normalizeTtsProviderKind(raw: unknown): RadioTtsProvider {
+	return isValidTtsProvider(raw) ? raw : 'edge';
+}
+
+export function normalizeTtsProviders(raw: unknown): RadioTtsProviderProfile[] {
+	if (!Array.isArray(raw)) {
+		return [];
+	}
+	const out: RadioTtsProviderProfile[] = [];
+	const seen = new Set<string>();
+	for (let i = 0; i < raw.length; i += 1) {
+		const item = raw[i];
+		if (!item || typeof item !== 'object') {
+			continue;
+		}
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `tts-${i + 1}`;
+		if (seen.has(id)) {
+			continue;
+		}
+		seen.add(id);
+		const provider = normalizeTtsProviderKind(rec.provider);
+		const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
+		const apiKey = typeof rec.apiKey === 'string' ? rec.apiKey.trim() : '';
+		const region = typeof rec.region === 'string' ? rec.region.trim() : 'eastasia';
+		const model = typeof rec.model === 'string' ? rec.model.trim() : '';
+		const voice = typeof rec.voice === 'string' ? rec.voice.trim() : '';
+		const style = typeof rec.style === 'string' ? rec.style.trim() : '';
+		const name =
+			typeof rec.name === 'string' && rec.name.trim()
+				? rec.name.trim()
+				: inferTtsProviderName(provider, baseUrl);
+		out.push({ id, name, provider, baseUrl, apiKey, region, model, voice, style });
+	}
+	return out;
+}
+
+export function mergeTtsProvidersPatch(
+	current: {
+		ttsProviders: readonly RadioTtsProviderProfile[];
+		activeTtsProviderId: string;
+		ttsProvider: RadioTtsProvider;
+		ttsBaseUrl: string;
+		ttsApiKey: string;
+		ttsRegion: string;
+		ttsModel: string;
+		ttsVoice: string;
+		ttsStyle: string;
+	},
+	patch: {
+		ttsProviders?: RadioTtsProviderPatch[];
+		activeTtsProviderId?: string;
+		ttsProvider?: RadioTtsProvider;
+		ttsBaseUrl?: string;
+		ttsApiKey?: string | null;
+		ttsRegion?: string;
+		ttsModel?: string;
+		ttsVoice?: string;
+		ttsStyle?: string;
+		clearTtsApiKey?: boolean;
+	},
+): {
+	ttsProviders: RadioTtsProviderProfile[];
+	activeTtsProviderId: string;
+	ttsProvider: RadioTtsProvider;
+	ttsBaseUrl: string;
+	ttsApiKey: string;
+	ttsRegion: string;
+	ttsModel: string;
+	ttsVoice: string;
+	ttsStyle: string;
+} {
+	const existingById = new Map<string, RadioTtsProviderProfile>();
+	for (const item of current.ttsProviders) {
+		existingById.set(item.id, item);
+	}
+
+	const resolveSecret = (
+		existingKey: string,
+		incoming: string | null | undefined,
+		clear?: boolean,
+	): string => {
+		if (clear || incoming === null || incoming === '') {
+			return '';
+		}
+		if (typeof incoming === 'string') {
+			const trimmed = incoming.trim();
+			if (!trimmed) {
+				return existingKey;
+			}
+			if (trimmed === '__CLEAR__' || trimmed === '__clear__') {
+				return '';
+			}
+			return trimmed;
+		}
+		return existingKey;
+	};
+
+	let nextProviders: RadioTtsProviderProfile[];
+	if (Array.isArray(patch.ttsProviders)) {
+		const seen = new Set<string>();
+		nextProviders = [];
+		for (let i = 0; i < patch.ttsProviders.length; i += 1) {
+			const item = patch.ttsProviders[i];
+			if (!item || typeof item !== 'object') {
+				continue;
+			}
+			const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `tts-${i + 1}`;
+			if (seen.has(id)) {
+				continue;
+			}
+			seen.add(id);
+			const prev = existingById.get(id);
+			const provider = item.provider
+				? normalizeTtsProviderKind(item.provider)
+				: (prev?.provider ?? 'edge');
+			const baseUrl =
+				typeof item.baseUrl === 'string' ? item.baseUrl.trim() : (prev?.baseUrl ?? '');
+			const region =
+				typeof item.region === 'string' ? item.region.trim() : (prev?.region ?? 'eastasia');
+			const model =
+				typeof item.model === 'string' ? item.model.trim() : (prev?.model ?? '');
+			const voice =
+				typeof item.voice === 'string' ? item.voice.trim() : (prev?.voice ?? '');
+			const style =
+				typeof item.style === 'string' ? item.style.trim() : (prev?.style ?? '');
+			const fallbackKey =
+				prev?.apiKey ??
+				(current.ttsProviders.length === 0 && (id === 'default-tts' || provider === current.ttsProvider)
+					? current.ttsApiKey
+					: '');
+			const apiKey = resolveSecret(fallbackKey, item.apiKey, item.clearApiKey);
+			const name =
+				typeof item.name === 'string' && item.name.trim()
+					? item.name.trim()
+					: prev?.name || inferTtsProviderName(provider, baseUrl);
+			nextProviders.push({ id, name, provider, baseUrl, apiKey, region, model, voice, style });
+		}
+	} else {
+		nextProviders = current.ttsProviders.map((item) => ({ ...item }));
+	}
+
+	let nextActiveId =
+		typeof patch.activeTtsProviderId === 'string'
+			? patch.activeTtsProviderId.trim()
+			: current.activeTtsProviderId.trim();
+	if (nextProviders.length > 0) {
+		if (!nextProviders.some((p) => p.id === nextActiveId)) {
+			nextActiveId = nextProviders[0].id;
+		}
+		const activeIdx = nextProviders.findIndex((p) => p.id === nextActiveId);
+		const active = { ...nextProviders[activeIdx] };
+		if (!Array.isArray(patch.ttsProviders) && patch.activeTtsProviderId === undefined) {
+			if (patch.ttsProvider) {
+				active.provider = normalizeTtsProviderKind(patch.ttsProvider);
+			}
+			if (typeof patch.ttsBaseUrl === 'string') {
+				active.baseUrl = patch.ttsBaseUrl.trim();
+			}
+			if (typeof patch.ttsRegion === 'string') {
+				active.region = patch.ttsRegion.trim();
+			}
+			if (typeof patch.ttsModel === 'string') {
+				active.model = patch.ttsModel.trim();
+			}
+			if (typeof patch.ttsVoice === 'string') {
+				active.voice = patch.ttsVoice.trim();
+			}
+			if (typeof patch.ttsStyle === 'string') {
+				active.style = patch.ttsStyle.trim();
+			}
+			active.apiKey = resolveSecret(active.apiKey, patch.ttsApiKey, patch.clearTtsApiKey);
+			nextProviders[activeIdx] = active;
+		}
+		return {
+			ttsProviders: nextProviders,
+			activeTtsProviderId: active.id,
+			ttsProvider: active.provider,
+			ttsBaseUrl: active.baseUrl,
+			ttsApiKey: active.apiKey,
+			ttsRegion: active.region || 'eastasia',
+			ttsModel: active.model || getTtsProviderAdapter(active.provider).defaultModel,
+			ttsVoice: active.voice,
+			ttsStyle: active.style,
+		};
+	}
+
+	return {
+		ttsProviders: [],
+		activeTtsProviderId: '',
+		ttsProvider: patch.ttsProvider ? normalizeTtsProviderKind(patch.ttsProvider) : current.ttsProvider,
+		ttsBaseUrl: typeof patch.ttsBaseUrl === 'string' ? patch.ttsBaseUrl.trim() : current.ttsBaseUrl,
+		ttsApiKey: resolveSecret(current.ttsApiKey, patch.ttsApiKey, patch.clearTtsApiKey),
+		ttsRegion: typeof patch.ttsRegion === 'string' ? patch.ttsRegion.trim() : current.ttsRegion,
+		ttsModel: typeof patch.ttsModel === 'string' ? patch.ttsModel.trim() : current.ttsModel,
+		ttsVoice: typeof patch.ttsVoice === 'string' ? patch.ttsVoice.trim() : current.ttsVoice,
+		ttsStyle: typeof patch.ttsStyle === 'string' ? patch.ttsStyle.trim() : current.ttsStyle,
+	};
 }

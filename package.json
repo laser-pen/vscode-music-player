@@ -104,8 +104,8 @@
         },
         "music.albumView": {
           "type": "string",
-          "enum": ["grid", "coverflow", "shelf", "tape"],
-          "enumDescriptions": ["Grid of covers", "3D Cover Flow carousel", "3D Physical Record Shelf", "QQ Music style Cassette Tape Cover Flow"],
+          "enum": ["grid", "coverflow", "shelf", "tape", "crystal"],
+          "enumDescriptions": ["Grid of covers", "3D Cover Flow carousel", "3D Physical Record Shelf", "QQ Music style Cassette Tape Cover Flow", "3D Transparent Crystal CD Jewel Case Flow"],
           "default": "grid",
           "description": "How the albums page lays out covers."
         },
@@ -136,7 +136,7 @@
         "music.radio.enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable AI Radio mode: DJ intros, daily greeting, weather and news briefing between tracks."
+          "description": "Enable AI Radio mode: DJ opening, playlist track transitions, weather greeting and closing farewell."
         },
         "music.radio.transitionStyle": {
           "type": "string",
@@ -195,11 +195,32 @@
           "default": "deepseek-chat",
           "description": "Model name for AI Radio script generation."
         },
+        "music.radio.llmProviders": {
+          "type": "array",
+          "default": [],
+          "description": "Multiple OpenAI-compatible LLM provider profiles for AI Radio script generation.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "baseUrl": { "type": "string" },
+              "apiKey": { "type": "string" },
+              "model": { "type": "string" }
+            },
+            "required": ["id", "name", "baseUrl", "model"]
+          }
+        },
+        "music.radio.activeLlmProviderId": {
+          "type": "string",
+          "default": "",
+          "description": "ID of the currently active LLM provider profile in music.radio.llmProviders."
+        },
         "music.radio.ttsProvider": {
           "type": "string",
-          "enum": ["edge", "azure", "google", "dashscope", "openai", "system"],
+          "enum": ["edge", "azure", "google", "dashscope", "elevenlabs", "openai", "system"],
           "default": "edge",
-          "description": "TTS provider for AI Radio narration: edge (free Microsoft neural voices, recommended), azure (500k free chars/mo with SSML emotion), google (1M free chars/mo), dashscope (Alibaba Cloud DashScope / Qwen native TTS), openai (standard OpenAI-compatible /audio/speech endpoints), or system (local OS voice)."
+          "description": "TTS provider for AI Radio narration: edge (free Microsoft neural voices, recommended), azure (500k free chars/mo with SSML emotion), google (1M free chars/mo), dashscope (Alibaba Cloud DashScope / Qwen native TTS), elevenlabs (ElevenLabs natural multilingual voices), openai (standard OpenAI-compatible /audio/speech endpoints), or system (local OS voice)."
         },
         "music.radio.ttsRegion": {
           "type": "string",
@@ -230,6 +251,34 @@
           "type": "string",
           "default": "",
           "description": "Voice name, e.g. alloy, nova, Microsoft Yaoyao, Tingting; blank auto-picks a natural Chinese voice."
+        },
+        "music.radio.ttsProviders": {
+          "type": "array",
+          "default": [],
+          "description": "Multiple TTS provider profiles for AI Radio voice synthesis.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "provider": {
+                "type": "string",
+                "enum": ["edge", "azure", "google", "dashscope", "elevenlabs", "openai", "system"]
+              },
+              "baseUrl": { "type": "string" },
+              "apiKey": { "type": "string" },
+              "region": { "type": "string" },
+              "model": { "type": "string" },
+              "voice": { "type": "string" },
+              "style": { "type": "string" }
+            },
+            "required": ["id", "name", "provider"]
+          }
+        },
+        "music.radio.activeTtsProviderId": {
+          "type": "string",
+          "default": "",
+          "description": "ID of the currently active TTS provider profile in music.radio.ttsProviders."
         },
         "music.radio.ttsSpeed": {
           "type": "number",

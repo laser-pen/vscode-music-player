@@ -595,7 +595,13 @@ export class MusicKitBackend implements PlaybackBackend {
 		const fullIds = tracksOrIds?.map((item) => (typeof item === 'string' ? item : item.id));
 		if (this.queueWindow) {
 			const local = index - this.queueWindow.offset;
-			if (local < 0 || local >= this.queueWindow.length) {
+			const targetId = fullIds?.[index];
+			const windowDrifted =
+				!!fullIds &&
+				fullIds.length > 0 &&
+				(fullIds.length !== this.queueWindow.fullIds.length ||
+					(!!targetId && this.queueWindow.fullIds[index] !== targetId));
+			if (windowDrifted || local < 0 || local >= this.queueWindow.length) {
 				await this.setQueue(fullIds ?? this.queueWindow.fullIds, index);
 				return;
 			}

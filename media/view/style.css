@@ -466,19 +466,102 @@ img.is-broken {
 	padding-bottom: 104px;
 }
 
-/* Cover Flow mode uses full stage without vertical scroll */
+/* Full-bleed immersive 3D Flow canvas (Apple Music modern album/player immersion — zero boxed card frame) */
 .main.is-coverflow {
 	overflow: hidden;
 	display: flex;
 	flex-direction: column;
-	padding-bottom: 88px !important;
+	padding: 0 !important;
+	scrollbar-gutter: auto;
+	background: transparent;
 }
 
 .main.is-coverflow #app-body {
+	position: relative;
 	display: flex;
 	flex-direction: column;
 	flex: 1;
 	min-height: 0;
+}
+
+.main.is-coverflow .head {
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
+	z-index: 45;
+	padding: 18px 28px 20px;
+	margin-bottom: 0;
+	background: linear-gradient(180deg, rgba(6, 8, 12, 0.56) 0%, rgba(6, 8, 12, 0.2) 60%, transparent 100%);
+	pointer-events: none;
+}
+
+.main.is-coverflow .head > * {
+	pointer-events: auto;
+}
+
+.main.is-coverflow .head h1 {
+	color: #ffffff;
+	text-shadow: 0 2px 14px rgba(0, 0, 0, 0.48);
+}
+
+.main.is-coverflow .head .count {
+	color: rgba(255, 255, 255, 0.72);
+	text-shadow: 0 1px 8px rgba(0, 0, 0, 0.45);
+}
+
+.main.is-coverflow .head .am-select,
+.main.is-coverflow .head .seg-toggle {
+	background-color: rgba(18, 20, 26, 0.42);
+	border-color: rgba(255, 255, 255, 0.16);
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+}
+
+.main.is-coverflow .head .am-select {
+	color: rgba(255, 255, 255, 0.92);
+}
+
+.main.is-coverflow .head .seg-btn {
+	color: rgba(255, 255, 255, 0.72);
+}
+
+.main.is-coverflow .head .seg-btn.is-active {
+	background: rgba(255, 255, 255, 0.18);
+	color: #ffffff;
+}
+
+body.vscode-light .main.is-coverflow .head {
+	background: linear-gradient(180deg, rgba(246, 248, 253, 0.72) 0%, rgba(246, 248, 253, 0.22) 64%, transparent 100%);
+}
+
+body.vscode-light .main.is-coverflow .head h1 {
+	color: #14171f;
+	text-shadow: 0 1px 10px rgba(255, 255, 255, 0.72);
+}
+
+body.vscode-light .main.is-coverflow .head .count {
+	color: rgba(20, 24, 34, 0.65);
+	text-shadow: none;
+}
+
+body.vscode-light .main.is-coverflow .head .am-select,
+body.vscode-light .main.is-coverflow .head .seg-toggle {
+	background-color: rgba(255, 255, 255, 0.64);
+	border-color: rgba(20, 28, 46, 0.12);
+	box-shadow: 0 4px 14px rgba(20, 28, 46, 0.08);
+}
+
+body.vscode-light .main.is-coverflow .head .am-select {
+	color: #14171f;
+}
+
+body.vscode-light .main.is-coverflow .head .seg-btn {
+	color: rgba(20, 24, 34, 0.68);
+}
+
+body.vscode-light .main.is-coverflow .head .seg-btn.is-active {
+	background: rgba(20, 28, 46, 0.1);
+	color: #14171f;
 }
 
 .main.is-coverflow #content {
@@ -1718,6 +1801,73 @@ button.primary:active {
 	animation: none !important;
 }
 
+/* ---------- Full-Face Printed Holographic CD Hero (Crystal CD Flow Detail & Fly) ---------- */
+
+.hero.has-crystal-cd {
+	gap: 30px;
+}
+
+.hero-crystal-disc {
+	position: relative;
+	width: 196px;
+	height: 196px;
+	border-radius: 50%;
+	flex: 0 0 auto;
+	filter: drop-shadow(0 20px 38px rgba(0, 0, 0, 0.55));
+	user-select: none;
+}
+
+.hero-crystal-disc.is-flying-target {
+	visibility: hidden;
+}
+
+.hero-crystal-disc-spin {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	border-radius: 50%;
+	overflow: hidden;
+	background: #14171f;
+	box-shadow:
+		inset 0 0 0 1.5px rgba(255, 255, 255, 0.46),
+		inset 0 0 0 3px rgba(0, 0, 0, 0.34);
+	animation: hero-disc-spin 14s linear infinite;
+	animation-play-state: paused;
+	will-change: transform;
+}
+
+.hero-crystal-disc.is-spinning .hero-crystal-disc-spin {
+	animation-play-state: running;
+}
+
+.hero-crystal-disc-img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	border-radius: 50%;
+	pointer-events: none;
+}
+
+.hero-crystal-disc.crystal-cd-fly {
+	position: fixed !important;
+	z-index: 960;
+	margin: 0;
+	pointer-events: none;
+	transform-origin: center center;
+	will-change: transform;
+	filter: drop-shadow(0 24px 44px rgba(0, 0, 0, 0.58));
+}
+
+.hero-crystal-disc.crystal-cd-fly .hero-crystal-disc-spin {
+	animation: hero-disc-spin 2.2s linear infinite;
+	animation-play-state: running;
+}
+
+body.vscode-light .hero-crystal-disc {
+	filter: drop-shadow(0 16px 32px rgba(0, 0, 0, 0.24));
+}
+
 .cf-wrap.is-tape .cf-item {
 	transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -2493,14 +2643,15 @@ button.primary:active {
 
 .cf-wrap {
 	flex: 1;
-	min-height: 400px;
+	min-height: 100%;
 	display: flex;
 	flex-direction: column;
 	position: relative;
-	border-radius: 14px;
+	border-radius: 0;
 	overflow: hidden;
-	background: radial-gradient(ellipse 90% 72% at 50% 38%, #20242e 0%, #101218 56%, #07080b 100%);
-	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 14px 40px rgba(0, 0, 0, 0.45);
+	background: radial-gradient(ellipse 92% 78% at 50% 42%, #1e222c 0%, #101218 58%, #07080b 100%);
+	box-shadow: none;
+	border: none;
 	user-select: none;
 }
 
@@ -2524,6 +2675,40 @@ button.primary:active {
 	filter: none !important;
 	background-image: none !important;
 	opacity: 0.62;
+}
+
+/* 96x96 GPU-scaled blurred ambient fallback (500x fewer shaded pixels than full-screen blur!) */
+.cf-ambient.has-lowres-fallback {
+	inset: 0;
+	filter: none !important;
+	background-image: none !important;
+	overflow: hidden;
+	opacity: 0.78;
+}
+
+.cf-ambient-fallback {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	width: 96px;
+	height: 96px;
+	background-position: center;
+	background-size: cover;
+	filter: blur(7px) saturate(1.75) brightness(0.56);
+	transform: translate(-50%, -50%) scale(24) translateZ(0);
+	pointer-events: none;
+}
+
+.cf-ambient.has-lowres-fallback .cf-ambient-canvas {
+	display: none;
+}
+
+body.vscode-light .cf-ambient.has-lowres-fallback {
+	opacity: 0.44;
+}
+
+body.vscode-light .cf-ambient-fallback {
+	filter: blur(7px) saturate(1.52) brightness(1.14);
 }
 
 .cf-ambient-canvas,
@@ -2587,6 +2772,17 @@ body.vscode-light .now-bg-img.has-canvas {
 	z-index: 1;
 }
 
+.cf-wrap.is-crystal .cf-item {
+	left: 44%;
+	top: 52%;
+	width: var(--cf-crystal-w);
+	height: var(--cf-crystal-h);
+	margin-left: calc(var(--cf-crystal-w) / -2);
+	margin-top: calc(var(--cf-crystal-h) / -2);
+	transform-style: preserve-3d;
+	transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease;
+}
+
 .cf-stage.is-dragging {
 	cursor: grabbing;
 }
@@ -2609,6 +2805,11 @@ body.vscode-light .now-bg-img.has-canvas {
 	will-change: transform;
 	cursor: pointer;
 	transform-style: preserve-3d;
+}
+
+.cf-item.is-pool-hidden {
+	will-change: auto;
+	pointer-events: none;
 }
 
 .cf-flipper {
@@ -3407,6 +3608,546 @@ body.vscode-light .cf-wrap.is-moving .cf-item:not(.is-centre) .cf-front {
 	display: none !important;
 }
 
+/* ================================================================
+   Transparent Crystal CD Jewel Case 3D Flow (Mufaced Replica)
+   ================================================================ */
+
+.cf-wrap.is-crystal {
+	background: radial-gradient(ellipse 84% 72% at 46% 42%, #191d28 0%, #0d1016 58%, #06070a 100%);
+}
+
+.cf-wrap.is-crystal::before {
+	background: radial-gradient(
+		ellipse 68% 58% at 46% 44%,
+		rgba(255, 255, 255, 0.08) 0%,
+		rgba(10, 13, 20, 0.24) 56%,
+		rgba(4, 5, 8, 0.72) 100%
+	);
+}
+
+/* Remove horizontal floor line so the floating isometric crystal staircase stands cleanly */
+.cf-wrap.is-crystal::after {
+	display: none;
+}
+
+.cf-wrap.is-crystal .cf-stage {
+	--cf-crystal-h: 212px;
+	--cf-crystal-w: 242px;
+	--cf-crystal-d: 14px;
+	--cf-spine-w: 14px;
+	--cf-rail-w: 11px;
+	--cf-disc-size: 190px;
+	touch-action: none;
+}
+
+.cf-wrap.is-crystal .cf-track {
+	perspective: none;
+}
+
+.cf-wrap.is-crystal.is-moving .cf-item {
+	transition: none;
+}
+
+.cf-crystal-box {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	transform-style: preserve-3d;
+}
+
+/* Rear frosted clear polystyrene tray (-Z) using pre-baked optical texture */
+.cf-crystal-tray {
+	position: absolute;
+	inset: 0;
+	border-radius: 3px;
+	transform: translateZ(calc(var(--cf-crystal-d) * -0.5));
+	background-image: var(--crystal-tray-tex);
+	background-size: 100% 100%;
+	box-shadow: 0 22px 38px rgba(0, 0, 0, 0.54);
+	pointer-events: none;
+}
+
+.cf-wrap.is-crystal.is-moving .cf-crystal-tray {
+	box-shadow: 0 10px 18px rgba(0, 0, 0, 0.36);
+}
+
+/* Full-face printed circular holographic CD disc seated inside the hollow crystal case */
+.cf-crystal-disc {
+	position: absolute;
+	top: 50%;
+	left: calc(var(--cf-spine-w) + var(--cf-rail-w) + (100% - var(--cf-spine-w) - var(--cf-rail-w)) / 2);
+	width: var(--cf-disc-size);
+	height: var(--cf-disc-size);
+	transform: translate(-50%, -50%) translateZ(calc(var(--cf-crystal-d) * -0.16));
+	border-radius: 50%;
+	overflow: hidden;
+	background: #14171f;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+	transition: opacity 120ms ease;
+	pointer-events: none;
+}
+
+.cf-item.is-disc-lifted .cf-crystal-disc {
+	opacity: 0;
+}
+
+.cf-crystal-disc-img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	border-radius: 50%;
+	pointer-events: none;
+}
+
+/* Single flat pre-baked optical CD overlay (rainbow prism + micro-grooves + 8-tooth rosette; zero mix-blend-mode!) */
+.cf-crystal-disc-overlay {
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background-image: var(--crystal-disc-tex);
+	background-size: 100% 100%;
+	pointer-events: none;
+}
+
+/* Detailed CSS disc overlays kept for single Album Detail hero & flying disc */
+.cf-crystal-disc-sheen {
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background:
+		conic-gradient(
+			from 16deg,
+			rgba(255, 255, 255, 0.36) 0deg,
+			rgba(130, 232, 255, 0.3) 24deg,
+			rgba(182, 148, 255, 0.24) 50deg,
+			rgba(255, 255, 255, 0.03) 84deg,
+			rgba(255, 206, 142, 0.24) 128deg,
+			rgba(255, 134, 198, 0.28) 156deg,
+			rgba(255, 255, 255, 0.38) 182deg,
+			rgba(134, 244, 212, 0.28) 212deg,
+			rgba(148, 186, 255, 0.24) 246deg,
+			rgba(255, 255, 255, 0.03) 286deg,
+			rgba(255, 230, 152, 0.24) 326deg,
+			rgba(255, 255, 255, 0.36) 360deg
+		);
+	opacity: 0.42;
+	pointer-events: none;
+}
+
+/* Fine concentric lacquer micro-grooves + outer specular rim */
+.cf-crystal-disc-grooves {
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background:
+		repeating-radial-gradient(
+			circle at center,
+			rgba(255, 255, 255, 0.045) 0px,
+			rgba(255, 255, 255, 0.045) 1px,
+			transparent 1px,
+			transparent 3.5px
+		),
+		linear-gradient(132deg, rgba(255, 255, 255, 0.24) 0%, transparent 34%, transparent 68%, rgba(255, 255, 255, 0.14) 100%);
+	box-shadow:
+		inset 0 0 0 1.4px rgba(255, 255, 255, 0.56),
+		inset 0 0 0 2.6px rgba(0, 0, 0, 0.3);
+	pointer-events: none;
+}
+
+/* Center molded polycarbonate clamping ring + dark 8-tooth spindle rosette + recessed hole */
+.cf-crystal-disc-hub {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	width: 33%;
+	height: 33%;
+	transform: translate(-50%, -50%);
+	border-radius: 50%;
+	background: radial-gradient(
+		circle,
+		rgba(255, 255, 255, 0.22) 0%,
+		rgba(220, 230, 245, 0.26) 66%,
+		rgba(255, 255, 255, 0.44) 90%,
+		rgba(0, 0, 0, 0.32) 100%
+	);
+	border: 1px solid rgba(255, 255, 255, 0.52);
+	box-shadow:
+		0 0 0 1.2px rgba(0, 0, 0, 0.34),
+		inset 0 1px 2px rgba(255, 255, 255, 0.45);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	pointer-events: none;
+}
+
+.cf-crystal-disc-rosette {
+	position: absolute;
+	width: 68%;
+	height: 68%;
+	border-radius: 50%;
+	background:
+		repeating-conic-gradient(
+			from 0deg,
+			rgba(255, 255, 255, 0.24) 0deg 14deg,
+			rgba(10, 12, 16, 0.78) 14deg 24deg,
+			rgba(38, 42, 50, 0.94) 24deg 45deg
+		),
+		radial-gradient(circle, #2a2d34 0%, #14161b 100%);
+	border: 1px solid rgba(255, 255, 255, 0.22);
+	box-shadow:
+		inset 0 0 4px rgba(0, 0, 0, 0.8),
+		0 1px 2px rgba(0, 0, 0, 0.48);
+}
+
+.cf-crystal-disc-hole {
+	position: relative;
+	z-index: 2;
+	width: 40%;
+	height: 40%;
+	border-radius: 50%;
+	background: radial-gradient(circle at 38% 36%, #242730 0%, #090b10 68%, #020306 100%);
+	border: 1px solid rgba(255, 255, 255, 0.34);
+	box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.92);
+}
+
+/* 4 Translucent Crystal Acrylic Thickness Walls */
+.cf-crystal-wall {
+	position: absolute;
+	pointer-events: none;
+	backface-visibility: visible;
+	box-sizing: border-box;
+}
+
+/* Hero Top (-Y) & Right (+X) illuminated clear polystyrene crystal walls */
+.cf-crystal-wall-top {
+	left: 0;
+	top: calc(var(--cf-crystal-d) / -2);
+	width: 100%;
+	height: var(--cf-crystal-d);
+	transform: rotateX(90deg);
+	background: linear-gradient(
+		180deg,
+		rgba(255, 255, 255, 0.44) 0%,
+		rgba(216, 232, 255, 0.24) 36%,
+		rgba(162, 186, 224, 0.16) 72%,
+		rgba(255, 255, 255, 0.38) 100%
+	);
+	border-top: 1px solid rgba(255, 255, 255, 0.64);
+	border-bottom: 1px solid rgba(255, 255, 255, 0.42);
+	border-left: 1px solid rgba(255, 255, 255, 0.34);
+	border-right: 1px solid rgba(255, 255, 255, 0.5);
+}
+
+.cf-crystal-wall-right {
+	top: 0;
+	right: calc(var(--cf-crystal-d) / -2);
+	width: var(--cf-crystal-d);
+	height: 100%;
+	transform: rotateY(90deg);
+	background: linear-gradient(
+		90deg,
+		rgba(255, 255, 255, 0.42) 0%,
+		rgba(210, 228, 252, 0.24) 40%,
+		rgba(154, 178, 218, 0.16) 76%,
+		rgba(255, 255, 255, 0.36) 100%
+	);
+	border-left: 1px solid rgba(255, 255, 255, 0.58);
+	border-right: 1px solid rgba(255, 255, 255, 0.4);
+	border-top: 1px solid rgba(255, 255, 255, 0.48);
+	border-bottom: 1px solid rgba(255, 255, 255, 0.3);
+}
+
+/* Subtler refracted far walls: Left (-X) & Bottom (+Y) — skipped during active scrolling to save 2x GPU planes */
+.cf-crystal-wall-left {
+	top: 0;
+	left: calc(var(--cf-crystal-d) / -2);
+	width: var(--cf-crystal-d);
+	height: 100%;
+	transform: rotateY(-90deg);
+	background: linear-gradient(90deg, rgba(16, 18, 24, 0.72) 0%, rgba(196, 214, 240, 0.2) 55%, rgba(255, 255, 255, 0.3) 100%);
+	border: 1px solid rgba(255, 255, 255, 0.26);
+}
+
+.cf-crystal-wall-bottom {
+	left: 0;
+	bottom: calc(var(--cf-crystal-d) / -2);
+	width: 100%;
+	height: var(--cf-crystal-d);
+	transform: rotateX(-90deg);
+	background: linear-gradient(180deg, rgba(188, 208, 236, 0.16) 0%, rgba(26, 32, 46, 0.38) 100%);
+	border: 1px solid rgba(255, 255, 255, 0.24);
+}
+
+.cf-wrap.is-crystal.is-moving .cf-crystal-wall-left,
+.cf-wrap.is-crystal.is-moving .cf-crystal-wall-bottom {
+	display: none;
+}
+
+/* Front-facing Left Obsidian Spine Inlay Strip (+Z) */
+.cf-crystal-spine {
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: var(--cf-spine-w);
+	height: 100%;
+	transform: translateZ(calc(var(--cf-crystal-d) * 0.5 + 0.4px));
+	background: linear-gradient(180deg, #171a22 0%, #0e1016 55%, #090b0f 100%);
+	border-radius: 2px 0 0 2px;
+	border-left: 1px solid rgba(255, 255, 255, 0.44);
+	border-top: 1px solid rgba(255, 255, 255, 0.34);
+	border-bottom: 1px solid rgba(255, 255, 255, 0.24);
+	border-right: 1px solid rgba(255, 255, 255, 0.22);
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	padding: 5px 1.5px 7px;
+	gap: 6px;
+	overflow: hidden;
+	box-sizing: border-box;
+	pointer-events: none;
+}
+
+.cf-crystal-spine-thumb {
+	width: calc(var(--cf-spine-w) - 4px);
+	height: calc(var(--cf-spine-w) - 4px);
+	border-radius: 1.5px;
+	object-fit: cover;
+	flex: 0 0 auto;
+}
+
+.cf-crystal-spine-text {
+	flex: 1;
+	min-height: 0;
+	writing-mode: vertical-rl;
+	text-orientation: mixed;
+	font-size: 8.5px;
+	line-height: 1;
+	letter-spacing: 0.04em;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: rgba(255, 255, 255, 0.9);
+	font-weight: 600;
+}
+
+.cf-crystal-spine-artist {
+	color: rgba(255, 255, 255, 0.56);
+	font-weight: 400;
+}
+
+/* Fluted Milky-Crystal Polycarbonate Hinge Rail (+Z) using pre-baked texture */
+.cf-crystal-rail {
+	position: absolute;
+	left: var(--cf-spine-w);
+	top: 0;
+	width: var(--cf-rail-w);
+	height: 100%;
+	transform: translateZ(calc(var(--cf-crystal-d) * 0.5 + 0.4px));
+	background-image: var(--crystal-rail-tex);
+	background-size: 100% 100%;
+	pointer-events: none;
+}
+
+/* Hinged Clear Acrylic Front Lid (+Z, pivoted at left hinge rail) */
+.cf-crystal-lid {
+	position: absolute;
+	left: calc(var(--cf-spine-w) + var(--cf-rail-w));
+	right: 0;
+	top: 0;
+	height: 100%;
+	transform-origin: 0% 50%;
+	transform-style: preserve-3d;
+	transform: translateZ(calc(var(--cf-crystal-d) * 0.5 + 0.6px)) rotateY(0deg);
+	transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+	pointer-events: none;
+}
+
+.cf-wrap.is-crystal .cf-item.is-case-open .cf-crystal-lid {
+	transform: translateZ(calc(var(--cf-crystal-d) * 0.5 + 0.6px)) rotateY(-115deg);
+}
+
+.cf-crystal-lid-glass {
+	position: absolute;
+	inset: 0;
+	border-radius: 0 3px 3px 0;
+	background-image: var(--crystal-lid-tex);
+	background-size: 100% 100%;
+	backface-visibility: visible;
+}
+
+.cf-wrap.is-crystal .cf-item:not(.is-centre):hover .cf-crystal-lid-glass {
+	box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.48);
+}
+
+/* 3D Acrylic Lip Flanges attached to the swinging front lid — only mounted visually when opening */
+.cf-crystal-lid-lip {
+	display: none;
+	position: absolute;
+	backface-visibility: visible;
+	background: linear-gradient(90deg, rgba(255, 255, 255, 0.34), rgba(205, 224, 248, 0.16));
+	border: 0.75px solid rgba(255, 255, 255, 0.44);
+	box-sizing: border-box;
+}
+
+.cf-wrap.is-crystal .cf-item.is-case-open .cf-crystal-lid-lip {
+	display: block;
+}
+
+.cf-crystal-lid-lip-right {
+	top: 0;
+	left: 100%;
+	width: 10px;
+	height: 100%;
+	transform-origin: 0% 50%;
+	transform: rotateY(90deg);
+}
+
+.cf-crystal-lid-lip-top {
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 10px;
+	transform-origin: 50% 0%;
+	transform: rotateX(-90deg);
+}
+
+.cf-crystal-lid-lip-bottom {
+	bottom: 0;
+	left: 0;
+	width: 100%;
+	height: 10px;
+	transform-origin: 50% 100%;
+	transform: rotateX(90deg);
+}
+
+/* 3D-Tilted Editorial Metadata Readout beside the focused Crystal CD Case */
+.cf-crystal-info {
+	position: absolute;
+	z-index: 30;
+	transform-origin: left bottom;
+	transform: perspective(12000px) rotateX(-28deg) rotateY(-41deg);
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	pointer-events: auto;
+	transition: opacity 220ms ease;
+}
+
+.cf-crystal-info.is-hidden {
+	opacity: 0;
+	pointer-events: none;
+}
+
+.cf-crystal-info-title {
+	font-size: 20px;
+	font-weight: 700;
+	line-height: 1.2;
+	letter-spacing: -0.02em;
+	color: #ffffff;
+	text-shadow: 0 3px 14px rgba(0, 0, 0, 0.65);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	cursor: pointer;
+	transition: opacity 120ms ease;
+}
+
+.cf-crystal-info-title:hover {
+	opacity: 0.84;
+	text-decoration: underline;
+}
+
+.cf-crystal-info-sub {
+	font-size: 13px;
+	font-weight: 500;
+	color: rgba(255, 255, 255, 0.72);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.cf-crystal-info-idx {
+	font-size: 11px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	letter-spacing: 0.04em;
+	color: rgba(255, 255, 255, 0.42);
+	margin-top: 2px;
+}
+
+/* On normal widths, show the 3D editorial info block and keep the bottom footer sleek (scrubber only) */
+.cf-wrap.is-crystal:not(.is-narrow-crystal) .cf-title,
+.cf-wrap.is-crystal:not(.is-narrow-crystal) .cf-artist {
+	display: none;
+}
+
+.cf-wrap.is-crystal:not(.is-narrow-crystal) .cf-footer {
+	padding-top: 0;
+}
+
+/* On narrow VS Code panes, hide the side 3D info block and fall back cleanly to footer title/artist */
+.cf-wrap.is-crystal.is-narrow-crystal .cf-crystal-info {
+	display: none;
+}
+
+.cf-wrap.is-crystal.is-narrow-crystal .cf-item {
+	left: 50%;
+}
+
+/* Light VS Code Theme — Transparent Crystal CD Flow */
+body.vscode-light .cf-wrap.is-crystal {
+	background: radial-gradient(ellipse 88% 76% at 46% 38%, #f8fafe 0%, #edf1f7 58%, #e2e7f1 100%);
+}
+
+body.vscode-light .cf-wrap.is-crystal::before {
+	background: radial-gradient(
+		ellipse 68% 58% at 46% 38%,
+		rgba(255, 255, 255, 0.65) 0%,
+		rgba(242, 245, 252, 0.25) 56%,
+		rgba(214, 221, 234, 0.46) 100%
+	);
+}
+
+body.vscode-light .cf-crystal-tray {
+	box-shadow: 0 16px 30px rgba(24, 34, 54, 0.18);
+}
+
+body.vscode-light .cf-wrap.is-crystal.is-moving .cf-crystal-tray {
+	box-shadow: 0 8px 14px rgba(24, 34, 54, 0.12);
+}
+
+body.vscode-light .cf-crystal-wall-top,
+body.vscode-light .cf-crystal-wall-right {
+	background: linear-gradient(
+		180deg,
+		rgba(255, 255, 255, 0.78) 0%,
+		rgba(210, 224, 244, 0.58) 50%,
+		rgba(168, 184, 212, 0.52) 100%
+	);
+	border-color: rgba(116, 134, 162, 0.44);
+}
+
+body.vscode-light .cf-crystal-wall-left,
+body.vscode-light .cf-crystal-wall-bottom {
+	background: linear-gradient(180deg, rgba(206, 218, 238, 0.44) 0%, rgba(154, 170, 198, 0.48) 100%);
+	border-color: rgba(110, 128, 156, 0.36);
+}
+
+body.vscode-light .cf-crystal-info-title {
+	color: #14171f;
+	text-shadow: 0 2px 10px rgba(255, 255, 255, 0.75);
+}
+
+body.vscode-light .cf-crystal-info-sub {
+	color: rgba(20, 24, 34, 0.66);
+}
+
+body.vscode-light .cf-crystal-info-idx {
+	color: rgba(20, 24, 34, 0.44);
+}
+
 
 .cf-wrap.is-returning,
 .artist-grid.is-returning,
@@ -3472,7 +4213,7 @@ body.vscode-light .cf-wrap.is-moving .cf-item:not(.is-centre) .cf-front {
 	transform: rotate(180deg);
 }
 
-/* Center metadata & classic scrubber footer */
+/* Center metadata & classic scrubber footer — floats cleanly above the Liquid Glass player pill */
 .cf-footer {
 	position: relative;
 	z-index: 20;
@@ -3480,7 +4221,7 @@ body.vscode-light .cf-wrap.is-moving .cf-item:not(.is-centre) .cf-front {
 	flex-direction: column;
 	align-items: center;
 	gap: 4px;
-	padding: 4px 24px 18px;
+	padding: 4px 24px 96px;
 	contain: layout style;
 	pointer-events: auto;
 }
@@ -5009,12 +5750,21 @@ body.vscode-light .bar {
 }
 
 /* While Cover Flow 3D is actively sliding, skip per-frame backdrop blur readback over the 3D stage */
-body.is-cf-moving .bar {
-	-webkit-backdrop-filter: none;
-	backdrop-filter: none;
+body.is-cf-moving .bar,
+body.vscode-light.is-cf-moving .bar {
+	-webkit-backdrop-filter: none !important;
+	backdrop-filter: none !important;
 	background:
 		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 52%, var(--glass-sheen-bot) 100%),
 		color-mix(in srgb, var(--glass-base) 82%, transparent);
+}
+
+body.is-cf-moving .radio-banner,
+body.vscode-light.is-cf-moving .radio-banner,
+body.is-cf-moving .cf-hud,
+body.is-cf-moving .vol-pop {
+	-webkit-backdrop-filter: none !important;
+	backdrop-filter: none !important;
 }
 
 body.vscode-light.is-cf-moving .bar {
@@ -5550,8 +6300,8 @@ body.is-now-open .bar-dock {
 
 body.vscode-light .cf-wrap {
 	background: radial-gradient(ellipse 92% 76% at 50% 34%, #f8f9fc 0%, #eceff5 58%, #dfe3ec 100%);
-	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 10px 30px rgba(0, 0, 0, 0.08);
-	border: 1px solid color-mix(in srgb, var(--am-fg) 10%, transparent);
+	box-shadow: none;
+	border: none;
 }
 
 body.vscode-light .cf-ambient {
@@ -6173,6 +6923,59 @@ body.vscode-light .now-lyrics-fab:hover {
 	padding-bottom: 24px;
 }
 
+.fy-cloud-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	padding: 14px 18px;
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--am-accent) 10%, var(--am-surface));
+	border: 1px solid color-mix(in srgb, var(--am-accent) 26%, var(--am-border));
+}
+
+.fy-cloud-banner-info {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+}
+
+.fy-cloud-banner-title {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--am-fg);
+}
+
+.fy-cloud-banner-sub {
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--am-fg-muted);
+}
+
+.fy-cloud-banner-btn {
+	flex: none;
+	height: 32px;
+	padding: 0 14px;
+	border: none;
+	border-radius: 8px;
+	background: var(--am-accent);
+	color: #ffffff;
+	font-size: 12.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background 120ms ease, opacity 120ms ease;
+}
+
+.fy-cloud-banner-btn:hover:not(:disabled) {
+	background: var(--am-accent-hover);
+}
+
+.fy-cloud-banner-btn:disabled {
+	opacity: 0.65;
+	cursor: default;
+}
+
 .fy-section {
 	display: flex;
 	flex-direction: column;
@@ -6649,22 +7452,30 @@ body.vscode-light .am-toast {
 	left: calc(50% + 115px);
 	bottom: 84px;
 	z-index: 55;
-	width: min(680px, calc(100vw - 48px));
-	padding: 12px 16px 13px;
-	border-radius: 20px;
+	width: min(360px, calc(100vw - 48px));
+	border-radius: 26px;
 	background:
 		linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 46%, var(--glass-sheen-bot) 100%),
-		color-mix(in srgb, var(--glass-base) 64%, transparent);
-	-webkit-backdrop-filter: blur(26px) saturate(190%) brightness(1.05);
-	backdrop-filter: blur(26px) saturate(190%) brightness(1.05);
+		color-mix(in srgb, var(--glass-base) 68%, transparent);
+	-webkit-backdrop-filter: blur(28px) saturate(195%) brightness(1.05);
+	backdrop-filter: blur(28px) saturate(195%) brightness(1.05);
 	border: 1px solid var(--glass-border);
 	box-shadow: var(--glass-shadow), inset 0 1px 0.5px var(--glass-specular);
 	color: var(--glass-fg);
 	overflow: hidden;
 	opacity: 0;
 	pointer-events: none;
-	transform: translate(-50%, 12px);
-	transition: opacity 220ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+	transform: translate(-50%, 12px) scale(0.97);
+	transition:
+		opacity 220ms ease,
+		transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+		width 260ms cubic-bezier(0.22, 1, 0.36, 1),
+		border-radius 240ms ease;
+}
+
+.radio-banner.is-expanded {
+	width: min(540px, calc(100vw - 48px));
+	border-radius: 20px;
 }
 
 .radio-banner::before {
@@ -6675,7 +7486,7 @@ body.vscode-light .am-toast {
 	right: 0;
 	height: 2px;
 	background: linear-gradient(90deg, transparent, var(--am-accent) 18%, var(--am-accent) 82%, transparent);
-	opacity: 0.9;
+	opacity: 0.85;
 	pointer-events: none;
 }
 
@@ -6687,45 +7498,280 @@ body.is-now-open .radio-banner {
 	top: 20px;
 	bottom: auto;
 	left: 50%;
-	transform: translate(-50%, -12px);
+	display: flex;
+	flex-direction: column-reverse;
+	transform: translate(-50%, -12px) scale(0.97);
 }
 
 .radio-banner.is-visible {
 	opacity: 1;
 	pointer-events: auto;
-	transform: translate(-50%, 0);
+	transform: translate(-50%, 0) scale(1);
 }
 
 body.is-now-open .radio-banner.is-visible {
-	transform: translate(-50%, 0);
+	transform: translate(-50%, 0) scale(1);
 }
 
-.radio-banner-head {
+.radio-banner-bar {
 	display: flex;
 	align-items: center;
 	gap: 10px;
+	padding: 8px 10px 8px 10px;
 	min-width: 0;
+	cursor: pointer;
+	user-select: none;
+	transition: background 140ms ease;
+}
+
+.radio-banner-bar:hover {
+	background: color-mix(in srgb, var(--glass-fg) 6%, transparent);
+}
+
+.radio-banner-bar:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--am-accent) 65%, transparent);
+	outline-offset: -2px;
+}
+
+.radio-dj-orb {
+	position: relative;
+	width: 32px;
+	height: 32px;
+	border-radius: 50%;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	background: linear-gradient(145deg, var(--am-accent), color-mix(in srgb, var(--am-accent) 68%, #ff6b81));
+	box-shadow: 0 3px 12px color-mix(in srgb, var(--am-accent) 44%, transparent);
+	color: #ffffff;
+}
+
+.radio-banner.is-speaking .radio-dj-orb::after {
+	content: '';
+	position: absolute;
+	inset: -3px;
+	border-radius: 50%;
+	border: 1.5px solid color-mix(in srgb, var(--am-accent) 55%, transparent);
+	animation: radio-orb-ring 1.8s ease-out infinite;
+}
+
+@keyframes radio-orb-ring {
+	0% {
+		opacity: 0.85;
+		transform: scale(0.94);
+	}
+	100% {
+		opacity: 0;
+		transform: scale(1.28);
+	}
+}
+
+.radio-eq-bars {
+	display: inline-flex;
+	align-items: flex-end;
+	justify-content: center;
+	gap: 2px;
+	height: 14px;
+}
+
+.radio-eq-bars i {
+	display: block;
+	width: 2.5px;
+	height: 5px;
+	border-radius: 2px;
+	background: #ffffff;
+	transform-origin: bottom center;
+	transition: height 180ms ease, opacity 180ms ease;
+}
+
+.radio-banner.is-speaking .radio-eq-bars i:nth-child(1) {
+	animation: radio-eq-wave 0.72s ease-in-out infinite;
+}
+
+.radio-banner.is-speaking .radio-eq-bars i:nth-child(2) {
+	animation: radio-eq-wave 0.58s ease-in-out 0.14s infinite;
+}
+
+.radio-banner.is-speaking .radio-eq-bars i:nth-child(3) {
+	animation: radio-eq-wave 0.82s ease-in-out 0.28s infinite;
+}
+
+.radio-banner.is-speaking .radio-eq-bars i:nth-child(4) {
+	animation: radio-eq-wave 0.64s ease-in-out 0.08s infinite;
+}
+
+.radio-banner.is-preparing .radio-eq-bars i,
+.radio-banner.is-fading .radio-eq-bars i {
+	animation: radio-eq-breathe 1.2s ease-in-out infinite;
+}
+
+.radio-banner.is-preparing .radio-eq-bars i:nth-child(2),
+.radio-banner.is-fading .radio-eq-bars i:nth-child(2) {
+	animation-delay: 0.15s;
+}
+
+.radio-banner.is-preparing .radio-eq-bars i:nth-child(3),
+.radio-banner.is-fading .radio-eq-bars i:nth-child(3) {
+	animation-delay: 0.3s;
+}
+
+.radio-banner.is-preparing .radio-eq-bars i:nth-child(4),
+.radio-banner.is-fading .radio-eq-bars i:nth-child(4) {
+	animation-delay: 0.45s;
+}
+
+.radio-banner.is-ended .radio-dj-orb {
+	opacity: 0.72;
+	box-shadow: none;
+}
+
+@keyframes radio-eq-wave {
+	0%,
+	100% {
+		height: 4px;
+		opacity: 0.78;
+	}
+	50% {
+		height: 14px;
+		opacity: 1;
+	}
+}
+
+@keyframes radio-eq-breathe {
+	0%,
+	100% {
+		height: 4px;
+		opacity: 0.48;
+	}
+	50% {
+		height: 9px;
+		opacity: 0.92;
+	}
+}
+
+.radio-pill-info {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+}
+
+.radio-pill-title-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.radio-banner-meta {
+	flex: 0 1 auto;
+	min-width: 0;
+	font-size: 12.5px;
+	font-weight: 700;
+	line-height: 1.25;
+	color: var(--glass-fg);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.radio-banner-kind {
+	flex: none;
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--am-accent) 16%, transparent);
+	font-size: 10px;
+	font-weight: 600;
+	line-height: 1.35;
+	color: var(--am-accent);
+	white-space: nowrap;
+}
+
+.radio-banner-sub {
+	font-size: 11px;
+	line-height: 1.25;
+	color: var(--glass-fg-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.radio-expand-chevron {
+	flex: none;
+	width: 22px;
+	height: 22px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--glass-fg-muted);
+	transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease;
+}
+
+.radio-expand-chevron svg {
+	width: 15px;
+	height: 15px;
+}
+
+.radio-banner-bar:hover .radio-expand-chevron {
+	color: var(--glass-fg);
+}
+
+.radio-banner.is-expanded .radio-expand-chevron {
+	transform: rotate(180deg);
+}
+
+body.is-now-open .radio-expand-chevron {
+	transform: rotate(180deg);
+}
+
+body.is-now-open .radio-banner.is-expanded .radio-expand-chevron {
+	transform: rotate(0deg);
+}
+
+.radio-transcript {
+	padding: 13px 16px 12px;
+	border-bottom: 1px solid color-mix(in srgb, var(--glass-border) 75%, transparent);
+	background: color-mix(in srgb, var(--glass-fg) 3%, transparent);
+}
+
+body.is-now-open .radio-transcript {
+	border-bottom: none;
+	border-top: 1px solid color-mix(in srgb, var(--glass-border) 75%, transparent);
+}
+
+.radio-transcript[hidden] {
+	display: none;
+}
+
+.radio-transcript-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	margin-bottom: 8px;
 }
 
 .radio-onair-pill {
 	display: inline-flex;
 	align-items: center;
-	gap: 6px;
+	gap: 5px;
 	flex: none;
-	padding: 3px 9px 3px 8px;
+	padding: 2px 8px 2px 7px;
 	border-radius: 999px;
 	background: color-mix(in srgb, var(--am-accent) 14%, transparent);
 	border: 1px solid color-mix(in srgb, var(--am-accent) 44%, transparent);
 	color: var(--am-accent);
-	font-size: 10px;
+	font-size: 9.5px;
 	font-weight: 800;
 	letter-spacing: 0.09em;
 	line-height: 1.2;
 }
 
 .radio-onair-dot {
-	width: 7px;
-	height: 7px;
+	width: 6px;
+	height: 6px;
 	border-radius: 50%;
 	background: var(--am-accent);
 	box-shadow: 0 0 8px color-mix(in srgb, var(--am-accent) 78%, transparent);
@@ -6744,31 +7790,20 @@ body.is-now-open .radio-banner.is-visible {
 	}
 }
 
-.radio-banner-meta {
+.radio-banner-station {
 	flex: 1 1 auto;
 	min-width: 0;
-	font-size: 11.5px;
+	font-size: 11px;
 	font-weight: 600;
-	color: var(--glass-fg);
+	color: var(--glass-fg-muted);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
 
-.radio-banner-kind {
-	flex: none;
-	padding: 2px 9px;
-	border-radius: 999px;
-	background: var(--glass-hover);
-	font-size: 10.5px;
-	font-weight: 600;
-	color: var(--glass-fg-muted);
-	white-space: nowrap;
-}
-
 .radio-banner-engine {
 	flex: 0 1 auto;
-	max-width: 42%;
+	max-width: 48%;
 	min-width: 0;
 	font-size: 10px;
 	color: var(--glass-fg-muted);
@@ -6779,7 +7814,7 @@ body.is-now-open .radio-banner.is-visible {
 
 .radio-skip-btn {
 	flex: none;
-	padding: 4px 11px;
+	padding: 5px 11px;
 	border-radius: 999px;
 	border: 1px solid var(--glass-border);
 	background: var(--glass-hover);
@@ -6800,16 +7835,14 @@ body.is-now-open .radio-banner.is-visible {
 }
 
 .radio-banner-script {
-	margin-top: 8px;
-	font-size: 13px;
-	line-height: 1.48;
-	letter-spacing: -0.01em;
+	font-size: 13.5px;
+	line-height: 1.62;
+	letter-spacing: -0.005em;
 	color: var(--glass-fg);
-	display: -webkit-box;
-	-webkit-box-orient: vertical;
-	-webkit-line-clamp: 3;
-	overflow: hidden;
+	max-height: 220px;
+	overflow-y: auto;
 	overflow-wrap: anywhere;
+	padding-right: 4px;
 }
 
 .radio-banner-script:empty {
@@ -6817,8 +7850,8 @@ body.is-now-open .radio-banner.is-visible {
 }
 
 body.vscode-light .radio-banner {
-	-webkit-backdrop-filter: blur(26px) saturate(195%) brightness(1.03);
-	backdrop-filter: blur(26px) saturate(195%) brightness(1.03);
+	-webkit-backdrop-filter: blur(28px) saturate(195%) brightness(1.03);
+	backdrop-filter: blur(28px) saturate(195%) brightness(1.03);
 }
 
 body.vscode-light .radio-onair-pill {
@@ -6960,6 +7993,175 @@ body.vscode-light .radio-onair-pill {
 
 .radio-probe-status.is-error {
 	color: #ff453a;
+}
+
+.radio-probe-btn.is-test {
+	border-color: color-mix(in srgb, #30d158 34%, transparent);
+	background: color-mix(in srgb, #30d158 12%, transparent);
+	color: #30d158;
+}
+
+.radio-probe-btn.is-test:hover {
+	background: color-mix(in srgb, #30d158 20%, transparent);
+	border-color: color-mix(in srgb, #30d158 50%, transparent);
+}
+
+body.vscode-light .radio-probe-btn.is-test {
+	color: #1f8a3c;
+	border-color: color-mix(in srgb, #1f8a3c 34%, transparent);
+	background: color-mix(in srgb, #1f8a3c 10%, transparent);
+}
+
+.radio-llm-test-status {
+	flex-basis: 100%;
+	margin-top: -2px;
+}
+
+.radio-llm-providers {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-bottom: 14px;
+	padding-bottom: 12px;
+	border-bottom: 1px solid var(--am-border);
+}
+
+.radio-llm-providers-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.radio-llm-add-btn {
+	height: 26px;
+	padding: 0 10px;
+	border-radius: 999px;
+	border: 1px solid var(--am-border);
+	background: transparent;
+	color: var(--am-accent);
+	font-family: inherit;
+	font-size: 11.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background 120ms ease, border-color 120ms ease;
+}
+
+.radio-llm-add-btn:hover {
+	background: var(--am-accent-soft);
+	border-color: color-mix(in srgb, var(--am-accent) 40%, transparent);
+}
+
+.radio-llm-provider-bar {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
+}
+
+.radio-llm-provider-empty {
+	font-size: 12px;
+	color: var(--am-fg-muted);
+}
+
+.radio-llm-provider-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 12px;
+	border-radius: 10px;
+	border: 1px solid var(--am-border);
+	background: var(--am-surface);
+	color: var(--am-fg);
+	font-family: inherit;
+	cursor: pointer;
+	text-align: left;
+	transition: border-color 130ms ease, background 130ms ease, box-shadow 130ms ease;
+}
+
+.radio-llm-provider-chip:hover {
+	border-color: color-mix(in srgb, var(--am-accent) 45%, var(--am-border));
+	background: color-mix(in srgb, var(--am-accent) 6%, var(--am-surface));
+}
+
+.radio-llm-provider-chip.is-active {
+	border-color: var(--am-accent);
+	background: color-mix(in srgb, var(--am-accent) 13%, var(--am-surface));
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--am-accent) 28%, transparent);
+}
+
+.radio-llm-provider-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: color-mix(in srgb, var(--am-fg-muted) 45%, transparent);
+	flex: none;
+}
+
+.radio-llm-provider-dot.is-ready {
+	background: #30d158;
+	box-shadow: 0 0 0 2px color-mix(in srgb, #30d158 22%, transparent);
+}
+
+.radio-llm-provider-meta {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	min-width: 0;
+}
+
+.radio-llm-provider-name {
+	font-size: 12.5px;
+	font-weight: 600;
+	line-height: 1.25;
+	color: var(--am-fg);
+}
+
+.radio-llm-provider-model {
+	font-size: 11px;
+	line-height: 1.2;
+	color: var(--am-fg-muted);
+	max-width: 160px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-llm-preset-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	padding-top: 2px;
+}
+
+.radio-llm-preset-bar[hidden] {
+	display: none;
+}
+
+.radio-llm-preset-label {
+	font-size: 11.5px;
+	color: var(--am-fg-muted);
+}
+
+.radio-llm-preset-chip {
+	height: 26px;
+	padding: 0 10px;
+	border-radius: 999px;
+	border: 1px dashed var(--am-border);
+	background: transparent;
+	color: var(--am-fg);
+	font-family: inherit;
+	font-size: 11.5px;
+	cursor: pointer;
+	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.radio-llm-preset-chip:hover {
+	border-style: solid;
+	border-color: color-mix(in srgb, var(--am-accent) 50%, transparent);
+	background: var(--am-accent-soft);
+	color: var(--am-accent);
 }
 
 /* Apple-style searchable combobox */
@@ -8292,5 +9494,502 @@ body.vscode-light .settings-dirty-bar {
 @media (max-width: 560px) {
 	.radio-form-grid {
 		grid-template-columns: 1fr;
+	}
+}
+
+/* ---------- Pi-style Settings Workspace & Provider Studio ---------- */
+
+.settings-page {
+	width: 100%;
+	max-width: 1080px;
+	margin: 0 auto;
+	padding-bottom: 56px;
+}
+
+.settings-page > .settings-shell {
+	max-width: none;
+	margin: 0;
+	padding-bottom: 0;
+	display: grid;
+	grid-template-columns: 196px minmax(0, 1fr);
+	align-items: start;
+	gap: 22px;
+}
+
+.settings-sidebar.settings-tabs {
+	position: sticky;
+	top: 10px;
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 14px;
+	margin: 0;
+	padding: 12px 10px;
+	border-radius: 14px;
+	overflow: visible;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+}
+
+.settings-nav-section {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.settings-nav-heading {
+	padding: 2px 10px 4px;
+	font-size: 10.5px;
+	font-weight: 700;
+	letter-spacing: 0.05em;
+	color: var(--am-fg-muted);
+	opacity: 0.7;
+	user-select: none;
+}
+
+.settings-sidebar .settings-tab {
+	flex: none;
+	width: 100%;
+	min-width: 0;
+	justify-content: flex-start;
+	padding: 8px 10px;
+	font-size: 12.5px;
+	border-radius: 9px;
+}
+
+.settings-sidebar .settings-tab-label {
+	flex: 1 1 auto;
+	text-align: left;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.settings-tab-count {
+	min-width: 18px;
+	height: 18px;
+	padding: 0 5px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--am-fg) 10%, transparent);
+	color: var(--am-fg-muted);
+	font-size: 10.5px;
+	font-weight: 700;
+	line-height: 18px;
+	text-align: center;
+	flex: none;
+}
+
+.settings-tab.is-active .settings-tab-count {
+	background: color-mix(in srgb, var(--am-accent) 18%, transparent);
+	color: var(--am-accent);
+}
+
+.settings-panel {
+	min-width: 0;
+}
+
+.settings-group-sub {
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--am-fg-muted);
+	margin-top: 2px;
+}
+
+/* AI Radio overview summary cards */
+
+.radio-overview-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+.radio-overview-card {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 6px;
+	padding: 14px 16px;
+	border-radius: 14px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
+	color: var(--am-fg);
+	text-align: left;
+	font-family: inherit;
+	cursor: pointer;
+	transition: border-color 150ms ease, background 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+}
+
+.radio-overview-card:hover {
+	border-color: color-mix(in srgb, var(--am-accent) 45%, var(--am-hairline));
+	background: color-mix(in srgb, var(--am-accent) 6%, var(--am-bg));
+	transform: translateY(-1px);
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.1);
+}
+
+.radio-overview-head {
+	width: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.radio-overview-kicker {
+	font-size: 11px;
+	font-weight: 700;
+	color: var(--am-fg-muted);
+	letter-spacing: 0.02em;
+}
+
+.radio-overview-title {
+	font-size: 14.5px;
+	font-weight: 700;
+	color: var(--am-fg);
+	line-height: 1.3;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-overview-meta {
+	font-size: 11.5px;
+	color: var(--am-fg-muted);
+	line-height: 1.4;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.radio-overview-link {
+	margin-top: 4px;
+	font-size: 11.5px;
+	font-weight: 600;
+	color: var(--am-accent);
+}
+
+/* Pi-style Master-Detail Provider Studio */
+
+.provider-studio-header {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 0 4px;
+}
+
+.provider-studio-copy {
+	min-width: 0;
+}
+
+.provider-studio-copy .settings-group-title {
+	font-size: 15px;
+	color: var(--am-fg);
+}
+
+.provider-studio {
+	display: grid;
+	grid-template-columns: 248px minmax(0, 1fr);
+	gap: 16px;
+	align-items: start;
+}
+
+.provider-list-pane {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px;
+	border-radius: 14px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-fg) 4.5%, var(--am-bg));
+}
+
+.provider-list-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 0 2px;
+}
+
+.provider-list-title {
+	font-size: 11.5px;
+	font-weight: 700;
+	color: var(--am-fg-muted);
+	letter-spacing: 0.02em;
+}
+
+.provider-preset-drawer {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+	padding: 10px;
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--am-fg) 4%, transparent);
+	border: 1px dashed var(--am-hairline);
+}
+
+.provider-preset-grid {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.provider-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.provider-list-empty {
+	padding: 14px 10px;
+	border-radius: 10px;
+	border: 1px dashed var(--am-hairline);
+	font-size: 11.5px;
+	line-height: 1.5;
+	color: var(--am-fg-muted);
+	text-align: center;
+}
+
+.provider-list-item {
+	display: flex;
+	align-items: flex-start;
+	gap: 9px;
+	width: 100%;
+	padding: 10px 11px;
+	border-radius: 10px;
+	border: 1px solid transparent;
+	background: color-mix(in srgb, var(--am-fg) 3%, transparent);
+	color: var(--am-fg);
+	text-align: left;
+	font-family: inherit;
+	cursor: pointer;
+	transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.provider-list-item:hover {
+	background: color-mix(in srgb, var(--am-fg) 7%, transparent);
+	border-color: var(--am-hairline);
+}
+
+.provider-list-item.is-selected {
+	background: color-mix(in srgb, var(--am-accent) 12%, var(--am-bg));
+	border-color: color-mix(in srgb, var(--am-accent) 45%, transparent);
+	box-shadow: 0 2px 10px color-mix(in srgb, var(--am-accent) 10%, transparent);
+}
+
+.provider-dot {
+	width: 8px;
+	height: 8px;
+	margin-top: 5px;
+	border-radius: 50%;
+	flex: none;
+	background: color-mix(in srgb, var(--am-fg-muted) 45%, transparent);
+}
+
+.provider-dot.is-ready {
+	background: #30d158;
+	box-shadow: 0 0 0 3px color-mix(in srgb, #30d158 20%, transparent);
+}
+
+.provider-item-body {
+	min-width: 0;
+	flex: 1 1 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.provider-item-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.provider-item-name {
+	font-size: 12.5px;
+	font-weight: 700;
+	color: var(--am-fg);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.provider-active-pill {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: color-mix(in srgb, #30d158 18%, transparent);
+	color: #30d158;
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 15px;
+}
+
+.provider-item-sub {
+	font-size: 11px;
+	color: var(--am-fg-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.provider-detail-pane {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	padding: 16px 18px;
+	border-radius: 14px;
+	border: 1px solid var(--am-hairline);
+	background: color-mix(in srgb, var(--am-fg) 5%, var(--am-bg));
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.provider-detail-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	padding-bottom: 12px;
+	border-bottom: 1px solid var(--am-hairline);
+	flex-wrap: wrap;
+}
+
+.provider-detail-title-wrap {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.provider-detail-title {
+	font-size: 15px;
+	font-weight: 700;
+	color: var(--am-fg);
+	line-height: 1.25;
+}
+
+.provider-detail-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.provider-detail-host {
+	font-size: 11px;
+	color: var(--am-fg-muted);
+	font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, monospace);
+	max-width: 340px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.provider-detail-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex: none;
+}
+
+.provider-detail-pane .radio-form-grid {
+	padding: 0;
+}
+
+.provider-detail-pane .radio-provider-note {
+	margin: 0;
+}
+
+.provider-action-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding-top: 2px;
+}
+
+.provider-save-btn {
+	margin-left: auto;
+	padding: 7px 14px;
+	font-size: 12px;
+}
+
+.provider-status-stack {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.provider-detail-foot {
+	padding-top: 8px;
+	border-top: 1px solid var(--am-hairline);
+}
+
+body.vscode-light .radio-overview-card,
+body.vscode-light .provider-list-pane,
+body.vscode-light .provider-detail-pane {
+	background: color-mix(in srgb, var(--am-fg) 3%, var(--am-bg));
+}
+
+body.vscode-light .provider-active-pill {
+	color: #15803d;
+	background: color-mix(in srgb, #15803d 14%, transparent);
+}
+
+body.vscode-light .provider-dot.is-ready {
+	background: #15803d;
+}
+
+@media (max-width: 900px) {
+	.provider-studio {
+		grid-template-columns: 1fr;
+	}
+
+	.provider-list {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+	}
+}
+
+@media (max-width: 740px) {
+	.settings-page > .settings-shell {
+		grid-template-columns: 1fr;
+		gap: 14px;
+	}
+
+	.settings-sidebar.settings-tabs {
+		position: sticky;
+		top: 0;
+		flex-direction: row;
+		align-items: center;
+		gap: 4px;
+		padding: 6px;
+		overflow-x: auto;
+	}
+
+	.settings-nav-section {
+		flex-direction: row;
+		align-items: center;
+		gap: 4px;
+	}
+
+	.settings-nav-heading {
+		display: none;
+	}
+
+	.settings-sidebar .settings-tab {
+		width: auto;
+		flex: 0 0 auto;
+		padding: 7px 11px;
+	}
+
+	.radio-overview-grid {
+		grid-template-columns: 1fr;
+	}
+
+	.provider-save-btn {
+		margin-left: 0;
 	}
 }

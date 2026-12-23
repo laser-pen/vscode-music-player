@@ -1484,6 +1484,9 @@ export class WindowsMusicDaemonCore {
 				this.scheduleTrackIsolation();
 				void this.maybePreNavigateNext();
 			} else {
+				console.error(
+					`[windows-music-daemon] playTrack landed on "${res.title}" instead of "${track.title}" (navigated=${Boolean(res.navigated)}, targetIdx=${res.targetIdx ?? -1}, landedIdx=${res.landedIdx ?? -1})`,
+				);
 				this.clearActiveTrack();
 				this.wasPlayingManagedTrack = false;
 				this.publish(this.makeState(undefined, res, status, -1), status === 'Playing' ? 2 : 3);
@@ -1789,7 +1792,11 @@ export class WindowsMusicDaemonCore {
 			await this.persistQueue();
 			this.broadcastQueue();
 			this.emitOptimisticLoading(nextTrack, nextIdx);
-			void this.playTrackAt(nextIdx).catch(() => undefined);
+			void this.playTrackAt(nextIdx).catch((err) => {
+				console.error(
+					`[windows-music-daemon] auto-advance playTrack failed: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			});
 			return 'advanced';
 		}
 

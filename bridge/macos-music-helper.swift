@@ -318,31 +318,102 @@ func handleRequest(_ req: [String: Any]) {
         let tid = escapeAS(req["trackId"] as? String ?? "")
         let title = escapeAS(req["title"] as? String ?? "")
         let artist = escapeAS(req["artist"] as? String ?? "")
+        let nativeTitle = escapeAS(req["nativeTitle"] as? String ?? "")
+        let nativeArtist = escapeAS(req["nativeArtist"] as? String ?? "")
+        let primaryTitle = nativeTitle.isEmpty ? title : nativeTitle
+        let primaryArtist = nativeArtist.isEmpty ? artist : nativeArtist
+        let altTitle = (!nativeTitle.isEmpty && nativeTitle != title) ? title : ""
+        let altArtist = artist
         let src = """
         tell application "Music"
             set lib to library playlist 1
             set targetTrack to missing value
-            if "\(tid)" is not "" then
+            if "\(tid)" is not "" and "\(tid)" does not start with "cat:" then
                 try
                     set targetTrack to first track of lib whose persistent ID is "\(tid)"
                 end try
+                if targetTrack is missing value then
+                    repeat with subPl in (every subscription playlist)
+                        try
+                            set targetTrack to first track of subPl whose persistent ID is "\(tid)"
+                            exit repeat
+                        end try
+                    end repeat
+                end if
+                if targetTrack is missing value then
+                    repeat with usrPl in (every user playlist)
+                        try
+                            set targetTrack to first track of usrPl whose persistent ID is "\(tid)"
+                            exit repeat
+                        end try
+                    end repeat
+                end if
             end if
-            if targetTrack is missing value and "\(tid)" is not "" then
-                repeat with sp in (every subscription playlist)
-                    try
-                        set targetTrack to first track of sp whose persistent ID is "\(tid)"
-                        exit repeat
-                    end try
-                end repeat
-            end if
-            if targetTrack is missing value and "\(title)" is not "" then
+            if targetTrack is missing value and "\(primaryTitle)" is not "" then
                 try
-                    if "\(artist)" is not "" then
-                        set targetTrack to first track of lib whose name is "\(title)" and artist is "\(artist)"
+                    if "\(primaryArtist)" is not "" then
+                        set targetTrack to first track of lib whose name is "\(primaryTitle)" and artist is "\(primaryArtist)"
                     else
-                        set targetTrack to first track of lib whose name is "\(title)"
+                        set targetTrack to first track of lib whose name is "\(primaryTitle)"
                     end if
                 end try
+                if targetTrack is missing value then
+                    repeat with subPl in (every subscription playlist)
+                        try
+                            if "\(primaryArtist)" is not "" then
+                                set targetTrack to first track of subPl whose name is "\(primaryTitle)" and artist is "\(primaryArtist)"
+                            else
+                                set targetTrack to first track of subPl whose name is "\(primaryTitle)"
+                            end if
+                            exit repeat
+                        end try
+                    end repeat
+                end if
+                if targetTrack is missing value then
+                    repeat with usrPl in (every user playlist)
+                        try
+                            if "\(primaryArtist)" is not "" then
+                                set targetTrack to first track of usrPl whose name is "\(primaryTitle)" and artist is "\(primaryArtist)"
+                            else
+                                set targetTrack to first track of usrPl whose name is "\(primaryTitle)"
+                            end if
+                            exit repeat
+                        end try
+                    end repeat
+                end if
+            end if
+            if targetTrack is missing value and "\(altTitle)" is not "" then
+                try
+                    if "\(altArtist)" is not "" then
+                        set targetTrack to first track of lib whose name is "\(altTitle)" and artist is "\(altArtist)"
+                    else
+                        set targetTrack to first track of lib whose name is "\(altTitle)"
+                    end if
+                end try
+                if targetTrack is missing value then
+                    repeat with subPl in (every subscription playlist)
+                        try
+                            if "\(altArtist)" is not "" then
+                                set targetTrack to first track of subPl whose name is "\(altTitle)" and artist is "\(altArtist)"
+                            else
+                                set targetTrack to first track of subPl whose name is "\(altTitle)"
+                            end if
+                            exit repeat
+                        end try
+                    end repeat
+                end if
+                if targetTrack is missing value then
+                    repeat with usrPl in (every user playlist)
+                        try
+                            if "\(altArtist)" is not "" then
+                                set targetTrack to first track of usrPl whose name is "\(altTitle)" and artist is "\(altArtist)"
+                            else
+                                set targetTrack to first track of usrPl whose name is "\(altTitle)"
+                            end if
+                            exit repeat
+                        end try
+                    end repeat
+                end if
             end if
             if targetTrack is missing value then
                 return ""

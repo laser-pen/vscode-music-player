@@ -1574,4 +1574,33 @@ describe('WindowsMusicDaemonBackend integration', () => {
 		assert.equal(h.pushes.at(-1).state.volume, 0.8);
 		assert.equal(h.pushes.at(-1).meta.stateCode, 2);
 	});
+
+	it('replaces daemon queue via setQueue when jump() is called against a drifted daemon queue', async () => {
+		const h = createBackendHarness();
+		const oldTrack = track(1, { id: 'i.old1', catalogId: 'cat.old1', title: 'Old Song' });
+		const newTrack1 = track(2, { id: 'i.new1', catalogId: 'cat.new1', title: 'New Song 1' });
+		const newTrack2 = track(3, { id: 'i.new2', catalogId: 'cat.new2', title: 'New Song 2' });
+		h.daemonClient.emit('hello', {
+			queue: {
+				tracks: [oldTrack],
+				original: [oldTrack],
+				index: 0,
+				repeat: 'off',
+				shuffled: false,
+				origin: 'extension',
+				version: 1,
+			},
+			state: undefined,
+			stateCode: 0,
+		});
+
+		await h.backend.jump(1, [newTrack1, newTrack2]);
+		assert.equal(h.daemonClient.ops('jump').length, 0, 'must not jump into stale daemon queue');
+		assert.equal(h.daemonClient.ops('setQueue').length, 1, 'must replace drifted daemon queue via setQueue');
+		assert.equal(h.daemonClient.ops('setQueue')[0].params.startAt, 1);
+		assert.deepEqual(
+			h.daemonClient.ops('setQueue')[0].params.tracks.map((t) => t.id),
+			[newTrack1.id, newTrack2.id],
+		);
+	});
 });

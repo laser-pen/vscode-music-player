@@ -1792,7 +1792,13 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 			Start-Sleep -Milliseconds 40
 			$state = Get-PlaybackState -Lightweight
 		}
-		if ($state -and $state.session -and $state.status -eq 'Paused') {
+		$switchedToTarget = $restarted -or ($state -and ((Test-TitleEqual ([string]$state.title) $title) -or (Test-TitleBoundaryMatch ([string]$state.title) $title))) -or ($targetIdx -ge 0 -and $curIdx -eq $targetIdx)
+		if (-not $switchedToTarget -and $state -and $beforeState -and $beforeState.title -and ([string]$state.title -eq [string]$beforeState.title)) {
+			# Never call TryPlayAsync() on the previous paused track (e.g. paused by AI Radio serial mode);
+			# fail explicitly so callers report the failure instead of resuming the old playlist.
+			throw "Apple Music client did not switch to target track: $title"
+		}
+		if ($switchedToTarget -and $state -and $state.session -and $state.status -eq 'Paused') {
 			$s = Get-SmtcSession
 			if ($s) {
 				try { [void](Await-Op ($s.TryPlayAsync()) ([bool])) } catch { }

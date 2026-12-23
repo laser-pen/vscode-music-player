@@ -42,7 +42,7 @@ class Diagnostics {
 	}
 
 	/** Recent failures, newest last. Used by the settings page. */
-	recentFailures(limit = 5): { at: number; scope: string; message: string }[] {
+	recentFailures(limit = 10): { at: number; scope: string; message: string }[] {
 		return this.entries
 			.filter((entry) => entry.level === 'error')
 			.slice(-limit)

@@ -281,7 +281,11 @@ function Invoke-PlayFile($p) {
 		throw "mci open failed ($([MpMci]::LastError)): $openResult"
 	}
 	[MpMci]::Send("setaudio mpradio volume to $volInt") | Out-Null
-	[MpMci]::Send('play mpradio') | Out-Null
+	$playResult = [MpMci]::Send('play mpradio')
+	if ([MpMci]::LastError -ne 0) {
+		Close-MciAlias
+		throw "mci play failed ($([MpMci]::LastError)): $playResult"
+	}
 
 	$stopped = $false
 	try {

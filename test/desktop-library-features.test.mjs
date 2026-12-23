@@ -934,6 +934,186 @@ describe('AppleMusicCatalogClient', () => {
 			assert.equal(headerOf(call, 'Music-User-Token'), undefined);
 		}
 	});
+
+	it('loadForYou() retains more than 4 personalized shelves and flattens nested recommendation groups', async () => {
+		const tokens = createTokens();
+		const groups = Array.from({ length: 6 }, (_, idx) => ({
+			id: `group-${idx + 1}`,
+			type: 'personalized-recommendations',
+			attributes: { title: { stringForDisplay: `Shelf ${idx + 1}` } },
+			relationships: {
+				contents: {
+					data: [{ id: `pl.shelf${idx + 1}`, type: 'playlists' }],
+				},
+			},
+		}));
+		groups.push({
+			id: 'group-nested',
+			type: 'personalized-recommendations',
+			attributes: {
+				title: { stringForDisplay: 'Made For You' },
+				isGroupRecommendation: true,
+			},
+			relationships: {
+				recommendations: {
+					data: [{ id: 'sub-chill', type: 'personalized-recommendations' }],
+				},
+			},
+		});
+		const included = [
+			...Array.from({ length: 6 }, (_, idx) => ({
+				id: `pl.shelf${idx + 1}`,
+				type: 'playlists',
+				attributes: {
+					name: idx === 5 ? 'Chill Mix' : `Playlist ${idx + 1}`,
+					curatorName: 'Apple Music',
+					artwork: { url: `https://art.example/p${idx + 1}/100x100bb.jpg` },
+				},
+			})),
+			{
+				id: 'sub-chill',
+				type: 'personalized-recommendations',
+				attributes: { title: { stringForDisplay: 'Chill Mixes' } },
+				relationships: {
+					contents: {
+						data: [{ id: 'pl.pm-chill', type: 'playlists' }],
+					},
+				},
+			},
+			{
+				id: 'pl.pm-chill',
+				type: 'playlists',
+				attributes: {
+					name: 'Deep Chill Mix',
+					curatorName: 'Apple Music',
+					artwork: { url: 'https://art.example/chill/100x100bb.jpg' },
+				},
+			},
+		];
+		useFetch((record) => {
+			const url = new URL(record.url);
+			if (url.pathname === '/v1/me/recommendations') {
+				assert.equal(url.searchParams.get('limit'), '25');
+				return jsonResponse(200, { data: groups, included });
+			}
+			if (url.pathname === '/v1/me/recent/played/tracks') {
+				return jsonResponse(200, { data: [] });
+			}
+			if (url.pathname === '/v1/catalog/jp/charts') {
+				return jsonResponse(200, { results: {} });
+			}
+			return errorResponse(404);
+		});
+
+		const client = new AppleMusicCatalogClient({
+			tokens,
+			tryUserToken: async () => 'user-token',
+			language: () => 'en-US',
+		});
+		const data = await client.loadForYou();
+
+		assert.equal(data.personalized, true);
+		const byId = new Map(data.sections.map((section) => [section.id, section]));
+		assert.equal(data.sections.length, 7);
+		assert.equal(byId.get('rec-group-6')?.items[0]?.title, 'Chill Mix');
+		assert.equal(byId.get('rec-sub-chill')?.title, 'Chill Mixes');
+		assert.equal(byId.get('rec-sub-chill')?.items[0]?.title, 'Deep Chill Mix');
+	});
+
+	it('catalogTracksOf() loads cloud library playlists (p.*) and falls back to amp host for personal mixes', async () => {
+		const tokens = createTokens();
+		const { calls } = useFetch((record) => {
+			const url = new URL(record.url);
+			if (url.pathname === '/v1/me/library/playlists/p.cloud1/tracks') {
+				return jsonResponse(200, {
+					data: [
+						{
+							id: 'i.libtrack1',
+							type: 'library-songs',
+							attributes: {
+								name: 'Cloud Song',
+								artistName: 'Cloud Artist',
+								albumName: 'Cloud Album',
+								durationInMillis: 195000,
+								playParams: { catalogId: '987654' },
+							},
+						},
+					],
+				});
+			}
+			if (url.pathname === '/v1/catalog/jp/playlists/pl.pm-chill/tracks') {
+				if (url.hostname === 'api.music.apple.com') {
+					return errorResponse(404);
+				}
+				return jsonResponse(200, {
+					data: [songResource('chill-song', { name: 'Chill Song' })],
+				});
+			}
+			return errorResponse(404);
+		});
+
+		const client = new AppleMusicCatalogClient({
+			tokens,
+			tryUserToken: async () => 'user-token',
+			language: () => 'en-US',
+		});
+
+		const libTracks = await client.catalogTracksOf('playlist', 'p.cloud1');
+		assert.equal(libTracks.length, 1);
+		assert.equal(libTracks[0].id, 'i.libtrack1');
+		assert.equal(libTracks[0].catalogId, '987654');
+
+		const mixTracks = await client.catalogTracksOf('playlist', 'pl.pm-chill');
+		assert.equal(mixTracks.length, 1);
+		assert.equal(mixTracks[0].id, 'cat:chill-song');
+		assert.ok(calls.some((c) => c.url.startsWith('https://amp-api.music.apple.com/v1/catalog/jp/playlists/pl.pm-chill/tracks')));
+	});
+
+	it('loadForYou(libraryHint) falls back to library taste when personalized shelves fail but recent played succeeds', async () => {
+		const tokens = createTokens();
+		useFetch((record) => {
+			const pathname = new URL(record.url).pathname;
+			if (pathname === '/v1/me/recommendations') {
+				return errorResponse(500);
+			}
+			if (pathname === '/v1/me/recent/played/tracks') {
+				return jsonResponse(200, {
+					data: [songResource('r1'), songResource('r2'), songResource('r3')],
+				});
+			}
+			if (pathname === '/v1/catalog/jp/search') {
+				return jsonResponse(200, {
+					results: {
+						songs: { data: [songResource('taste-1', { name: 'Taste Track', artistName: 'Fav Artist' })] },
+						playlists: { data: [] },
+					},
+				});
+			}
+			if (pathname === '/v1/catalog/jp/charts') {
+				return jsonResponse(200, { results: {} });
+			}
+			return errorResponse(404);
+		});
+
+		const client = new AppleMusicCatalogClient({
+			tokens,
+			tryUserToken: async () => 'user-token',
+			language: () => 'en-US',
+		});
+		const data = await client.loadForYou({
+			songs: [],
+			albums: [],
+			playlists: [],
+			artists: [{ name: 'Fav Artist', trackCount: 5, albumCount: 1 }],
+			fetchedAt: Date.now(),
+			schema: 4,
+		});
+
+		assert.equal(data.personalized, true);
+		const ids = data.sections.map((s) => s.id);
+		assert.ok(ids.includes('recent-played'));
+		assert.ok(ids.includes('taste-songs'));
+	});
 });
 
 describe('LibrarySource library mutations', () => {

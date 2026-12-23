@@ -8,7 +8,7 @@ import type { JsonCache } from '../cache';
 import type { Track } from '../core/model';
 import { diagnostics } from '../diagnostics';
 import { isWsl } from '../shared-paths';
-import type { BackendMode, PlaybackBackend, ResolvedBackendId } from './backend';
+import type { AuthState, BackendMode, PlaybackBackend, ResolvedBackendId } from './backend';
 import { CdpBridge, detectInstalledBrowsers } from './bridge';
 import { isMacMusicAppInstalled } from './macos-jxa';
 import { MacMusicAppBackend } from './macos-music-backend';
@@ -17,11 +17,26 @@ import { WindowsMusicDaemonBackend } from './windows-music-daemon-backend';
 import { WindowsMusicDaemonClient } from './windows-music-daemon-client';
 import { isWindowsMusicAppInstalled } from './windows-music-client';
 
+export interface CloudAuthController {
+	/** Opens the Apple Music web login window to capture a `media-user-token`. */
+	signIn(): Promise<void>;
+	/** Checks whether the login window completed authorization and caches the token when ready. */
+	pollAuth(): Promise<AuthState>;
+	/** Closes the temporary login browser window once token capture finishes. */
+	closeWindow(): Promise<void>;
+	/** Clears the cached cloud token and any browser cookies. */
+	signOut(): Promise<void>;
+	/** Returns true when a cached `media-user-token` is available. */
+	isConnected(): Promise<boolean>;
+	dispose(): void;
+}
+
 export interface MusicRuntime {
 	readonly id: ResolvedBackendId;
 	readonly backend: PlaybackBackend;
 	readonly libraryProvider: LibraryProvider;
 	readonly tokens?: TokenManager;
+	readonly cloudAuth?: CloudAuthController;
 	dispose(): void;
 }
 
@@ -126,45 +141,132 @@ export function listBackendOptions(customBrowserPath?: string): BackendOptionInf
 
 export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 	const resolved = resolveBackendId(cfg.mode);
+	const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
+	const localizer = new MetadataLocalizer({
+		tryDeveloperToken: () => tokens.developerToken().catch(() => undefined),
+		cache: cfg.metaLocaleCache,
+		artistCache: cfg.artistLocaleCache,
+	});
+	const startLang = cfg.metadataLanguage();
+	const startQuery = startLang !== 'storefront' ? `?l=${encodeURIComponent(startLang)}` : '';
 
 	if (resolved === 'macos-app') {
 		const watcherScript = path.join(cfg.extensionPath, 'bridge', 'macos-music-watcher.js');
 		const helperBinary = path.join(cfg.extensionPath, 'bridge', 'bin', 'macos-music-helper');
-		const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
 		const backend = new MacMusicAppBackend(watcherScript, helperBinary, cfg.storefront);
+		let cloudBridge: CdpBridge | undefined;
+		let cloudBackend: MusicKitBackend | undefined;
+		const ensureCloudAuth = (): { bridge: CdpBridge; auth: MusicKitBackend } => {
+			if (!cloudBridge || !cloudBackend) {
+				cloudBridge = new CdpBridge(path.join(cfg.extensionPath, 'bridge', 'cdp-bridge.ps1'), {
+					port: cfg.debugPort,
+					browserPath: cfg.browserPath,
+					watchdogScriptPath: path.join(cfg.extensionPath, 'bridge', 'grace-watchdog.js'),
+					startUrl: `${cfg.origin}/${cfg.storefront}/library/songs${startQuery}`,
+					graceSeconds: 0,
+				});
+				cloudBackend = new MusicKitBackend(
+					cloudBridge,
+					cfg.storefront,
+					cfg.origin,
+					async (force = false) => {
+						await tokens.getUserToken(cloudBridge!, force);
+					},
+				);
+			}
+			return { bridge: cloudBridge, auth: cloudBackend };
+		};
+		const refreshCloudUserToken = async (): Promise<string | undefined> => {
+			const { bridge } = ensureCloudAuth();
+			try {
+				if (!bridge.isAttached) {
+					await bridge.attach('hidden');
+				}
+				return await tokens.getUserToken(bridge, true);
+			} catch (err) {
+				diagnostics.warn(
+					'auth',
+					`macOS cloud token refresh skipped: ${err instanceof Error ? err.message : String(err)}`,
+				);
+				return undefined;
+			} finally {
+				await bridge.close().catch(() => undefined);
+			}
+		};
+		const cloudAuth: CloudAuthController = {
+			signIn: async () => {
+				const { auth } = ensureCloudAuth();
+				await auth.signIn();
+			},
+			pollAuth: async () => {
+				if (!cloudBridge || !cloudBackend) {
+					return { authorized: false, running: false };
+				}
+				const state = await cloudBackend.authState();
+				if (state.authorized) {
+					try {
+						await tokens.getUserToken(cloudBridge, true);
+					} catch (err) {
+						diagnostics.warn(
+							'auth',
+							`macOS cloud token read failed: ${err instanceof Error ? err.message : String(err)}`,
+						);
+						return { ...state, authorized: false };
+					}
+				}
+				return state;
+			},
+			closeWindow: async () => {
+				if (cloudBridge) {
+					await cloudBridge.close().catch(() => undefined);
+				}
+			},
+			signOut: async () => {
+				if (cloudBackend) {
+					await cloudBackend.signOut().catch(() => undefined);
+				}
+				if (cloudBridge) {
+					await cloudBridge.close().catch(() => undefined);
+				}
+				await tokens.clearUserToken();
+			},
+			isConnected: () => tokens.hasCachedUserToken(),
+			dispose: () => {
+				cloudBackend?.dispose();
+				cloudBridge?.dispose();
+				cloudBackend = undefined;
+				cloudBridge = undefined;
+			},
+		};
 		const libraryProvider = new MacMusicLibraryProvider(
 			cfg.storefront,
 			cfg.trackCache,
 			cfg.macArtworkCache,
 			tokens,
 			cfg.metadataLanguage,
+			localizer,
+			refreshCloudUserToken,
 		);
 		return {
 			id: 'macos-app',
 			backend,
 			libraryProvider,
 			tokens,
+			cloudAuth,
 			dispose: () => {
+				cloudAuth.dispose();
 				libraryProvider.dispose();
 				backend.dispose();
 			},
 		};
 	}
 
-	const startLang = cfg.metadataLanguage();
-	const startQuery = startLang !== 'storefront' ? `?l=${encodeURIComponent(startLang)}` : '';
 	const bridge = new CdpBridge(path.join(cfg.extensionPath, 'bridge', 'cdp-bridge.ps1'), {
 		port: cfg.debugPort,
 		browserPath: cfg.browserPath,
 		watchdogScriptPath: path.join(cfg.extensionPath, 'bridge', 'grace-watchdog.js'),
 		startUrl: `${cfg.origin}/${cfg.storefront}/library/songs${startQuery}`,
 		graceSeconds: cfg.graceSeconds,
-	});
-	const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
-	const localizer = new MetadataLocalizer({
-		tryDeveloperToken: () => tokens.developerToken().catch(() => undefined),
-		cache: cfg.metaLocaleCache,
-		artistCache: cfg.artistLocaleCache,
 	});
 	if (resolved === 'windows-app') {
 		const authBackend = new MusicKitBackend(bridge, cfg.storefront, cfg.origin, async (force = false) => {

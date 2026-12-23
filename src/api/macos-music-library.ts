@@ -12,6 +12,7 @@ import {
 import type { LibraryProvider } from './provider';
 import type { JsonCache } from '../cache';
 import { AppleMusicCatalogClient } from './catalog';
+import type { MetadataLocalizer } from './metadata-localize';
 import { ApiHttpError, apiRequest, TokenManager } from './tokens';
 import {
 	LIBRARY_SCHEMA,
@@ -380,12 +381,16 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 		private readonly artworkUrlCache: JsonCache<string | null>,
 		private readonly tokens?: TokenManager,
 		private readonly language: () => string = () => 'en-US',
+		localizer?: MetadataLocalizer,
+		private readonly refreshUserToken?: () => Promise<string | undefined>,
 	) {
 		if (tokens) {
 			this.catalog = new AppleMusicCatalogClient({
 				tokens,
 				tryUserToken: () => tokens.peekCachedUserToken(),
+				refreshUserToken,
 				language: this.language,
+				localizer,
 			});
 		}
 	}
@@ -674,6 +679,12 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 	}
 
 	async tracksOf(kind: 'album' | 'playlist', id: string): Promise<Track[]> {
+		if (
+			this.catalog &&
+			((kind === 'album' && id.startsWith('l.')) || (kind === 'playlist' && id.startsWith('p.')))
+		) {
+			return this.catalog.catalogTracksOf(kind, id);
+		}
 		if (kind === 'album') {
 			const inMem = this.albumTracksById.get(id);
 			if (inMem) {
@@ -821,26 +832,32 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 	): Promise<{ libraryId?: string }> {
 		const plural = kind === 'song' ? 'songs' : kind === 'album' ? 'albums' : 'playlists';
 		if (this.tokens) {
-			const user = await this.tokens.peekCachedUserToken();
+			let user = await this.tokens.peekCachedUserToken();
 			if (user) {
 				const path = `/v1/me/library?ids[${plural}]=${encodeURIComponent(catalogId)}`;
-				const postOnce = async (host: 'api' | 'amp') => {
+				const postOnce = async (host: 'api' | 'amp', activeUser: string) => {
 					const dev = await this.tokens!.developerToken();
 					return apiRequest<{ data?: { id?: string }[] }>({
 						host,
 						method: 'POST',
 						path,
 						developer: dev,
-						user,
+						user: activeUser,
 					});
 				};
 				const post = async (host: 'api' | 'amp') => {
 					try {
-						return await postOnce(host);
+						return await postOnce(host, user!);
 					} catch (err) {
 						if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
 							this.tokens!.invalidateDeveloperToken();
-							return await postOnce(host);
+							if (this.refreshUserToken) {
+								const refreshed = await this.refreshUserToken().catch(() => undefined);
+								if (refreshed) {
+									user = refreshed;
+								}
+							}
+							return await postOnce(host, user!);
 						}
 						throw err;
 					}

@@ -10,7 +10,13 @@ import {
 	RadioDailyStateStore,
 	type RadioDailyInspect,
 } from './briefing';
-import { generateRadioScript } from './script';
+import {
+	buildFallbackClosing,
+	generatePlaylistRadioPlan,
+	generateRadioScript,
+	MAX_PLAYLIST_PLAN_TRACKS,
+	type RadioPlaylistPlan,
+} from './script';
 import { RadioVoiceEngine, type SynthesizedClip } from './tts';
 import type {
 	RadioConfig,
@@ -58,6 +64,7 @@ export interface RadioControllerDeps {
 	fetchWeatherFn?: typeof fetchWeather;
 	fetchNewsFn?: typeof fetchNewsBrief;
 	generateScriptFn?: typeof generateRadioScript;
+	generatePlaylistPlanFn?: typeof generatePlaylistRadioPlan;
 	fadeStepMs?: number;
 	postSpeechPauseMs?: number;
 }
@@ -69,8 +76,36 @@ interface PrefetchedBroadcast {
 	segmentKind: RadioSegmentKind;
 	usedLlm: boolean;
 	slot: RadioTimeSlot;
+	needSlotGreeting: boolean;
 	hadDailyBrief: boolean;
 	createdAt: number;
+}
+
+interface InFlightPrefetch {
+	trackId: string;
+	needSlotGreeting: boolean;
+	needDailyBrief: boolean;
+	promise: Promise<PrefetchedBroadcast | undefined>;
+}
+
+function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		return Promise.reject(createAbortError());
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(createAbortError());
+		signal.addEventListener('abort', onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener('abort', onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener('abort', onAbort);
+				reject(error);
+			},
+		);
+	});
 }
 
 interface PreparedBroadcast {
@@ -169,8 +204,8 @@ export class RadioController {
 	private readonly dailyStore: RadioDailyStateStore;
 	private readonly voiceEngine: RadioVoiceEngineLike;
 	private readonly fetchWeatherFn: typeof fetchWeather;
-	private readonly fetchNewsFn: typeof fetchNewsBrief;
 	private readonly generateScriptFn: typeof generateRadioScript;
+	private readonly generatePlaylistPlanFn: typeof generatePlaylistRadioPlan;
 	private readonly fadeStepMs: number | undefined;
 	private readonly postSpeechPauseMs: number;
 
@@ -183,6 +218,7 @@ export class RadioController {
 	private trackTitle: string | undefined;
 	private contextLabel: string | undefined;
 	private engineLabel: string | undefined;
+	private usedLlm: boolean | undefined;
 	private canSkip = false;
 
 	private savedUserVolume = 0.85;
@@ -201,6 +237,19 @@ export class RadioController {
 	private prefetchCache = new Map<string, PrefetchedBroadcast>();
 	private prefetchController: AbortController | undefined;
 	private prefetchTrackId: string | undefined;
+	private inFlightPrefetch: InFlightPrefetch | undefined;
+	private warmUpController: AbortController | undefined;
+	private activePlan: RadioPlaylistPlan | undefined;
+	private activePlanTrackIds: string[] = [];
+	private inFlightPlan:
+		| {
+				key: string;
+				trackIds: string[];
+				controller: AbortController;
+				promise: Promise<RadioPlaylistPlan | undefined>;
+		  }
+		| undefined;
+	private closingSpokenForKey = '';
 
 	constructor(private readonly deps: RadioControllerDeps) {
 		this.dailyStore = deps.dailyStore ?? new RadioDailyStateStore(path.join(deps.sharedCacheDir, 'radio-daily.json'));
@@ -211,8 +260,8 @@ export class RadioController {
 				cacheDir: deps.sharedCacheDir,
 			});
 		this.fetchWeatherFn = deps.fetchWeatherFn ?? fetchWeather;
-		this.fetchNewsFn = deps.fetchNewsFn ?? fetchNewsBrief;
 		this.generateScriptFn = deps.generateScriptFn ?? generateRadioScript;
+		this.generatePlaylistPlanFn = deps.generatePlaylistPlanFn ?? generatePlaylistRadioPlan;
 		this.fadeStepMs = deps.fadeStepMs !== undefined ? Math.max(0, deps.fadeStepMs) : undefined;
 		this.postSpeechPauseMs =
 			deps.postSpeechPauseMs !== undefined
@@ -238,6 +287,10 @@ export class RadioController {
 		}
 	}
 
+	isTransitioning(): boolean {
+		return this.transitioning;
+	}
+
 	getStatus(): RadioStatus {
 		let config: RadioConfig | undefined;
 		try {
@@ -255,8 +308,225 @@ export class RadioController {
 			anchorName: config?.hostName,
 			stationName: config?.stationName,
 			engineLabel: this.engineLabel,
+			usedLlm: this.usedLlm,
 			canSkip: this.canSkip,
 		};
+	}
+
+	invalidatePrefetch(): void {
+		const prefetchCtrl = this.prefetchController;
+		this.prefetchController = undefined;
+		this.prefetchTrackId = undefined;
+		this.inFlightPrefetch = undefined;
+		this.lastPrefetchForTrackId = '';
+		if (prefetchCtrl && !prefetchCtrl.signal.aborted) {
+			try {
+				prefetchCtrl.abort();
+			} catch {
+				// ignore
+			}
+		}
+		const planInFlight = this.inFlightPlan;
+		this.inFlightPlan = undefined;
+		if (planInFlight && !planInFlight.controller.signal.aborted) {
+			try {
+				planInFlight.controller.abort();
+			} catch {
+				// ignore
+			}
+		}
+		this.activePlan = undefined;
+		this.activePlanTrackIds = [];
+		this.closingSpokenForKey = '';
+		for (const entry of this.prefetchCache.values()) {
+			void this.cleanupClip(entry.clip);
+		}
+		this.prefetchCache.clear();
+	}
+
+	private computePlanWindow(tracks: readonly Track[], startIndex: number): Track[] {
+		if (tracks.length <= MAX_PLAYLIST_PLAN_TRACKS) {
+			return [...tracks];
+		}
+		const start = Math.max(0, Math.min(startIndex, tracks.length - 1));
+		return tracks.slice(start, start + MAX_PLAYLIST_PLAN_TRACKS);
+	}
+
+	private buildPlanKey(windowTracks: readonly Track[], contextLabel: string, config: RadioConfig): string {
+		const ids = windowTracks.map((t) => t.id).join(',');
+		return [
+			contextLabel || '',
+			config.hostName || '',
+			config.stationName || '',
+			config.llmBaseUrl || '',
+			config.llmModel || '',
+			ids,
+		].join('|');
+	}
+
+	private async ensurePlaylistPlan(
+		queueTracks: readonly Track[],
+		trackIndex: number,
+		context: RadioContextInfo,
+		greeting: RadioGreetingContext,
+		signal?: AbortSignal,
+	): Promise<RadioPlaylistPlan | undefined> {
+		if (!queueTracks.length) {
+			return undefined;
+		}
+		const config = this.deps.getConfig();
+		const targetTrack = queueTracks[Math.max(0, Math.min(trackIndex, queueTracks.length - 1))];
+		const windowTracks = this.computePlanWindow(queueTracks, trackIndex);
+		const key = this.buildPlanKey(windowTracks, context.label, config);
+
+		if (
+			this.activePlan &&
+			(this.activePlan.key === key ||
+				(this.activePlanTrackIds.includes(targetTrack.id) &&
+					this.activePlan.key.startsWith(
+						`${context.label || ''}|${config.hostName || ''}|${config.stationName || ''}|${config.llmBaseUrl || ''}|${config.llmModel || ''}|`,
+					)))
+		) {
+			return this.activePlan;
+		}
+
+		if (
+			this.inFlightPlan &&
+			(this.inFlightPlan.key === key || this.inFlightPlan.trackIds.includes(targetTrack.id))
+		) {
+			return signal ? raceSignal(this.inFlightPlan.promise, signal) : this.inFlightPlan.promise;
+		}
+
+		const prevInFlight = this.inFlightPlan;
+		this.inFlightPlan = undefined;
+		if (prevInFlight && !prevInFlight.controller.signal.aborted) {
+			try {
+				prevInFlight.controller.abort();
+			} catch {
+				// ignore
+			}
+		}
+
+		const controller = new AbortController();
+		const trackIds = windowTracks.map((t) => t.id);
+		const promise = (async (): Promise<RadioPlaylistPlan | undefined> => {
+			try {
+				const planGreeting: RadioGreetingContext = { ...greeting };
+				await this.fetchGreetingExtras(config, planGreeting, controller.signal);
+				if (controller.signal.aborted) {
+					return undefined;
+				}
+				const plan = await this.generatePlaylistPlanFn({
+					key,
+					config,
+					tracks: windowTracks,
+					context: { ...context, trackCount: queueTracks.length, isNewContext: true },
+					greeting: planGreeting,
+					signal: controller.signal,
+				});
+				if (controller.signal.aborted) {
+					return undefined;
+				}
+				this.activePlan = plan;
+				this.activePlanTrackIds = trackIds;
+				this.closingSpokenForKey = '';
+				return plan;
+			} catch (error) {
+				if (!controller.signal.aborted && !isAbortError(error)) {
+					diagnostics.error('radio', `playlist plan failed: ${errorMessage(error)}`);
+				}
+				return undefined;
+			} finally {
+				if (this.inFlightPlan?.controller === controller) {
+					this.inFlightPlan = undefined;
+				}
+			}
+		})();
+
+		this.inFlightPlan = { key, trackIds, controller, promise };
+		return signal ? raceSignal(promise, signal) : promise;
+	}
+
+	warmUp(opts?: {
+		queueItems?: readonly Track[];
+		queueIndex?: number;
+		repeatMode?: RepeatMode;
+		contextLabel?: string;
+		currentTrack?: Track;
+	}): void {
+		if (!this.isEnabled()) {
+			return;
+		}
+		const config = this.deps.getConfig();
+		const daily = this.safeInspectDaily();
+		if (daily.needDailyBrief) {
+			const prevWarm = this.warmUpController;
+			if (!prevWarm || prevWarm.signal.aborted) {
+				const ctrl = new AbortController();
+				this.warmUpController = ctrl;
+				const greeting: RadioGreetingContext = { ...daily };
+				void this.fetchGreetingExtras(config, greeting, ctrl.signal)
+					.then(() => {
+						diagnostics.info('radio', 'daily weather pre-warmed');
+					})
+					.catch(() => undefined)
+					.finally(() => {
+						if (this.warmUpController === ctrl) {
+							this.warmUpController = undefined;
+						}
+					});
+			}
+		}
+		const items = opts?.queueItems;
+		if (!items || items.length === 0) {
+			return;
+		}
+		const idx = opts.queueIndex ?? -1;
+		const repeat = opts.repeatMode ?? 'off';
+		if (repeat === 'one') {
+			return;
+		}
+		const label = opts.contextLabel || this.lastContextLabel || '当前歌单';
+		const planCtx: RadioContextInfo = this.lastContextInfo
+			? { ...this.lastContextInfo, label, trackCount: items.length, isNewContext: true }
+			: {
+					label,
+					kind: 'other',
+					trackCount: items.length,
+					sampleArtists: [],
+					sampleTitles: [],
+					isNewContext: true,
+				};
+		const currentTrack = opts.currentTrack ?? (idx >= 0 ? items[idx] : undefined);
+		const nextIdx = idx >= 0 ? idx + 1 : 0;
+		const nextTrack = items[nextIdx] ?? (repeat === 'all' && idx >= 0 ? items[0] : undefined);
+
+		void this.ensurePlaylistPlan(items, Math.max(0, idx >= 0 ? idx : 0), planCtx, daily)
+			.then(() => {
+				if (!this.isEnabled()) {
+					return;
+				}
+				if (!nextTrack || (currentTrack && nextTrack.id === currentTrack.id)) {
+					return;
+				}
+				const followIdx = nextIdx + 1;
+				const followUpTrack =
+					items[followIdx] ??
+					(repeat === 'all' && followIdx >= items.length && items.length > 2 ? items[0] : undefined);
+				const prefetchKey = `${currentTrack?.id ?? 'idle'}->${nextTrack.id}`;
+				if (
+					this.lastPrefetchForTrackId === prefetchKey &&
+					(this.prefetchCache.has(nextTrack.id) || this.prefetchTrackId === nextTrack.id)
+				) {
+					return;
+				}
+				this.lastPrefetchForTrackId = prefetchKey;
+				void this.prefetch(nextTrack, currentTrack, label, {
+					includePendingGreeting: true,
+					followUpTrack: followUpTrack && followUpTrack.id !== nextTrack.id ? followUpTrack : undefined,
+				}).catch(() => undefined);
+			})
+			.catch(() => undefined);
 	}
 
 	notifyUserVolume(volume: number): void {
@@ -311,6 +581,7 @@ export class RadioController {
 		this.segmentKind = undefined;
 		this.script = undefined;
 		this.engineLabel = undefined;
+		this.usedLlm = undefined;
 		this.canSkip = false;
 		this.notifyStatus();
 	}
@@ -339,6 +610,8 @@ export class RadioController {
 		startMusic: () => Promise<void>;
 		wasPlaying: boolean;
 		isRepeatOne?: boolean;
+		queueTracks?: readonly Track[];
+		trackIndex?: number;
 	}): Promise<void> {
 		const cfg = this.deps.getConfig();
 		const backend = this.deps.getBackend();
@@ -409,18 +682,40 @@ export class RadioController {
 		this.segmentKind = undefined;
 		this.script = undefined;
 		this.engineLabel = undefined;
+		this.usedLlm = undefined;
 		this.canSkip = false;
 		this.phase = 'preparing';
 		this.notifyStatus();
 
 		let clip: SynthesizedClip | undefined;
 		let musicStarted = false;
+		let startMusicFailed = false;
+
+		const prepareTask = this.prepareBroadcast(
+			opts.track,
+			opts.previousTrack,
+			opts.context,
+			combined,
+			opts.queueTracks,
+			opts.trackIndex,
+		).then(
+			(value) => ({ ok: true as const, value }),
+			(error) => ({ ok: false as const, error }),
+		);
+		const cleanupPrepareIfUnused = () => {
+			void prepareTask.then((outcome) => {
+				if (outcome.ok && outcome.value?.clip && outcome.value.clip !== clip) {
+					void this.cleanupClip(outcome.value.clip);
+				}
+			});
+		};
 
 		try {
 			if (backend && opts.wasPlaying) {
 				if (style === 'serial') {
 					await this.fadeVolume(backend, savedVol, FADE_FLOOR_VOLUME, 1200, cancelCtrl.signal);
 					if (!isCurrent() || cancelCtrl.signal.aborted) {
+						cleanupPrepareIfUnused();
 						return;
 					}
 					try {
@@ -431,6 +726,7 @@ export class RadioController {
 				} else {
 					await this.fadeVolume(backend, savedVol, FADE_FLOOR_VOLUME, 900, cancelCtrl.signal);
 					if (!isCurrent() || cancelCtrl.signal.aborted) {
+						cleanupPrepareIfUnused();
 						return;
 					}
 					try {
@@ -443,23 +739,19 @@ export class RadioController {
 
 			let prepared: PreparedBroadcast | undefined;
 			let skippedDuringPrepare = false;
-			try {
-				prepared = await this.prepareBroadcast(opts.track, opts.previousTrack, opts.context, combined);
-			} catch (error) {
-				if (!isCurrent() || cancelCtrl.signal.aborted) {
-					return;
-				}
-				if (speechCtrl.signal.aborted) {
-					skippedDuringPrepare = true;
-				} else {
-					throw error;
-				}
-			}
+			const prepareOutcome = await prepareTask;
 			if (!isCurrent() || cancelCtrl.signal.aborted) {
-				if (prepared?.clip) {
-					await this.cleanupClip(prepared.clip);
+				if (prepareOutcome.ok && prepareOutcome.value?.clip) {
+					await this.cleanupClip(prepareOutcome.value.clip);
 				}
 				return;
+			}
+			if (prepareOutcome.ok) {
+				prepared = prepareOutcome.value;
+			} else if (speechCtrl.signal.aborted) {
+				skippedDuringPrepare = true;
+			} else {
+				throw prepareOutcome.error;
 			}
 			if (prepared) {
 				clip = prepared.clip;
@@ -469,8 +761,13 @@ export class RadioController {
 				if (backend) {
 					await this.safeSetVolume(backend, FADE_FLOOR_VOLUME);
 				}
-				await opts.startMusic();
-				musicStarted = true;
+				try {
+					await opts.startMusic();
+					musicStarted = true;
+				} catch (err) {
+					startMusicFailed = true;
+					throw err;
+				}
 				if (backend && isCurrent() && !cancelCtrl.signal.aborted) {
 					await this.safeSetVolume(backend, FADE_FLOOR_VOLUME);
 				}
@@ -594,7 +891,16 @@ export class RadioController {
 			if (!isCurrent() || cancelCtrl.signal.aborted) {
 				return;
 			}
-			diagnostics.warn('radio', `radio transition failed: ${errorMessage(error)}`);
+			diagnostics.error('radio', `radio transition failed: ${errorMessage(error)}`);
+			if (startMusicFailed) {
+				if (isCurrent()) {
+					if (backend) {
+						await this.safeSetVolume(backend, this.savedUserVolume);
+					}
+					this.emitIdle();
+				}
+				throw error;
+			}
 			try {
 				if (!musicStarted) {
 					if (backend) {
@@ -604,7 +910,14 @@ export class RadioController {
 					musicStarted = true;
 				}
 			} catch (startError) {
-				diagnostics.warn('radio', `recovery startMusic failed: ${errorMessage(startError)}`);
+				diagnostics.error('radio', `recovery startMusic failed: ${errorMessage(startError)}`);
+				if (isCurrent()) {
+					if (backend) {
+						await this.safeSetVolume(backend, this.savedUserVolume);
+					}
+					this.emitIdle();
+				}
+				throw startError;
 			}
 			if (isCurrent()) {
 				if (backend) {
@@ -642,6 +955,7 @@ export class RadioController {
 		this.trackTitle = trackTitle;
 		this.contextLabel = contextLabel;
 		this.engineLabel = prepared.clip.engineLabel;
+		this.usedLlm = prepared.usedLlm;
 		this.canSkip = true;
 		this.notifyStatus();
 		try {
@@ -676,43 +990,30 @@ export class RadioController {
 		if (!greeting.needDailyBrief) {
 			return;
 		}
-		const tasks: Promise<void>[] = [];
 		const city = config.city?.trim() || '';
-		tasks.push(
-			(async () => {
-				try {
-					const weather = await this.fetchWeatherFn(city || undefined, signal);
-					if (weather) {
-						greeting.weather = weather;
-					}
-				} catch {
-					// Weather is best effort.
-				}
-			})(),
-		);
-		if (config.includeNews) {
-			tasks.push(
-				(async () => {
-					try {
-						const news = await this.fetchNewsFn(config.newsFeeds, 3, signal);
-						if (news && news.length > 0) {
-							greeting.news = news;
-						}
-					} catch {
-						// News is best effort.
-					}
-				})(),
-			);
+		try {
+			const weather = await this.fetchWeatherFn(city || undefined, signal);
+			if (weather) {
+				greeting.weather = weather;
+			}
+		} catch {
+			// Weather is best effort.
 		}
-		await Promise.all(tasks);
 		if (signal.aborted) {
 			throw createAbortError();
 		}
 	}
 
-	private takePrefetched(trackId: string): PrefetchedBroadcast | undefined {
+	private takePrefetched(
+		trackId: string,
+		needSlotGreeting: boolean,
+		needDailyBrief: boolean,
+	): PrefetchedBroadcast | undefined {
 		const hit = this.prefetchCache.get(trackId);
 		if (!hit) {
+			return undefined;
+		}
+		if (hit.needSlotGreeting !== needSlotGreeting || hit.hadDailyBrief !== needDailyBrief) {
 			return undefined;
 		}
 		this.prefetchCache.delete(trackId);
@@ -743,6 +1044,8 @@ export class RadioController {
 		previousTrack: Track | undefined,
 		context: RadioContextInfo,
 		signal: AbortSignal,
+		queueTracks?: readonly Track[],
+		trackIndex?: number,
 	): Promise<PreparedBroadcast> {
 		const config = this.deps.getConfig();
 		const daily = this.safeInspectDaily();
@@ -750,34 +1053,103 @@ export class RadioController {
 			throw createAbortError();
 		}
 
-		if (!daily.needSlotGreeting && !context.isNewContext) {
-			const hit = this.takePrefetched(track.id);
+		if (!context.isNewContext) {
+			const hit = this.takePrefetched(track.id, daily.needSlotGreeting, daily.needDailyBrief);
 			if (hit) {
-				if (hit.hadDailyBrief && !daily.needDailyBrief) {
-					await this.cleanupClip(hit.clip);
-				} else {
+				diagnostics.info('radio', `prefetch cache hit: track="${track.title}"`);
+				return {
+					script: hit.script,
+					clip: hit.clip,
+					segmentKind: hit.segmentKind,
+					usedLlm: hit.usedLlm,
+					slot: hit.slot,
+					hadDailyBrief: hit.hadDailyBrief,
+				};
+			}
+			const inflight = this.inFlightPrefetch;
+			if (
+				inflight &&
+				inflight.trackId === track.id &&
+				inflight.needSlotGreeting === daily.needSlotGreeting &&
+				inflight.needDailyBrief === daily.needDailyBrief
+			) {
+				diagnostics.info('radio', `joining in-flight prefetch: track="${track.title}"`);
+				const joined = await raceSignal(inflight.promise, signal);
+				if (signal.aborted) {
+					throw createAbortError();
+				}
+				if (joined) {
+					this.prefetchCache.delete(track.id);
 					return {
-						script: hit.script,
-						clip: hit.clip,
-						segmentKind: hit.segmentKind,
-						usedLlm: hit.usedLlm,
-						slot: daily.slot,
-						hadDailyBrief: hit.hadDailyBrief,
+						script: joined.script,
+						clip: joined.clip,
+						segmentKind: joined.segmentKind,
+						usedLlm: joined.usedLlm,
+						slot: joined.slot,
+						hadDailyBrief: joined.hadDailyBrief,
 					};
 				}
 			}
 		}
 
 		const greeting: RadioGreetingContext = { ...daily };
-		await this.fetchGreetingExtras(config, greeting, signal);
-		const { script, usedLlm, segmentKind } = await this.generateScriptFn({
-			config,
-			track,
-			previousTrack,
-			context,
-			greeting,
-			signal,
-		});
+		let script: string;
+		let usedLlm: boolean;
+		let segmentKind: RadioSegmentKind;
+
+		if (queueTracks && queueTracks.length > 0) {
+			const resolvedIndex =
+				typeof trackIndex === 'number' && trackIndex >= 0
+					? trackIndex
+					: Math.max(
+							0,
+							queueTracks.findIndex((t) => t.id === track.id),
+						);
+			const plan = await this.ensurePlaylistPlan(queueTracks, resolvedIndex, context, greeting, signal);
+			if (signal.aborted) {
+				throw createAbortError();
+			}
+			const isOpening = context.isNewContext || resolvedIndex === 0;
+			if (plan && isOpening && plan.opening) {
+				script = plan.opening;
+				usedLlm = plan.usedLlm;
+				segmentKind = greeting.needDailyBrief
+					? 'daily-opening'
+					: greeting.needSlotGreeting
+						? 'slot-greeting'
+						: 'context-intro';
+			} else if (plan && plan.transitions[track.id]) {
+				script = plan.transitions[track.id];
+				usedLlm = plan.usedLlm;
+				segmentKind = 'track-intro';
+			} else {
+				await this.fetchGreetingExtras(config, greeting, signal);
+				const generated = await this.generateScriptFn({
+					config,
+					track,
+					previousTrack,
+					context,
+					greeting,
+					signal,
+				});
+				script = generated.script;
+				usedLlm = generated.usedLlm;
+				segmentKind = generated.segmentKind;
+			}
+		} else {
+			await this.fetchGreetingExtras(config, greeting, signal);
+			const generated = await this.generateScriptFn({
+				config,
+				track,
+				previousTrack,
+				context,
+				greeting,
+				signal,
+			});
+			script = generated.script;
+			usedLlm = generated.usedLlm;
+			segmentKind = generated.segmentKind;
+		}
 		if (signal.aborted) {
 			throw createAbortError();
 		}
@@ -789,13 +1161,17 @@ export class RadioController {
 			if (signal.aborted || isAbortError(error)) {
 				throw createAbortError();
 			}
-			diagnostics.warn('radio', `TTS synthesis failed, using text-only fallback: ${errorMessage(error)}`);
+			diagnostics.error('radio', `TTS synthesis failed, using text-only fallback: ${errorMessage(error)}`);
 			clip = { text: script, engineLabel: '系统文字播报', temporary: false, textOnly: true };
 		}
 		if (signal.aborted) {
 			await this.cleanupClip(clip);
 			throw createAbortError();
 		}
+		diagnostics.info(
+			'radio',
+			`broadcast prepared: track="${track.title}" source=${usedLlm ? `LLM(${config.llmModel})` : 'template'} tts=${clip.engineLabel}`,
+		);
 		return {
 			script,
 			clip,
@@ -806,10 +1182,42 @@ export class RadioController {
 		};
 	}
 
-	private async prefetch(nextTrack: Track, currentTrack: Track, contextLabel: string): Promise<void> {
+	private async prefetch(
+		nextTrack: Track,
+		currentTrack: Track | undefined,
+		contextLabel: string,
+		opts?: { includePendingGreeting?: boolean; followUpTrack?: Track },
+	): Promise<PrefetchedBroadcast | undefined> {
 		if (!this.isEnabled()) {
-			return;
+			return undefined;
 		}
+		const daily = this.safeInspectDaily();
+		const needSlotGreeting = opts?.includePendingGreeting ? daily.needSlotGreeting : false;
+		const needDailyBrief = opts?.includePendingGreeting ? daily.needDailyBrief : false;
+
+		const existing = this.prefetchCache.get(nextTrack.id);
+		if (
+			existing &&
+			existing.needSlotGreeting === needSlotGreeting &&
+			existing.hadDailyBrief === needDailyBrief
+		) {
+			if (opts?.followUpTrack && !this.prefetchCache.has(opts.followUpTrack.id)) {
+				void this.prefetch(opts.followUpTrack, nextTrack, contextLabel, {
+					includePendingGreeting: false,
+				}).catch(() => undefined);
+			}
+			return existing;
+		}
+
+		if (
+			this.inFlightPrefetch &&
+			this.inFlightPrefetch.trackId === nextTrack.id &&
+			this.inFlightPrefetch.needSlotGreeting === needSlotGreeting &&
+			this.inFlightPrefetch.needDailyBrief === needDailyBrief
+		) {
+			return this.inFlightPrefetch.promise;
+		}
+
 		const previousController = this.prefetchController;
 		this.prefetchController = undefined;
 		if (previousController && !previousController.signal.aborted) {
@@ -823,70 +1231,118 @@ export class RadioController {
 		this.prefetchController = controller;
 		this.prefetchTrackId = nextTrack.id;
 		const config = this.deps.getConfig();
-		let clip: SynthesizedClip | undefined;
-		try {
-			const daily = this.safeInspectDaily();
-			const greeting: RadioGreetingContext = {
-				...daily,
-				needSlotGreeting: false,
-				needDailyBrief: false,
-			};
-			await this.fetchGreetingExtras(config, greeting, controller.signal);
-			if (controller.signal.aborted) {
-				return;
-			}
-			const baseContext = this.lastContextInfo;
-			const context: RadioContextInfo = baseContext
-				? { ...baseContext, label: contextLabel || baseContext.label, isNewContext: false }
-				: {
-						label: contextLabel || '当前歌单',
-						kind: 'other',
-						trackCount: 0,
-						sampleArtists: [],
-						sampleTitles: [],
-						isNewContext: false,
-					};
-			const { script, usedLlm, segmentKind } = await this.generateScriptFn({
-				config,
-				track: nextTrack,
-				previousTrack: currentTrack,
-				context,
-				greeting,
-				signal: controller.signal,
-			});
-			if (controller.signal.aborted) {
-				return;
-			}
-			clip = await this.voiceEngine.synthesize(script, config, controller.signal);
-			if (controller.signal.aborted) {
-				await this.cleanupClip(clip);
+
+		const taskPromise = (async (): Promise<PrefetchedBroadcast | undefined> => {
+			let clip: SynthesizedClip | undefined;
+			try {
+				const greeting: RadioGreetingContext = {
+					...daily,
+					needSlotGreeting,
+					needDailyBrief,
+				};
+				await this.fetchGreetingExtras(config, greeting, controller.signal);
+				if (controller.signal.aborted) {
+					return undefined;
+				}
+				const baseContext = this.lastContextInfo;
+				const context: RadioContextInfo = baseContext
+					? { ...baseContext, label: contextLabel || baseContext.label, isNewContext: false }
+					: {
+							label: contextLabel || '当前歌单',
+							kind: 'other',
+							trackCount: 0,
+							sampleArtists: [],
+							sampleTitles: [],
+							isNewContext: false,
+						};
+				const plannedScript =
+					!needSlotGreeting && !needDailyBrief
+						? this.activePlan?.transitions[nextTrack.id]
+						: undefined;
+				let script: string;
+				let usedLlm: boolean;
+				let segmentKind: RadioSegmentKind;
+				if (plannedScript) {
+					script = plannedScript;
+					usedLlm = Boolean(this.activePlan?.usedLlm);
+					segmentKind = 'track-intro';
+				} else {
+					const generated = await this.generateScriptFn({
+						config,
+						track: nextTrack,
+						previousTrack: currentTrack,
+						context,
+						greeting,
+						signal: controller.signal,
+					});
+					script = generated.script;
+					usedLlm = generated.usedLlm;
+					segmentKind = generated.segmentKind;
+				}
+				if (controller.signal.aborted) {
+					return undefined;
+				}
+				clip = await this.voiceEngine.synthesize(script, config, controller.signal);
+				if (controller.signal.aborted) {
+					await this.cleanupClip(clip);
+					clip = undefined;
+					return undefined;
+				}
+				const entry: PrefetchedBroadcast = {
+					trackId: nextTrack.id,
+					script,
+					clip,
+					segmentKind,
+					usedLlm,
+					slot: daily.slot,
+					needSlotGreeting,
+					hadDailyBrief: needDailyBrief,
+					createdAt: Date.now(),
+				};
+				this.storePrefetched(entry);
+				diagnostics.info(
+					'radio',
+					`prefetch ready: track="${nextTrack.title}" source=${usedLlm ? `LLM(${config.llmModel})` : 'template'} tts=${clip.engineLabel}`,
+				);
 				clip = undefined;
-				return;
+				return entry;
+			} catch (error) {
+				if (!controller.signal.aborted && !isAbortError(error)) {
+					diagnostics.warn('radio', `prefetch failed: ${errorMessage(error)}`);
+				}
+				return undefined;
+			} finally {
+				if (clip) {
+					await this.cleanupClip(clip);
+				}
+				if (this.prefetchController === controller) {
+					this.prefetchController = undefined;
+					this.prefetchTrackId = undefined;
+					this.inFlightPrefetch = undefined;
+				}
 			}
-			this.storePrefetched({
-				trackId: nextTrack.id,
-				script,
-				clip,
-				segmentKind,
-				usedLlm,
-				slot: daily.slot,
-				hadDailyBrief: daily.needDailyBrief,
-				createdAt: Date.now(),
-			});
-			clip = undefined;
-		} catch (error) {
-			if (!controller.signal.aborted && !isAbortError(error)) {
-				diagnostics.warn('radio', `prefetch failed: ${errorMessage(error)}`);
-			}
-		} finally {
-			if (clip) {
-				await this.cleanupClip(clip);
-			}
-			if (this.prefetchController === controller) {
-				this.prefetchController = undefined;
-				this.prefetchTrackId = undefined;
-			}
+		})();
+
+		this.inFlightPrefetch = {
+			trackId: nextTrack.id,
+			needSlotGreeting,
+			needDailyBrief,
+			promise: taskPromise,
+		};
+
+		const result = await taskPromise;
+		if (
+			result &&
+			opts?.followUpTrack &&
+			this.isEnabled() &&
+			!controller.signal.aborted &&
+			!this.prefetchCache.has(opts.followUpTrack.id)
+		) {
+			void this.prefetch(opts.followUpTrack, nextTrack, contextLabel, {
+				includePendingGreeting: false,
+			}).catch(() => undefined);
 		}
+		return result;
 	}
 
 	syncPlaybackState(
@@ -919,13 +1375,21 @@ export class RadioController {
 
 		const nextTrack =
 			queueIndex >= 0 ? queueItems[queueIndex + 1] ?? (repeatMode === 'all' ? queueItems[0] : undefined) : undefined;
+		const isFinalTrack =
+			(!nextTrack || nextTrack.id === currentId) &&
+			repeatMode === 'off' &&
+			queueIndex >= 0 &&
+			queueIndex === queueItems.length - 1;
 		if (!nextTrack || nextTrack.id === currentId) {
-			this.clearNearEndTimer();
-			return;
-		}
-
-		if (this.lastPrefetchForTrackId !== currentId) {
-			this.lastPrefetchForTrackId = currentId;
+			if (!isFinalTrack) {
+				this.clearNearEndTimer();
+				return;
+			}
+			const closingKey = `__closing__:${currentId}`;
+			if (this.closingSpokenForKey === closingKey) {
+				this.clearNearEndTimer();
+				return;
+			}
 			const currentTrack: Track = {
 				id: currentId,
 				title: state.title,
@@ -933,7 +1397,72 @@ export class RadioController {
 				album: state.album,
 				durationMs: state.durationMs,
 			};
-			void this.prefetch(nextTrack, currentTrack, this.lastContextLabel).catch(() => undefined);
+			const closingContext: RadioContextInfo = this.lastContextInfo ?? {
+				label: this.lastContextLabel || '当前歌单',
+				kind: 'other',
+				trackCount: queueItems.length,
+				sampleArtists: [],
+				sampleTitles: [],
+				isNewContext: false,
+			};
+			const closingScript =
+				this.activePlan?.closing ||
+				buildFallbackClosing(this.deps.getConfig(), closingContext, currentTrack, currentId.length);
+			if (this.lastPrefetchForTrackId !== closingKey && !this.prefetchCache.has(closingKey)) {
+				this.lastPrefetchForTrackId = closingKey;
+				void this.prefetchClosingClip(closingKey, closingScript).catch(() => undefined);
+			}
+			const durationMs = state.durationMs;
+			const remainingMs = durationMs - state.positionMs;
+			if (durationMs >= 8000 && !this.nearEndTriggered && remainingMs > 0) {
+				const fadeLeadMs = Math.min(2600, Math.floor(durationMs * 0.22));
+				const delay = Math.max(0, remainingMs - fadeLeadMs);
+				this.clearNearEndTimer();
+				const token = this.nearEndToken;
+				this.nearEndTimer = setTimeout(() => {
+					if (token !== this.nearEndToken) {
+						return;
+					}
+					this.nearEndTimer = undefined;
+					if (!this.isEnabled() || this.transitioning || this.nearEndTrackId !== currentId) {
+						return;
+					}
+					this.nearEndTriggered = true;
+					void this.playClosingBroadcast(currentTrack, closingScript, closingContext.label).catch(
+						(error) => {
+							diagnostics.error('radio', `closing broadcast failed: ${errorMessage(error)}`);
+						},
+					);
+				}, delay);
+			} else if (durationMs < 8000 || remainingMs <= 0) {
+				this.clearNearEndTimer();
+			}
+			return;
+		}
+		const followUpRaw =
+			queueIndex >= 0
+				? queueItems[queueIndex + 2] ??
+					(repeatMode === 'all' && queueItems.length > 2
+						? queueItems[(queueIndex + 2) % queueItems.length]
+						: undefined)
+				: undefined;
+		const followUpTrack =
+			followUpRaw && followUpRaw.id !== currentId && followUpRaw.id !== nextTrack.id ? followUpRaw : undefined;
+
+		const prefetchKey = `${currentId}->${nextTrack.id}`;
+		if (this.lastPrefetchForTrackId !== prefetchKey) {
+			this.lastPrefetchForTrackId = prefetchKey;
+			const currentTrack: Track = {
+				id: currentId,
+				title: state.title,
+				artist: state.artist,
+				album: state.album,
+				durationMs: state.durationMs,
+			};
+			void this.prefetch(nextTrack, currentTrack, this.lastContextLabel, {
+				includePendingGreeting: true,
+				followUpTrack,
+			}).catch(() => undefined);
 		}
 
 		const durationMs = state.durationMs;
@@ -968,8 +1497,189 @@ export class RadioController {
 		}
 	}
 
+	private async prefetchClosingClip(closingKey: string, script: string): Promise<void> {
+		if (!this.isEnabled() || !script.trim() || this.prefetchCache.has(closingKey)) {
+			return;
+		}
+		const config = this.deps.getConfig();
+		const daily = this.safeInspectDaily();
+		const controller = new AbortController();
+		let clip: SynthesizedClip | undefined;
+		try {
+			clip = await this.voiceEngine.synthesize(script, config, controller.signal);
+			if (!this.isEnabled()) {
+				await this.cleanupClip(clip);
+				return;
+			}
+			this.storePrefetched({
+				trackId: closingKey,
+				script,
+				clip,
+				segmentKind: 'closing',
+				usedLlm: Boolean(this.activePlan?.usedLlm),
+				slot: daily.slot,
+				needSlotGreeting: false,
+				hadDailyBrief: false,
+				createdAt: Date.now(),
+			});
+			diagnostics.info('radio', `closing outro TTS prefetched: tts=${clip.engineLabel}`);
+			clip = undefined;
+		} catch (error) {
+			if (!isAbortError(error)) {
+				diagnostics.warn('radio', `closing prefetch failed: ${errorMessage(error)}`);
+			}
+		} finally {
+			if (clip) {
+				await this.cleanupClip(clip);
+			}
+		}
+	}
+
+	async playClosingBroadcast(lastTrack: Track, script?: string, contextLabel?: string): Promise<void> {
+		if (!this.isEnabled()) {
+			return;
+		}
+		const closingKey = `__closing__:${lastTrack.id}`;
+		if (this.closingSpokenForKey === closingKey) {
+			return;
+		}
+		this.closingSpokenForKey = closingKey;
+
+		const config = this.deps.getConfig();
+		const backend = this.deps.getBackend();
+		const label = contextLabel || this.lastContextLabel || '当前歌单';
+		const closingText =
+			(script || this.activePlan?.closing || '').trim() ||
+			buildFallbackClosing(
+				config,
+				this.lastContextInfo ?? {
+					label,
+					kind: 'other',
+					trackCount: 1,
+					sampleArtists: [],
+					sampleTitles: [],
+					isNewContext: false,
+				},
+				lastTrack,
+				lastTrack.id.length,
+			);
+
+		this.clearNearEndTimer();
+		const myGen = ++this.gen;
+		const cancelCtrl = new AbortController();
+		const speechCtrl = new AbortController();
+		this.cancelAbortController = cancelCtrl;
+		this.speechAbortController = speechCtrl;
+		const combined = combineSignals(cancelCtrl.signal, speechCtrl.signal);
+		const savedVol = this.captureSavedVolume();
+		const voiceVol = clamp(Number(config.voiceVolume ?? 1.0), 0.2, 1.5);
+		const isCurrent = () => this.gen === myGen;
+
+		this.transitioning = true;
+		this.fadingVolume = true;
+		this.trackTitle = lastTrack.title;
+		this.contextLabel = label;
+		this.phase = 'preparing';
+		this.notifyStatus();
+
+		let clip: SynthesizedClip | undefined;
+		try {
+			const cached = this.takePrefetched(closingKey, false, false);
+			const synthTask = cached
+				? Promise.resolve(cached.clip)
+				: this.voiceEngine.synthesize(closingText, config, combined).catch((error) => {
+						if (combined.aborted || isAbortError(error)) {
+							throw createAbortError();
+						}
+						diagnostics.error('radio', `closing TTS failed: ${errorMessage(error)}`);
+						return {
+							text: closingText,
+							engineLabel: '系统文字播报',
+							temporary: false,
+							textOnly: true,
+						} as SynthesizedClip;
+					});
+
+			if (backend) {
+				await this.fadeVolume(backend, savedVol, FADE_FLOOR_VOLUME, 1400, cancelCtrl.signal);
+				if (!isCurrent() || cancelCtrl.signal.aborted) {
+					return;
+				}
+				await backend.pause().catch(() => undefined);
+			}
+
+			clip = await synthTask;
+			if (!isCurrent() || cancelCtrl.signal.aborted || speechCtrl.signal.aborted) {
+				return;
+			}
+
+			this.phase = 'speaking';
+			this.segmentKind = 'closing';
+			this.script = closingText;
+			this.engineLabel = clip.engineLabel;
+			this.usedLlm = cached ? cached.usedLlm : Boolean(this.activePlan?.usedLlm);
+			this.canSkip = true;
+			this.notifyStatus();
+			diagnostics.info(
+				'radio',
+				`closing broadcast speaking: track="${lastTrack.title}" source=${this.usedLlm ? `LLM(${config.llmModel})` : 'template'} tts=${clip.engineLabel}`,
+			);
+
+			try {
+				await this.voiceEngine.play(clip, voiceVol, combined);
+			} catch (error) {
+				if (!isCurrent() || cancelCtrl.signal.aborted) {
+					return;
+				}
+				if (!speechCtrl.signal.aborted && !isAbortError(error)) {
+					diagnostics.error('radio', `closing voice playback failed: ${errorMessage(error)}`);
+				}
+			}
+			if (backend && isCurrent() && !cancelCtrl.signal.aborted) {
+				await this.safeSetVolume(backend, this.savedUserVolume);
+			}
+			if (isCurrent()) {
+				this.emitIdle();
+			}
+		} catch (error) {
+			if (!isCurrent() || cancelCtrl.signal.aborted) {
+				return;
+			}
+			if (!isAbortError(error)) {
+				diagnostics.error('radio', `closing broadcast failed: ${errorMessage(error)}`);
+			}
+			if (backend) {
+				await this.safeSetVolume(backend, this.savedUserVolume);
+			}
+			if (isCurrent()) {
+				this.emitIdle();
+			}
+		} finally {
+			if (clip) {
+				await this.cleanupClip(clip);
+			}
+			if (isCurrent()) {
+				this.transitioning = false;
+				this.fadingVolume = false;
+				if (this.speechAbortController === speechCtrl) {
+					this.speechAbortController = undefined;
+				}
+				if (this.cancelAbortController === cancelCtrl) {
+					this.cancelAbortController = undefined;
+				}
+				if (cancelCtrl.signal.aborted) {
+					if (backend) {
+						await this.safeSetVolume(backend, this.savedUserVolume);
+					}
+					this.emitIdle();
+				}
+			}
+		}
+	}
+
 	async previewVoice(opts?: {
 		text?: string;
+		configOverride?: Partial<RadioConfig>;
 		onProgress?: (event: VoicePreviewEvent) => void;
 	}): Promise<VoicePreviewEvent> {
 		const previousCancel = this.cancelAbortController;
@@ -1009,7 +1719,8 @@ export class RadioController {
 		const combined = combineSignals(cancelCtrl.signal, speechCtrl.signal);
 		const isCurrent = () => this.gen === myGen;
 
-		const config = this.deps.getConfig();
+		const baseConfig = this.deps.getConfig();
+		const config: RadioConfig = opts?.configOverride ? { ...baseConfig, ...opts.configOverride } : baseConfig;
 		const requestedProvider: RadioTtsProvider = config.ttsProvider || 'edge';
 		const voiceVol = clamp(Number(config.voiceVolume ?? 1.0), 0.2, 1.5);
 		const text = (opts?.text || VOICE_PREVIEW_TEXT).trim() || VOICE_PREVIEW_TEXT;
@@ -1194,9 +1905,13 @@ export class RadioController {
 			this.trackTitle = track.title;
 			this.contextLabel = context.label;
 			this.engineLabel = clip.engineLabel;
+			this.usedLlm = usedLlm;
 			this.canSkip = true;
 			this.notifyStatus();
-			void usedLlm;
+			diagnostics.info(
+				'radio',
+				`test broadcast ready: track="${track.title}" source=${usedLlm ? `LLM(${config.llmModel})` : 'template'} tts=${clip.engineLabel}`,
+			);
 
 			try {
 				await this.voiceEngine.play(clip, voiceVol, combined);
@@ -1232,7 +1947,7 @@ export class RadioController {
 				return;
 			}
 			if (!isAbortError(error)) {
-				diagnostics.warn('radio', `test broadcast failed: ${errorMessage(error)}`);
+				diagnostics.error('radio', `test broadcast failed: ${errorMessage(error)}`);
 			}
 			if (musicPlaying && backend) {
 				await this.safeSetVolume(backend, this.savedUserVolume);
@@ -1284,24 +1999,21 @@ export class RadioController {
 				// ignore
 			}
 		}
-		const prefetchCtrl = this.prefetchController;
-		this.prefetchController = undefined;
-		if (prefetchCtrl && !prefetchCtrl.signal.aborted) {
+		const warmCtrl = this.warmUpController;
+		this.warmUpController = undefined;
+		if (warmCtrl && !warmCtrl.signal.aborted) {
 			try {
-				prefetchCtrl.abort();
+				warmCtrl.abort();
 			} catch {
 				// ignore
 			}
 		}
+		this.invalidatePrefetch();
 		try {
 			this.voiceEngine.stop();
 		} catch {
 			// ignore
 		}
-		for (const entry of this.prefetchCache.values()) {
-			void this.cleanupClip(entry.clip);
-		}
-		this.prefetchCache.clear();
 		try {
 			this.voiceEngine.dispose();
 		} catch {
@@ -1380,6 +2092,7 @@ export class RadioController {
 		this.segmentKind = undefined;
 		this.script = undefined;
 		this.engineLabel = undefined;
+		this.usedLlm = undefined;
 		this.canSkip = false;
 		this.notifyStatus();
 	}

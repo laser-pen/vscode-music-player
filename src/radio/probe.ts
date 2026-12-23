@@ -1,5 +1,7 @@
+import { diagnostics } from '../diagnostics';
+import { getLlmProtocolAdapter } from './llm-providers';
+import { getTtsProviderAdapter, shortVoiceLabel } from './tts-providers';
 import type { RadioConfig, RadioTtsProvider } from './types';
-import { shortVoiceLabel } from './tts';
 
 export interface ProbeOption {
 	value: string;
@@ -12,6 +14,7 @@ export type RadioProbeTarget = 'tts' | 'llm';
 
 export interface RadioProbeRequest {
 	target: RadioProbeTarget;
+	providerId?: string;
 	provider?: RadioTtsProvider;
 	baseUrl?: string;
 	apiKey?: string;
@@ -544,9 +547,28 @@ function microsoftVoiceLabel(
 	return parts.join(' · ').replace(' · (', ' (');
 }
 
+function normalizeCompareBaseUrl(url: string | undefined): string {
+	return (url || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
 async function probeLlm(request: RadioProbeRequest, savedConfig: RadioConfig, opts: ProbeFetchOptions): Promise<RadioProbeResult> {
-	const baseUrl = request.baseUrl?.trim() || savedConfig.llmBaseUrl?.trim() || '';
-	const apiKey = request.apiKey?.trim() || savedConfig.llmApiKey?.trim() || '';
+	const requestedBaseUrl = request.baseUrl?.trim() || '';
+	const baseUrl = requestedBaseUrl || savedConfig.llmBaseUrl?.trim() || '';
+	const savedProviders = Array.isArray(savedConfig.llmProviders) ? savedConfig.llmProviders : [];
+	const normBase = normalizeCompareBaseUrl(baseUrl);
+	const matchedById = request.providerId
+		? savedProviders.find((item) => item.id === request.providerId)
+		: undefined;
+	const matchedProvider =
+		matchedById ||
+		(normBase ? savedProviders.find((item) => normalizeCompareBaseUrl(item.baseUrl) === normBase) : undefined);
+	const sameAsLegacyBase =
+		!requestedBaseUrl ||
+		(!!normBase && normBase === normalizeCompareBaseUrl(savedConfig.llmBaseUrl));
+	const apiKey =
+		request.apiKey?.trim() ||
+		matchedProvider?.apiKey?.trim() ||
+		(sameAsLegacyBase && !matchedById ? savedConfig.llmApiKey?.trim() || '' : '');
 	const base: RadioProbeResult = {
 		target: 'llm',
 		ok: false,
@@ -560,11 +582,9 @@ async function probeLlm(request: RadioProbeRequest, savedConfig: RadioConfig, op
 	if (!baseUrl) {
 		return { ...base, summary: '请先填写大模型 Base URL', error: '缺少 Base URL' };
 	}
-	const headers: Record<string, string> = { Accept: 'application/json' };
-	if (apiKey) {
-		headers.Authorization = `Bearer ${apiKey}`;
-	}
-	const result = await fetchJson(normalizeModelsUrl(baseUrl), headers, opts);
+	const llmAdapter = getLlmProtocolAdapter(baseUrl, matchedProvider?.protocol);
+	const modelsReq = llmAdapter.buildModelsRequest({ baseUrl, apiKey });
+	const result = await fetchJson(modelsReq.url, modelsReq.headers, opts);
 	if (!result.ok) {
 		const detail = result.error || extractErrorDetail(result.data, result.text);
 		const error = detail
@@ -575,11 +595,17 @@ async function probeLlm(request: RadioProbeRequest, savedConfig: RadioConfig, op
 		return { ...base, summary: `探测失败：${error}`, error };
 	}
 	const ids = extractModelIds(result.data);
-	const recommendedIds = ids.filter((id) => !LLM_NON_CHAT_RE.test(id));
+	const isOpenRouter = normBase.includes('openrouter.ai');
+	let recommendedIds = ids.filter((id) => !LLM_NON_CHAT_RE.test(id));
+	if (isOpenRouter) {
+		const freeIds = recommendedIds.filter((id) => id.endsWith(':free') || id === 'openrouter/free');
+		const paidIds = recommendedIds.filter((id) => !id.endsWith(':free') && id !== 'openrouter/free');
+		recommendedIds = [...freeIds, ...paidIds];
+	}
 	const { models, recommendedModels } = buildModelOptions(
 		ids,
 		recommendedIds,
-		'推荐对话模型',
+		isOpenRouter ? '推荐对话模型（免费优先）' : '推荐对话模型',
 		'全部模型',
 		true,
 	);
@@ -593,17 +619,58 @@ async function probeLlm(request: RadioProbeRequest, savedConfig: RadioConfig, op
 	};
 }
 
+function resolveSavedTtsKey(
+	provider: RadioTtsProvider,
+	requestedBaseUrl: string,
+	savedConfig: RadioConfig,
+	providerId?: string,
+): string {
+	const list = Array.isArray(savedConfig.ttsProviders) ? savedConfig.ttsProviders : [];
+	const normReq = normalizeCompareBaseUrl(requestedBaseUrl);
+	if (list.length > 0) {
+		if (providerId) {
+			const byId = list.find((p) => p.id === providerId);
+			if (byId) {
+				return byId.apiKey.trim();
+			}
+		}
+		const exact = list.find(
+			(p) =>
+				p.provider === provider &&
+				(!normReq || normalizeCompareBaseUrl(p.baseUrl) === normReq) &&
+				p.apiKey.trim(),
+		);
+		if (exact) {
+			return exact.apiKey.trim();
+		}
+		if (!normReq) {
+			const sameKind = list.find((p) => p.provider === provider && p.apiKey.trim());
+			if (sameKind) {
+				return sameKind.apiKey.trim();
+			}
+		}
+	}
+	const sameAsActive =
+		(savedConfig.ttsProvider ?? 'edge') === provider &&
+		(!normReq || normReq === normalizeCompareBaseUrl(savedConfig.ttsBaseUrl));
+	return sameAsActive ? savedConfig.ttsApiKey?.trim() || '' : '';
+}
+
 async function probeOpenAiTts(
 	request: RadioProbeRequest,
 	savedConfig: RadioConfig,
 	opts: ProbeFetchOptions,
 ): Promise<RadioProbeResult> {
-	const baseUrl = request.baseUrl?.trim() || savedConfig.ttsBaseUrl?.trim() || '';
+	const requestedBaseUrl = request.baseUrl?.trim() || '';
+	const baseUrl = requestedBaseUrl || savedConfig.ttsBaseUrl?.trim() || '';
+	const savedTtsKey = resolveSavedTtsKey('openai', requestedBaseUrl, savedConfig, request.providerId);
+	const sameAsLlmBase =
+		!!baseUrl &&
+		normalizeCompareBaseUrl(baseUrl) === normalizeCompareBaseUrl(savedConfig.llmBaseUrl);
 	const apiKey =
 		request.apiKey?.trim() ||
-		savedConfig.ttsApiKey?.trim() ||
-		savedConfig.llmApiKey?.trim() ||
-		'';
+		savedTtsKey ||
+		(sameAsLlmBase || !savedConfig.ttsProviders?.length ? savedConfig.llmApiKey?.trim() || '' : '');
 	const base: RadioProbeResult = {
 		target: 'tts',
 		provider: 'openai',
@@ -713,8 +780,10 @@ async function probeDashScopeTts(
 	savedConfig: RadioConfig,
 	opts: ProbeFetchOptions,
 ): Promise<RadioProbeResult> {
-	const apiKey = request.apiKey?.trim() || savedConfig.ttsApiKey?.trim() || '';
 	const baseUrl = request.baseUrl?.trim() || savedConfig.ttsBaseUrl?.trim() || '';
+	const apiKey =
+		request.apiKey?.trim() ||
+		resolveSavedTtsKey('dashscope', request.baseUrl?.trim() || '', savedConfig, request.providerId);
 	const model = request.model?.trim() || savedConfig.ttsModel?.trim() || 'qwen-audio-3.1-tts-flash';
 	const voices = dashscopeVoicesForModel(model);
 	const builtinModels: ProbeOption[] = DASHSCOPE_MODEL_PRESETS.map(([value, label]) => ({
@@ -868,7 +937,9 @@ async function probeAzureTts(
 	savedConfig: RadioConfig,
 	opts: ProbeFetchOptions,
 ): Promise<RadioProbeResult> {
-	const apiKey = request.apiKey?.trim() || savedConfig.ttsApiKey?.trim() || '';
+	const apiKey =
+		request.apiKey?.trim() ||
+		resolveSavedTtsKey('azure', request.baseUrl?.trim() || '', savedConfig, request.providerId);
 	const region = request.region?.trim() || savedConfig.ttsRegion?.trim() || 'eastasia';
 	const base: RadioProbeResult = {
 		target: 'tts',
@@ -950,7 +1021,8 @@ async function probeGoogleTts(
 	savedConfig: RadioConfig,
 	opts: ProbeFetchOptions,
 ): Promise<RadioProbeResult> {
-	const apiKey = request.apiKey?.trim() || savedConfig.ttsApiKey?.trim() || '';
+	const apiKey =
+		request.apiKey?.trim() || resolveSavedTtsKey('google', request.baseUrl?.trim() || '', savedConfig, request.providerId);
 	const base: RadioProbeResult = {
 		target: 'tts',
 		provider: 'google',
@@ -1049,24 +1121,62 @@ export async function probeRadioService(
 	opts?: { fetchImpl?: typeof fetch; timeoutMs?: number },
 ): Promise<RadioProbeResult> {
 	const options: ProbeFetchOptions = opts ?? {};
-	if (request.target === 'llm') {
-		return probeLlm(request, savedConfig, options);
+	const target = request.target === 'llm' ? 'llm' : 'tts';
+	const provider: RadioTtsProvider | undefined =
+		target === 'llm' ? undefined : request.provider || savedConfig.ttsProvider || 'edge';
+	const displayUrl =
+		request.baseUrl?.trim() ||
+		(target === 'llm' ? savedConfig.llmBaseUrl?.trim() : savedConfig.ttsBaseUrl?.trim()) ||
+		'';
+	diagnostics.info(
+		'radio-probe',
+		`probe start target=${target}${provider ? ` provider=${provider}` : ''}${displayUrl ? ` baseUrl=${displayUrl}` : ''}`,
+	);
+	let result: RadioProbeResult;
+	if (target === 'llm') {
+		result = await probeLlm(request, savedConfig, options);
+	} else {
+		const probeHelpers = {
+			fetchJson: (url: string, headers: Record<string, string>) => fetchJson(url, headers, options),
+			resolveSavedTtsKey,
+			extractErrorDetail,
+		};
+		switch (provider) {
+			case 'openai':
+				result = await probeOpenAiTts(request, savedConfig, options);
+				break;
+			case 'edge':
+				result = await probeEdgeTts(options);
+				break;
+			case 'azure':
+				result = await probeAzureTts(request, savedConfig, options);
+				break;
+			case 'google':
+				result = await probeGoogleTts(request, savedConfig, options);
+				break;
+			case 'dashscope':
+				result = await probeDashScopeTts(request, savedConfig, options);
+				break;
+			case 'system':
+				result = probeSystemTts();
+				break;
+			default: {
+				const adapter = getTtsProviderAdapter(provider);
+				result = await adapter.probe(request, savedConfig, probeHelpers);
+				break;
+			}
+		}
 	}
-	const provider: RadioTtsProvider = request.provider || savedConfig.ttsProvider || 'edge';
-	switch (provider) {
-		case 'openai':
-			return probeOpenAiTts(request, savedConfig, options);
-		case 'edge':
-			return probeEdgeTts(options);
-		case 'azure':
-			return probeAzureTts(request, savedConfig, options);
-		case 'google':
-			return probeGoogleTts(request, savedConfig, options);
-		case 'dashscope':
-			return probeDashScopeTts(request, savedConfig, options);
-		case 'system':
-			return probeSystemTts();
-		default:
-			return probeEdgeTts(options);
+	if (result.ok) {
+		diagnostics.info(
+			'radio-probe',
+			`probe OK target=${target}${provider ? ` provider=${provider}` : ''} models=${result.models.length} voices=${result.voices.length}: ${result.summary}`,
+		);
+	} else {
+		diagnostics.error(
+			'radio-probe',
+			`probe FAILED target=${target}${provider ? ` provider=${provider}` : ''}${displayUrl ? ` baseUrl=${displayUrl}` : ''}: ${result.error || result.summary}`,
+		);
 	}
+	return result;
 }

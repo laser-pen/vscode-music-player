@@ -771,6 +771,13 @@ export class WindowsMusicDaemonBackend implements PlaybackBackend {
 	async jump(index: number, tracks?: Track[]): Promise<void> {
 		if (tracks && tracks.length) {
 			const target = tracks[index];
+			const daemonTrack = this.latestQueue?.tracks?.[index];
+			if (target && this.latestQueue && (!daemonTrack || daemonTrack.id !== target.id)) {
+				// Daemon queue drifted or hasn't received this tracklist yet; replace atomically
+				// so we never jump to the wrong index in a stale daemon queue.
+				await this.setQueue(tracks, index);
+				return;
+			}
 			if (target && !target.catalogId) {
 				const catalogId = await this.resolveTrackCatalogId(target);
 				if (catalogId) {
