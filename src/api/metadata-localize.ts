@@ -53,6 +53,35 @@ const SYSTEM_LABEL_RULES: SystemLabelRule[] = [
 	{ pattern: /^グローバル・トップ100$/, zh: '全球 Top 100', en: 'Top 100: Global' },
 	{ pattern: /^私のShazam曲目$/, zh: '我的 Shazam 曲目', en: 'My Shazam Tracks' },
 	{ pattern: /^マイShazamトラック$/, zh: '我的 Shazam 曲目', en: 'My Shazam Tracks' },
+	{ pattern: /^トップミュージックビデオ$/, zh: '热门 MV', en: 'Top Music Videos' },
+	{ pattern: /^ニューリリース$/, zh: '最新发行', en: 'New Releases' },
+	{ pattern: /^最新リリース$/, zh: '最新发行', en: 'New Releases' },
+	{ pattern: /^もっと聴く$/, zh: '更多聆听', en: 'Listen More' },
+	{ pattern: /^さらに聴く$/, zh: '更多聆听', en: 'Listen More' },
+	{ pattern: /^あなたへのトップピック$/, zh: '为你推荐', en: 'Top Picks for You' },
+	{ pattern: /^おすすめのステーション$/, zh: '推荐电台', en: 'Stations for You' },
+	{ pattern: /^あなたへのおすすめステーション$/, zh: '推荐电台', en: 'Stations for You' },
+	{ pattern: /^あなたにぴったりのプレイリスト$/, zh: '专属推荐歌单', en: 'Playlists for You' },
+	{ pattern: /^トップチャート$/, zh: '热门排行榜', en: 'Top Charts' },
+	{ pattern: /^ムード$/, zh: '心情歌单', en: 'Moods' },
+	{ pattern: /^ジャンル別$/, zh: '按流派浏览', en: 'Browse by Genre' },
+	{ pattern: /^(.+?)に似たアーティスト$/, zh: '类似 $1 的艺人', en: 'Similar to $1' },
+	{ pattern: /^「?(.+?)」?を聴いたあなたへ$/, zh: '根据《$1》推荐', en: 'More Like $1' },
+	{ pattern: /^「?(.+?)」?に基づくおすすめ$/, zh: '根据《$1》推荐', en: 'More Like $1' },
+	{ pattern: /^Apple Music\s*クリスマス$/i, zh: 'Apple Music 圣诞', en: 'Apple Music Holiday' },
+	{ pattern: /^Apple Music\s*ポップス?$/i, zh: 'Apple Music 流行', en: 'Apple Music Pop' },
+	{ pattern: /^Apple Music\s*ロック$/i, zh: 'Apple Music 摇滚', en: 'Apple Music Rock' },
+	{ pattern: /^Apple Music\s*ヒップホップ$/i, zh: 'Apple Music 嘻哈', en: 'Apple Music Hip-Hop' },
+	{ pattern: /^Apple Music\s*ダンス$/i, zh: 'Apple Music 舞曲', en: 'Apple Music Dance' },
+	{ pattern: /^Apple Music\s*クラシック$/i, zh: 'Apple Music 古典', en: 'Apple Music Classical' },
+	{ pattern: /^Apple Music\s*ジャズ$/i, zh: 'Apple Music 爵士', en: 'Apple Music Jazz' },
+	{ pattern: /^Apple Music\s*アニメ$/i, zh: 'Apple Music 动漫', en: 'Apple Music Anime' },
+	{ pattern: /^Apple Music\s*キッズ$/i, zh: 'Apple Music 儿童', en: 'Apple Music Kids' },
+	{ pattern: /^Apple Music\s*オールディーズ$/i, zh: 'Apple Music 经典老歌', en: 'Apple Music Oldies' },
+	{ pattern: /^Apple Music\s*チル$/i, zh: 'Apple Music 舒缓', en: 'Apple Music Chill' },
+	{ pattern: /^Apple Music\s*プレイリスト$/i, zh: 'Apple Music 歌单', en: 'Apple Music Playlists' },
+	{ pattern: /^Apple Music\s*エッセンシャルズ$/i, zh: 'Apple Music 精选', en: 'Apple Music Essentials' },
+	{ pattern: /^Apple Music\s*ニューミュージック$/i, zh: 'Apple Music 新歌', en: 'Apple Music New Music' },
 ];
 
 export function localizeSystemLabel(label: string, mode: MetadataLanguageMode): string {
@@ -229,6 +258,73 @@ function numericId(id: string | undefined): string | undefined {
 	return /^\d+$/.test(value) ? value : undefined;
 }
 
+export function catalogPlaylistId(id: string | undefined): string | undefined {
+	const value = (id ?? '').trim();
+	return /^pl\.[A-Za-z0-9._-]+$/.test(value) ? value : undefined;
+}
+
+const ARTIST_SEPARATOR_RE = /(\s*(?:&|,|、|\bfeat\.|\bfeaturing)\s*)/i;
+const CJK_IDEOGRAPH_RE = /[\u3400-\u9FFF]/;
+
+export function splitArtistSegments(raw: string): { parts: string[]; seps: string[] } {
+	const tokens = raw.split(ARTIST_SEPARATOR_RE);
+	const parts: string[] = [];
+	const seps: string[] = [];
+	for (let i = 0; i < tokens.length; i += 2) {
+		parts.push(tokens[i] ?? '');
+		if (i + 1 < tokens.length) {
+			seps.push(tokens[i + 1] ?? '');
+		}
+	}
+	return { parts, seps };
+}
+
+export function replaceKanaArtistsInString(raw: string, map: Map<string, string>): string {
+	if (!raw) {
+		return raw;
+	}
+	const trimmed = raw.trim();
+	const direct = map.get(trimmed);
+	if (direct !== undefined && direct !== trimmed) {
+		return direct;
+	}
+	const { parts, seps } = splitArtistSegments(raw);
+	if (parts.length <= 1) {
+		return raw;
+	}
+	const replaced = parts.map((part) => {
+		const match = part.match(/^(\s*)([\s\S]*?)(\s*)$/);
+		const lead = match?.[1] ?? '';
+		const core = match?.[2] ?? part;
+		const trail = match?.[3] ?? '';
+		if (!core) {
+			return part;
+		}
+		const mapped = map.get(core);
+		if (mapped === undefined || mapped === core) {
+			return part;
+		}
+		return `${lead}${mapped}${trail}`;
+	});
+	let out = replaced[0] ?? '';
+	for (let i = 0; i < seps.length; i++) {
+		let sep = seps[i];
+		if (sep.includes('、')) {
+			const left = replaced[i] ?? '';
+			const right = replaced[i + 1] ?? '';
+			const latinLike = (segment: string) => {
+				const core = segment.trim();
+				return !!core && !hasJapaneseKana(core) && !CJK_IDEOGRAPH_RE.test(core);
+			};
+			if (latinLike(left) && latinLike(right)) {
+				sep = ', ';
+			}
+		}
+		out += sep + (replaced[i + 1] ?? '');
+	}
+	return out;
+}
+
 export class MetadataLocalizer {
 	private readonly memoryCache = new Map<string, MetadataLocaleCacheEntry>();
 	private readonly memoryArtistCache = new Map<string, string>();
@@ -278,7 +374,7 @@ export class MetadataLocalizer {
 	private async fetchCatalogSide(
 		dev: string,
 		side: 'hk' | 'us',
-		kind: 'songs' | 'albums',
+		kind: 'songs' | 'albums' | 'playlists',
 		ids: string[],
 		out: Map<string, LocalizedTrackMeta>,
 		limiter: ConcurrencyLimiter,
@@ -286,12 +382,18 @@ export class MetadataLocalizer {
 		const locale = side === 'hk' ? 'zh-Hans-CN' : 'en-US';
 		await runBatched(ids, CATALOG_BATCH_SIZE, MAX_CONCURRENCY, async (batch) => {
 			await limiter.run(async () => {
-				const path = `/v1/catalog/${side}/${kind}?ids=${batch.join(',')}&l=${locale}`;
+				const encodedIds = kind === 'playlists' ? batch.map(encodeURIComponent).join(',') : batch.join(',');
+				const path = `/v1/catalog/${side}/${kind}?ids=${encodedIds}&l=${locale}`;
 				try {
 					const body = await apiRequest<{
 						data?: {
 							id?: string;
-							attributes?: { name?: string; artistName?: string; albumName?: string };
+							attributes?: {
+								name?: string;
+								artistName?: string;
+								albumName?: string;
+								curatorName?: string;
+							};
 						}[];
 					}>({ path, developer: dev, method: 'GET', host: 'api' });
 					for (const row of body?.data ?? []) {
@@ -303,10 +405,15 @@ export class MetadataLocalizer {
 							String(row.id),
 							kind === 'songs'
 								? { title: attrs.name, artist: attrs.artistName, album: attrs.albumName }
-								: { title: attrs.name, artist: attrs.artistName },
+								: kind === 'albums'
+									? { title: attrs.name, artist: attrs.artistName }
+									: { title: attrs.name, artist: attrs.curatorName },
 						);
 					}
 				} catch {
+					if (kind === 'playlists') {
+						return;
+					}
 					for (let i = 0; i < batch.length; i += ITUNES_BATCH_SIZE) {
 						await this.itunesLookupBatch(side, kind, batch.slice(i, i + ITUNES_BATCH_SIZE), out);
 					}
@@ -412,6 +519,47 @@ export class MetadataLocalizer {
 	/** Batch-fetches official HK/US album metadata for numeric catalog IDs. */
 	async fetchBatchAlbums(ids: string[]): Promise<Map<string, MetadataLocaleCacheEntry>> {
 		return this.fetchBatchByIds('albums', ids);
+	}
+
+	/** Batch-fetches official HK/US playlist metadata for catalog `pl.xxx` IDs. */
+	async fetchBatchPlaylists(ids: string[]): Promise<Map<string, MetadataLocaleCacheEntry>> {
+		const result = new Map<string, MetadataLocaleCacheEntry>();
+		const unique = [...new Set(ids.map(catalogPlaylistId).filter((id): id is string => !!id))];
+		const pending: string[] = [];
+		for (const id of unique) {
+			const cached = this.readEntry(`playlist:${id}`);
+			if (cached) {
+				result.set(id, cached);
+			} else {
+				pending.push(id);
+			}
+		}
+		if (!pending.length) {
+			return result;
+		}
+		const dev = await this.developerToken();
+		if (!dev) {
+			return result;
+		}
+		const hk = new Map<string, LocalizedTrackMeta>();
+		const us = new Map<string, LocalizedTrackMeta>();
+		const limiter = new ConcurrencyLimiter(MAX_CONCURRENCY);
+		await Promise.all([
+			this.fetchCatalogSide(dev, 'hk', 'playlists', pending, hk, limiter),
+			this.fetchCatalogSide(dev, 'us', 'playlists', pending, us, limiter),
+		]);
+		const fetchedAt = Date.now();
+		for (const id of pending) {
+			const hkMeta = hk.get(id);
+			const usMeta = us.get(id);
+			if (!hkMeta && !usMeta) {
+				continue;
+			}
+			const entry: MetadataLocaleCacheEntry = { hk: hkMeta, us: usMeta, fetchedAt };
+			this.writeEntry(`playlist:${id}`, entry);
+			result.set(id, entry);
+		}
+		return result;
 	}
 
 	private async fetchArtistNames(
@@ -555,13 +703,26 @@ export class MetadataLocalizer {
 		const unresolved: string[] = [];
 		for (const track of pass1) {
 			const artist = track.artist ?? '';
-			if (
-				hasJapaneseKana(artist) &&
-				!artistMap.has(artist) &&
-				!/[&,]/.test(artist) &&
-				!unresolved.includes(artist)
-			) {
-				unresolved.push(artist);
+			if (!hasJapaneseKana(artist) || artistMap.has(artist)) {
+				continue;
+			}
+			const { parts } = splitArtistSegments(artist);
+			if (parts.length > 1) {
+				for (const part of parts) {
+					const segment = part.trim();
+					if (
+						hasJapaneseKana(segment) &&
+						!artistMap.has(segment) &&
+						!unresolved.includes(segment)
+					) {
+						unresolved.push(segment);
+					}
+				}
+			} else {
+				const whole = artist.trim();
+				if (whole && !unresolved.includes(whole)) {
+					unresolved.push(whole);
+				}
 			}
 		}
 		let resolvedByArtist = new Map<string, string>();
@@ -580,10 +741,18 @@ export class MetadataLocalizer {
 				return track;
 			}
 			const mapped = artistMap.get(artist) ?? resolvedByArtist.get(artist);
-			if (!mapped || mapped === artist) {
+			let nextArtist = mapped && mapped !== artist ? mapped : undefined;
+			if (nextArtist === undefined) {
+				const replaced = replaceKanaArtistsInString(artist, artistMap);
+				if (replaced !== artist) {
+					nextArtist = replaced;
+					artistMap.set(artist, replaced);
+				}
+			}
+			if (!nextArtist) {
 				return track;
 			}
-			return { ...track, artist: mapped, nativeArtist: track.nativeArtist ?? track.artist };
+			return { ...track, artist: nextArtist, nativeArtist: track.nativeArtist ?? track.artist };
 		});
 		return { tracks: output, artistMap, albumMap };
 	}
@@ -611,6 +780,9 @@ export class MetadataLocalizer {
 
 		const songIds = new Set<string>();
 		const albumIds = new Set<string>();
+		const playlistIds = new Set<string>();
+		const playlistFieldNeedsLookup = (text: string | undefined) =>
+			needsLookup(text, mode) && localizeSystemLabel(text ?? '', mode) === text;
 		const collectSongId = (item: T) => {
 			const id = numericId(item.track?.catalogId) ?? numericId(item.id);
 			if (id) {
@@ -636,11 +808,20 @@ export class MetadataLocalizer {
 						albumIds.add(id);
 					}
 				}
+			} else if (item.kind === 'playlist' && !item.isLibrary) {
+				const id = catalogPlaylistId(item.id);
+				if (
+					id &&
+					(playlistFieldNeedsLookup(item.title) || playlistFieldNeedsLookup(item.subtitle))
+				) {
+					playlistIds.add(id);
+				}
 			}
 		}
 		await Promise.all([
 			songIds.size ? this.fetchBatchSongs([...songIds]) : Promise.resolve(),
 			albumIds.size ? this.fetchBatchAlbums([...albumIds]) : Promise.resolve(),
+			playlistIds.size ? this.fetchBatchPlaylists([...playlistIds]) : Promise.resolve(),
 		]);
 
 		const nextItems: T[] = items.map((item) => {
@@ -684,6 +865,11 @@ export class MetadataLocalizer {
 				const entry = id ? this.readEntry(`song:${id}`) : undefined;
 				title = pickLocalizedField(item.title, entry?.hk?.title, entry?.us?.title, mode);
 				subtitle = pickLocalizedField(item.subtitle, entry?.hk?.artist, entry?.us?.artist, mode);
+			} else if (item.kind === 'playlist') {
+				const plId = catalogPlaylistId(item.id);
+				const entry = plId ? this.readEntry(`playlist:${plId}`) : undefined;
+				title = pickLocalizedField(item.title, entry?.hk?.title, entry?.us?.title, mode);
+				subtitle = pickLocalizedField(item.subtitle, entry?.hk?.artist, entry?.us?.artist, mode);
 			}
 			title = localizeSystemLabel(title, mode);
 			subtitle = localizeSystemLabel(subtitle, mode);
@@ -693,16 +879,31 @@ export class MetadataLocalizer {
 		});
 
 		const artistCandidates = new Set<string>();
+		const addArtistCandidates = (raw: string | undefined) => {
+			const trimmed = (raw ?? '').trim();
+			if (!trimmed || !hasJapaneseKana(trimmed)) {
+				return;
+			}
+			const { parts } = splitArtistSegments(trimmed);
+			if (parts.length > 1) {
+				for (const part of parts) {
+					const segment = part.trim();
+					if (segment && hasJapaneseKana(segment)) {
+						artistCandidates.add(segment);
+					}
+				}
+			} else {
+				artistCandidates.add(trimmed);
+			}
+		};
 		for (const item of nextItems) {
 			if (item.kind === 'artist') {
-				if (hasJapaneseKana(item.title)) {
-					artistCandidates.add(item.title.trim());
+				addArtistCandidates(item.title);
+				if (!/Apple Music/i.test(item.subtitle)) {
+					addArtistCandidates(item.subtitle);
 				}
-				if (hasJapaneseKana(item.subtitle) && !/Apple Music/i.test(item.subtitle)) {
-					artistCandidates.add(item.subtitle.trim());
-				}
-			} else if (hasJapaneseKana(item.subtitle) && !/Apple Music/i.test(item.subtitle)) {
-				artistCandidates.add(item.subtitle.trim());
+			} else if (!/Apple Music/i.test(item.subtitle)) {
+				addArtistCandidates(item.subtitle);
 			}
 		}
 		const resolvedArtists = artistCandidates.size
@@ -710,14 +911,8 @@ export class MetadataLocalizer {
 			: new Map<string, string>();
 		if (resolvedArtists.size) {
 			for (const item of nextItems) {
-				const mappedTitle = resolvedArtists.get(item.title.trim());
-				if (mappedTitle && mappedTitle !== item.title) {
-					item.title = mappedTitle;
-				}
-				const mappedSubtitle = resolvedArtists.get(item.subtitle.trim());
-				if (mappedSubtitle && mappedSubtitle !== item.subtitle) {
-					item.subtitle = mappedSubtitle;
-				}
+				item.title = replaceKanaArtistsInString(item.title, resolvedArtists);
+				item.subtitle = replaceKanaArtistsInString(item.subtitle, resolvedArtists);
 			}
 		}
 		return nextItems;

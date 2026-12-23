@@ -161,6 +161,48 @@ async function waitFor(predicate, label, timeoutMs = 1500) {
 	throw new Error(`Timed out waiting for ${label}`);
 }
 
+function readSource(...parts) {
+	return fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+}
+
+function stripCssNoise(css) {
+	let out = '';
+	let quote = null;
+	for (let i = 0; i < css.length; i += 1) {
+		const ch = css[i];
+		if (quote) {
+			if (ch === '\\') {
+				i += 1;
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '/' && css[i + 1] === '*') {
+			const end = css.indexOf('*/', i + 2);
+			i = end === -1 ? css.length : end + 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
+
+function cssRuleBodies(css, selector) {
+	const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const re = new RegExp(`(?:^|[}\\s])${escaped}\\s*\\{([^{}]*)\\}`, 'g');
+	const bodies = [];
+	let match;
+	while ((match = re.exec(css))) {
+		bodies.push(match[1]);
+	}
+	return bodies;
+}
+
 // ---------------------------------------------------------------- 1. kana + field selection
 
 describe('Kana detection and localized field selection', () => {
@@ -226,6 +268,25 @@ describe('Kana detection and localized field selection', () => {
 			assert.equal(localizeSystemLabel(source, 'zh-en'), zh);
 			assert.equal(localizeSystemLabel(source, 'en-US'), en);
 			assert.equal(localizeSystemLabel(source, 'storefront'), source);
+		}
+	});
+
+	it('localizeSystemLabel covers expanded Run 11 Japanese labels in zh-en/en-US and leaves storefront unchanged', () => {
+		const cases = [
+			['トップソング', '热门歌曲', 'Top Songs'],
+			['トップアルバム', '热门专辑', 'Top Albums'],
+			['トッププレイリスト', '热门歌单', 'Top Playlists'],
+			['Apple Music クリスマス', 'Apple Music 圣诞', 'Apple Music Holiday'],
+			['Apple Music ポップス', 'Apple Music 流行', 'Apple Music Pop'],
+			['ニューリリース', '最新发行', 'New Releases'],
+			['もっと聴く', '更多聆听', 'Listen More'],
+			['おすすめのステーション', '推荐电台', 'Stations for You'],
+			['Adeleに似たアーティスト', '类似 Adele 的艺人', 'Similar to Adele'],
+		];
+		for (const [source, zh, en] of cases) {
+			assert.equal(localizeSystemLabel(source, 'zh-en'), zh, `${source} zh-en`);
+			assert.equal(localizeSystemLabel(source, 'en-US'), en, `${source} en-US`);
+			assert.equal(localizeSystemLabel(source, 'storefront'), source, `${source} storefront`);
 		}
 	});
 });
@@ -591,6 +652,235 @@ describe('MetadataLocalizer catalog API, propagation and cache', () => {
 		assert.equal(second.tracks[0].nativeArtist, 'ヨアソビ');
 		assert.equal(second.tracks[0].album, 'Idol');
 		assert.equal(second.tracks[0].nativeAlbum, 'アイドル');
+	});
+});
+
+// ---------------------------------------------------------------- 2b. playlist + multi-artist localization
+
+function playlistRow(id, { name, curatorName }) {
+	return { id, type: 'playlists', attributes: { name, curatorName } };
+}
+
+describe('Playlist localization and multi-artist kana splitting', () => {
+	it('fetchBatchPlaylists batch-fetches HK/US catalog playlists with developer-token-only auth and caches under playlist:<id>', async () => {
+		const { calls } = useFetch((record) => {
+			const url = new URL(record.url);
+			assert.equal(url.hostname, 'api.music.apple.com');
+			assert.equal(url.searchParams.get('ids'), 'pl.abc123,pl.def456');
+			if (url.pathname === '/v1/catalog/hk/playlists') {
+				assert.equal(url.searchParams.get('l'), 'zh-Hans-CN');
+				return jsonResponse(200, {
+					data: [
+						playlistRow('pl.abc123', {
+							name: '经典圣诞外语金曲',
+							curatorName: 'Apple Music 圣诞',
+						}),
+						playlistRow('pl.def456', {
+							name: '华语流行精选',
+							curatorName: 'Apple Music 流行',
+						}),
+					],
+				});
+			}
+			if (url.pathname === '/v1/catalog/us/playlists') {
+				assert.equal(url.searchParams.get('l'), 'en-US');
+				return jsonResponse(200, {
+					data: [
+						playlistRow('pl.abc123', {
+							name: 'Essential Christmas Songs',
+							curatorName: 'Apple Music Holiday',
+						}),
+						playlistRow('pl.def456', {
+							name: 'Mandopop Essentials',
+							curatorName: 'Apple Music Pop',
+						}),
+					],
+				});
+			}
+			throw new Error(`unexpected fetch ${record.url}`);
+		});
+
+		const cache = createJsonCacheStore();
+		const deps = { tryDeveloperToken: async () => 'dev-token', cache };
+		const localizer = new MetadataLocalizer(deps);
+		const first = await localizer.fetchBatchPlaylists(['pl.abc123', 'pl.def456', 'not-a-playlist']);
+
+		assert.equal(calls.length, 2);
+		for (const call of calls) {
+			assert.equal(headerOf(call, 'Authorization'), 'Bearer dev-token');
+			assert.equal(headerOf(call, 'Music-User-Token'), undefined);
+		}
+		const abc = first.get('pl.abc123');
+		assert.ok(abc);
+		assert.deepEqual(abc.hk, { title: '经典圣诞外语金曲', artist: 'Apple Music 圣诞' });
+		assert.deepEqual(abc.us, { title: 'Essential Christmas Songs', artist: 'Apple Music Holiday' });
+		const def = first.get('pl.def456');
+		assert.ok(def);
+		assert.deepEqual(def.hk, { title: '华语流行精选', artist: 'Apple Music 流行' });
+		assert.deepEqual(def.us, { title: 'Mandopop Essentials', artist: 'Apple Music Pop' });
+		assert.equal(first.size, 2);
+		assert.equal(cache.map.has('playlist:pl.abc123'), true);
+		assert.equal(cache.map.has('playlist:pl.def456'), true);
+
+		calls.length = 0;
+		const second = await new MetadataLocalizer(deps).fetchBatchPlaylists(['pl.abc123', 'pl.def456']);
+		assert.equal(calls.length, 0);
+		assert.deepEqual(second.get('pl.abc123'), abc);
+		assert.deepEqual(second.get('pl.def456'), def);
+	});
+
+	it('localizeCatalogItems localizes playlist title and curator via catalog and serves the second call from cache', async () => {
+		const { calls } = useFetch((record) => {
+			const url = new URL(record.url);
+			assert.equal(url.hostname, 'api.music.apple.com');
+			assert.equal(url.searchParams.get('ids'), 'pl.christmas');
+			if (url.pathname === '/v1/catalog/hk/playlists') {
+				assert.equal(url.searchParams.get('l'), 'zh-Hans-CN');
+				return jsonResponse(200, {
+					data: [
+						playlistRow('pl.christmas', {
+							name: '经典圣诞外语金曲',
+							curatorName: 'Apple Music 圣诞金曲',
+						}),
+					],
+				});
+			}
+			if (url.pathname === '/v1/catalog/us/playlists') {
+				assert.equal(url.searchParams.get('l'), 'en-US');
+				return jsonResponse(200, {
+					data: [
+						playlistRow('pl.christmas', {
+							name: 'Essential Christmas Songs',
+							curatorName: 'Apple Music Holiday Vault',
+						}),
+					],
+				});
+			}
+			throw new Error(`unexpected fetch ${record.url}`);
+		});
+
+		const cache = createJsonCacheStore();
+		const deps = { tryDeveloperToken: async () => 'dev-token', cache };
+		const items = [
+			{
+				kind: 'playlist',
+				id: 'pl.christmas',
+				title: '定番洋楽クリスマスソング',
+				subtitle: 'Apple Music クリスマス',
+			},
+			{
+				kind: 'playlist',
+				id: 'p.pl1',
+				isLibrary: true,
+				title: 'お気に入りの曲',
+				subtitle: 'Apple Music',
+			},
+		];
+
+		const localized = await new MetadataLocalizer(deps).localizeCatalogItems(items, 'zh-en');
+		assert.equal(calls.length, 2);
+		for (const call of calls) {
+			assert.equal(headerOf(call, 'Authorization'), 'Bearer dev-token');
+			assert.equal(headerOf(call, 'Music-User-Token'), undefined);
+		}
+		assert.equal(localized[0].title, '经典圣诞外语金曲');
+		assert.equal(localized[0].subtitle, 'Apple Music 圣诞金曲');
+		assert.equal(localized[1].title, '最爱歌曲');
+		assert.equal(localized[1].subtitle, 'Apple Music');
+
+		calls.length = 0;
+		const cachedZh = await new MetadataLocalizer(deps).localizeCatalogItems(items, 'zh-en');
+		assert.equal(calls.length, 0);
+		assert.equal(cachedZh[0].title, '经典圣诞外语金曲');
+		assert.equal(cachedZh[0].subtitle, 'Apple Music 圣诞金曲');
+
+		const cachedEn = await new MetadataLocalizer(deps).localizeCatalogItems(items, 'en-US');
+		assert.equal(calls.length, 0);
+		assert.equal(cachedEn[0].title, 'Essential Christmas Songs');
+		assert.equal(cachedEn[0].subtitle, 'Apple Music Holiday Vault');
+		assert.equal(cachedEn[1].title, 'Favorite Songs');
+	});
+
+	it('splits kana collaborations on & without splitting ・, localizing each artist and preserving nativeArtist', async () => {
+		const artistIds = new Map([
+			['クエイヴォ', 9101],
+			['フューチャー', 9102],
+			['ザ・キッド・ラロイ', 9103],
+			['オリヴィア・ロドリゴ', 9104],
+		]);
+		const localizedNames = new Map([
+			[9101, 'Quavo'],
+			[9102, 'Future'],
+			[9103, 'The Kid LAROI'],
+			[9104, 'Olivia Rodrigo'],
+		]);
+		const searchTerms = [];
+		useFetch((record) => {
+			const url = new URL(record.url);
+			if (url.hostname === 'api.music.apple.com') {
+				const ids = (url.searchParams.get('ids') ?? '').split(',');
+				const rows = {
+					'7101': songRow('7101', {
+						title: 'Too Many Nights',
+						artist: 'クエイヴォ & フューチャー',
+						album: 'Heroes & Villains',
+					}),
+					'7102': songRow('7102', {
+						title: 'Stay',
+						artist: 'ザ・キッド・ラロイ & オリヴィア・ロドリゴ',
+						album: 'Stay',
+					}),
+				};
+				return jsonResponse(200, { data: ids.map((id) => rows[id]).filter(Boolean) });
+			}
+			if (url.hostname === 'itunes.apple.com' && url.pathname === '/search') {
+				const term = url.searchParams.get('term');
+				searchTerms.push(term);
+				const artistId = artistIds.get(term);
+				return jsonResponse(200, { results: artistId ? [{ artistId }] : [] });
+			}
+			if (url.hostname === 'itunes.apple.com' && url.pathname === '/lookup') {
+				const ids = (url.searchParams.get('id') ?? '').split(',').map(Number);
+				return jsonResponse(200, {
+					results: ids.map((artistId) => ({
+						artistId,
+						artistName: localizedNames.get(artistId),
+					})),
+				});
+			}
+			throw new Error(`unexpected fetch ${record.url}`);
+		});
+
+		const localizer = new MetadataLocalizer({ tryDeveloperToken: async () => 'dev-token' });
+		const raw = [
+			makeTrack(7101, {
+				title: 'Too Many Nights',
+				artist: 'クエイヴォ & フューチャー',
+				album: 'Heroes & Villains',
+			}),
+			makeTrack(7102, {
+				title: 'Stay',
+				artist: 'ザ・キッド・ラロイ & オリヴィア・ロドリゴ',
+				album: 'Stay',
+			}),
+		];
+		const { tracks, artistMap } = await localizer.localizeTracks(raw, 'zh-en');
+
+		assert.deepEqual(searchTerms.slice().sort(), [...artistIds.keys()].sort());
+		assert.equal(searchTerms.includes('クエイヴォ & フューチャー'), false);
+		for (const fragment of ['ザ', 'キッド', 'ラロイ', 'オリヴィア', 'ロドリゴ']) {
+			assert.equal(searchTerms.includes(fragment), false, `must not split ・ into ${fragment}`);
+		}
+		assert.equal(artistMap.get('クエイヴォ'), 'Quavo');
+		assert.equal(artistMap.get('フューチャー'), 'Future');
+		assert.equal(artistMap.get('ザ・キッド・ラロイ'), 'The Kid LAROI');
+		assert.equal(artistMap.get('オリヴィア・ロドリゴ'), 'Olivia Rodrigo');
+
+		const [collab, second] = tracks;
+		assert.equal(collab.artist, 'Quavo & Future');
+		assert.equal(collab.nativeArtist, 'クエイヴォ & フューチャー');
+		assert.equal(second.artist, 'The Kid LAROI & Olivia Rodrigo');
+		assert.equal(second.nativeArtist, 'ザ・キッド・ラロイ & オリヴィア・ロドリゴ');
 	});
 });
 
@@ -1309,5 +1599,59 @@ describe('Settings, schema and metadataLanguage contract', () => {
 		assert.match(source, /cache:\s*cfg\.metaLocaleCache/);
 		assert.match(source, /artistCache:\s*cfg\.artistLocaleCache/);
 		assert.match(source, /new LibrarySource\([\s\S]*cfg\.metadataLanguage[\s\S]*localizer/);
+	});
+});
+
+// ---------------------------------------------------------------- 6. scrollbar-free For You shelves
+
+describe('Scrollbar-free For You shelves CSS and hover scroll arrows', () => {
+	it('media/view/style.css has balanced braces, hides the .fy-shelf scrollbar, and defines wrap/nav selectors', () => {
+		const css = stripCssNoise(readSource('media', 'view', 'style.css'));
+
+		let depth = 0;
+		for (const ch of css) {
+			if (ch === '{') {
+				depth += 1;
+			} else if (ch === '}') {
+				depth -= 1;
+				assert.ok(depth >= 0, 'style.css has an unmatched closing brace');
+			}
+		}
+		assert.equal(depth, 0, 'style.css braces must be balanced');
+
+		const shelfBodies = cssRuleBodies(css, '.fy-shelf');
+		assert.ok(shelfBodies.length > 0, 'missing .fy-shelf rule');
+		assert.ok(
+			shelfBodies.some((body) => /scrollbar-width\s*:\s*none\s*;/.test(body)),
+			'.fy-shelf must set scrollbar-width: none',
+		);
+		const webkitBodies = cssRuleBodies(css, '.fy-shelf::-webkit-scrollbar');
+		assert.ok(webkitBodies.length > 0, 'missing .fy-shelf::-webkit-scrollbar rule');
+		assert.ok(
+			webkitBodies.some((body) => /display\s*:\s*none\s*;/.test(body)),
+			'.fy-shelf::-webkit-scrollbar must set display: none',
+		);
+		assert.ok(cssRuleBodies(css, '.fy-shelf-wrap').length > 0, 'missing .fy-shelf-wrap rule');
+		assert.ok(cssRuleBodies(css, '.fy-shelf-nav').length > 0, 'missing .fy-shelf-nav rule');
+		assert.match(css, /\.fy-shelf-wrap:hover\s+\.fy-shelf-nav\.is-active/);
+	});
+
+	it('media/view/main.js passes node --check and creates .fy-shelf-wrap with .fy-shelf-nav arrows', () => {
+		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
+		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
+		assert.equal(check.status, 0, `main.js syntax check failed:\n${check.stderr || check.stdout}`);
+		const source = fs.readFileSync(mainJsPath, 'utf8');
+		assert.ok(
+			source.includes("wrap.className = 'fy-shelf-wrap';"),
+			'main.js must create .fy-shelf-wrap',
+		);
+		assert.ok(
+			source.includes("btn.className = `fy-shelf-nav ${isPrev ? 'is-prev' : 'is-next'}`;"),
+			'main.js must create .fy-shelf-nav buttons',
+		);
+		assert.ok(
+			source.includes('sec.appendChild(wrapShelfWithNav(shelf))'),
+			'main.js must mount shelves through wrapShelfWithNav',
+		);
 	});
 });

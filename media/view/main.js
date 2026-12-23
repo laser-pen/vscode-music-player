@@ -6244,6 +6244,77 @@ function makeForYouCard(item) {
 	return cardEl;
 }
 
+const SHELF_CHEVRON_LEFT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M14.5 5.5 8 12l6.5 6.5"/></svg>';
+const SHELF_CHEVRON_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M9.5 5.5 16 12l-6.5 6.5"/></svg>';
+
+let forYouShelfResizeObs = null;
+
+function makeShelfNavButton(isPrev) {
+	const btn = document.createElement('button');
+	btn.type = 'button';
+	btn.className = `fy-shelf-nav ${isPrev ? 'is-prev' : 'is-next'}`;
+	btn.setAttribute('aria-label', isPrev ? '向左滚动' : '向右滚动');
+	btn.innerHTML = isPrev ? SHELF_CHEVRON_LEFT : SHELF_CHEVRON_RIGHT;
+	return btn;
+}
+
+function wrapShelfWithNav(shelf) {
+	const wrap = document.createElement('div');
+	wrap.className = 'fy-shelf-wrap';
+	const prevBtn = makeShelfNavButton(true);
+	const nextBtn = makeShelfNavButton(false);
+
+	const syncShelfArrows = () => {
+		const maxScroll = shelf.scrollWidth - shelf.clientWidth;
+		prevBtn.classList.toggle('is-active', shelf.scrollLeft > 4);
+		nextBtn.classList.toggle('is-active', maxScroll > 4 && shelf.scrollLeft < maxScroll - 4);
+	};
+	const scrollShelfBy = (dir) => {
+		shelf.scrollBy({
+			left: dir * Math.max(260, Math.round(shelf.clientWidth * 0.72)),
+			behavior: 'smooth',
+		});
+	};
+
+	prevBtn.addEventListener('click', () => scrollShelfBy(-1));
+	nextBtn.addEventListener('click', () => scrollShelfBy(1));
+	shelf.addEventListener('scroll', syncShelfArrows, { passive: true });
+	wrap.addEventListener('mouseenter', syncShelfArrows);
+	wrap.addEventListener('wheel', (event) => {
+		if (!event.shiftKey) {
+			return;
+		}
+		const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+		if (!delta) {
+			return;
+		}
+		event.preventDefault();
+		shelf.scrollBy({ left: delta, behavior: 'instant' });
+	}, { passive: false });
+
+	shelf._syncShelfArrows = syncShelfArrows;
+	if (typeof ResizeObserver !== 'undefined') {
+		if (!forYouShelfResizeObs) {
+			forYouShelfResizeObs = new ResizeObserver((entries) => {
+				for (const entry of entries) {
+					const node = entry.target;
+					if (node && node.isConnected && node._syncShelfArrows) {
+						node._syncShelfArrows();
+					}
+				}
+			});
+		}
+		forYouShelfResizeObs.observe(shelf);
+		forYouShelfResizeObs.observe(wrap);
+	} else {
+		window.addEventListener('resize', syncShelfArrows, { passive: true });
+	}
+
+	wrap.append(prevBtn, shelf, nextBtn);
+	requestAnimationFrame(syncShelfArrows);
+	return wrap;
+}
+
 function renderForYouSkeleton() {
 	const wrap = document.createElement('div');
 	wrap.className = 'fy-skeleton-page fy-page';
@@ -6302,6 +6373,10 @@ function makeForYouRetryButton() {
 }
 
 function renderForYou() {
+	if (forYouShelfResizeObs) {
+		forYouShelfResizeObs.disconnect();
+		forYouShelfResizeObs = null;
+	}
 	el('play-all').style.display = 'none';
 	el('shuffle-all').style.display = 'none';
 	el('album-view-toggle').hidden = true;
@@ -6383,7 +6458,7 @@ function renderForYou() {
 				shelf.appendChild(makeForYouCard(item));
 			}
 			if (shelf.childElementCount) {
-				sec.appendChild(shelf);
+				sec.appendChild(wrapShelfWithNav(shelf));
 			}
 		}
 		if (sec.childElementCount > 1) {
@@ -6399,6 +6474,10 @@ function renderForYou() {
 function render() {
 	if (page !== 'settings') {
 		radioDirty = false;
+	}
+	if ((detail || page !== 'forYou') && forYouShelfResizeObs) {
+		forYouShelfResizeObs.disconnect();
+		forYouShelfResizeObs = null;
 	}
 	updateForYouRefreshButton();
 	// Always clean up 3D Cover Flow / Record Shelf when leaving albums or entering detail
