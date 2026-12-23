@@ -2386,6 +2386,8 @@ type InboundMessage =
 	| { type: 'toggleRadio'; enabled?: boolean }
 	| { type: 'skipRadioSpeech' }
 	| { type: 'testRadioBroadcast'; patch?: RadioConfigPatch }
+	| { type: 'previewRadioVoice'; patch?: RadioConfigPatch }
+	| { type: 'stopRadioVoicePreview' }
 	| {
 			type: 'setRadioConfig';
 			patch: RadioConfigPatch;
@@ -2643,6 +2645,25 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			return;
 		case 'setRadioConfig':
 			await applyRadioConfigPatch(message.patch ?? {});
+			return;
+		case 'previewRadioVoice':
+			if (message.patch && Object.keys(message.patch).length > 0) {
+				await applyRadioConfigPatch(message.patch);
+			}
+			void radioController
+				?.previewVoice({
+					onProgress: (event) => {
+						void panel?.webview.postMessage({ type: 'radioVoicePreview', ...event });
+					},
+				})
+				.catch((e) => {
+					void panel?.webview.postMessage({ type: 'radioVoicePreview', state: 'idle' });
+					report(e);
+				});
+			return;
+		case 'stopRadioVoicePreview':
+			await radioController?.cancelCurrent(false);
+			void panel?.webview.postMessage({ type: 'radioVoicePreview', state: 'idle' });
 			return;
 		case 'toggle':
 			return togglePlayPause();

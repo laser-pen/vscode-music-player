@@ -75,6 +75,7 @@ const SETTINGS_TAB_VALUES = ['general', 'appearance', 'radio', 'advanced'];
 let settingsTab = SETTINGS_TAB_VALUES.includes(savedState.settingsTab) ? savedState.settingsTab : 'general';
 let radioDirty = false;
 let radioLlmDetailsOpen = false;
+let radioVoicePreview = { state: 'idle', engineLabel: '', fallbackUsed: false };
 
 /** Desktop-app capabilities (all false in browser/web mode). */
 function canManageLibrary() {
@@ -542,6 +543,23 @@ window.addEventListener('message', (event) => {
 	if (message.type === 'radioState') {
 		radioState = { enabled: false, phase: 'idle', ...(message.status || {}) };
 		syncRadioUi();
+		return;
+	}
+	if (message.type === 'radioVoicePreview') {
+		const prevState = radioVoicePreview.state;
+		radioVoicePreview = {
+			state: message.state || 'idle',
+			engineLabel: message.engineLabel || '',
+			fallbackUsed: !!message.fallbackUsed,
+		};
+		syncVoicePreviewUi();
+		if (
+			prevState !== 'speaking' &&
+			radioVoicePreview.state === 'speaking' &&
+			radioVoicePreview.fallbackUsed
+		) {
+			showToast(`当前引擎不可用，已降级为 ${radioVoicePreview.engineLabel || '系统语音'} 试听`);
+		}
 		return;
 	}
 	if (message.type === 'viewState') {
@@ -6907,6 +6925,43 @@ function libraryHint(counts) {
 	return lines.join('\n');
 }
 
+function syncVoicePreviewUi() {
+	const btn = document.getElementById('radio-voice-preview-btn');
+	const badge = document.getElementById('radio-voice-preview-badge');
+	const state = radioVoicePreview.state;
+	const engineLabel = radioVoicePreview.engineLabel;
+	const fallbackUsed = !!radioVoicePreview.fallbackUsed;
+	if (btn) {
+		const label = btn.querySelector('.radio-voice-preview-label');
+		btn.classList.toggle('is-busy', state === 'preparing');
+		btn.classList.toggle('is-playing', state === 'speaking');
+		btn.setAttribute('aria-pressed', state === 'speaking' ? 'true' : 'false');
+		if (label) {
+			label.textContent =
+				state === 'preparing' ? '正在合成音色…' : state === 'speaking' ? '停止试听' : '试听当前音色';
+		}
+	}
+	if (badge) {
+		if (state === 'idle') {
+			badge.hidden = true;
+			badge.className = 'settings-pill radio-voice-preview-badge';
+			badge.textContent = '';
+		} else {
+			const warn = state === 'speaking' && fallbackUsed;
+			badge.hidden = false;
+			badge.className =
+				'settings-pill radio-voice-preview-badge' +
+				(state === 'preparing' ? '' : warn ? ' is-warn' : ' is-ok');
+			badge.textContent =
+				state === 'preparing'
+					? '合成测试语音中…'
+					: warn
+						? `已降级 · ${engineLabel || '系统语音'}`
+						: `正在试听 · ${engineLabel || '当前音色'}`;
+		}
+	}
+}
+
 function renderSettings() {
 	const authorized = !!auth && auth.authorized;
 	const wrapper = document.createElement('div');
@@ -7938,7 +7993,53 @@ function renderSettings() {
 			ttsKeyField.appendChild(clearTtsBtn);
 		}
 		ttsGroup.card.appendChild(ttsGrid);
+
+		const previewBar = document.createElement('div');
+		previewBar.className = 'radio-voice-preview-bar';
+		const previewActions = document.createElement('div');
+		previewActions.className = 'radio-voice-preview-actions';
+		const previewBtn = document.createElement('button');
+		previewBtn.type = 'button';
+		previewBtn.id = 'radio-voice-preview-btn';
+		previewBtn.className = 'radio-voice-preview-btn';
+		previewBtn.innerHTML =
+			'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+		const previewLabel = document.createElement('span');
+		previewLabel.className = 'radio-voice-preview-label';
+		previewLabel.textContent = '试听当前音色';
+		previewBtn.appendChild(previewLabel);
+		const previewBadge = document.createElement('span');
+		previewBadge.id = 'radio-voice-preview-badge';
+		previewBadge.className = 'settings-pill radio-voice-preview-badge';
+		previewBadge.hidden = true;
+		previewActions.append(previewBtn, previewBadge);
+		const previewHint = document.createElement('span');
+		previewHint.className = 'settings-inline-note';
+		previewHint.textContent = '播放一段固定测试语音，快速对比音色、语速与风格（不调用大模型）';
+		previewBar.append(previewActions, previewHint);
+		previewBtn.addEventListener('click', () => {
+			previewBtn.blur();
+			if (radioVoicePreview.state === 'preparing' || radioVoicePreview.state === 'speaking') {
+				radioVoicePreview = { state: 'idle', engineLabel: '', fallbackUsed: false };
+				syncVoicePreviewUi();
+				send({ type: 'stopRadioVoicePreview' });
+				return;
+			}
+			radioVoicePreview = { state: 'preparing', engineLabel: '', fallbackUsed: false };
+			syncVoicePreviewUi();
+			if (radioDirty) {
+				const patch = collectDirtyTextPatch();
+				radioDirty = false;
+				updateDirtyBar();
+				applyLocalRadioPatch(patch);
+				send({ type: 'previewRadioVoice', patch });
+			} else {
+				send({ type: 'previewRadioVoice' });
+			}
+		});
+		ttsGroup.card.appendChild(previewBar);
 		host.appendChild(ttsGroup.root);
+		syncVoicePreviewUi();
 
 		// Group 3: collapsible LLM API card
 		const llmDetails = document.createElement('details');

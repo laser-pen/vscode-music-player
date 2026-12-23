@@ -28,7 +28,7 @@ const {
 	splitEdgeText,
 	synthesizeEdgeSpeech,
 } = require('../out/radio/tts-edge.js');
-const { RadioController } = require('../out/radio/controller.js');
+const { RadioController, VOICE_PREVIEW_TEXT, detectFallbackUsed } = require('../out/radio/controller.js');
 const { DEFAULT_RADIO_CONFIG } = require('../out/radio/types.js');
 const { powershellPath, toWindowsPath } = require('../out/play/bridge.js');
 
@@ -242,11 +242,16 @@ function makeContext(overrides = {}) {
 function createBackend(options = {}) {
 	const state = {
 		volume: options.initialVolume ?? 0.9,
+		playCalls: 0,
 		pauseCalls: 0,
 		setVolumeCalls: 0,
 	};
 	return {
 		state,
+		async play() {
+			state.playCalls += 1;
+			options.onPlay?.();
+		},
 		async setVolume(value) {
 			state.volume = value;
 			state.setVolumeCalls += 1;
@@ -2284,6 +2289,491 @@ describe('Run 9 settings refactor: atomic test broadcast and grouped settings UI
 		}
 		assert.match(css, /body\.vscode-light \.settings-pill\.is-ok/);
 		assert.match(css, /body\.vscode-light \.settings-pill\.is-danger/);
+	});
+});
+
+describe('Run 12 instant voice audition (previewVoice)', () => {
+	function readSource(...parts) {
+		return fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+	}
+
+	function sliceBetween(source, startMarker, endMarker, fromIndex = 0) {
+		const start = source.indexOf(startMarker, fromIndex);
+		assert.notEqual(start, -1, `missing marker: ${startMarker}`);
+		const end = source.indexOf(endMarker, start + startMarker.length);
+		assert.notEqual(end, -1, `missing end marker: ${endMarker}`);
+		return source.slice(start, end);
+	}
+
+	function makeAbortError() {
+		const error = new Error('Aborted');
+		error.name = 'AbortError';
+		return error;
+	}
+
+	function waitForAbort(signal) {
+		return new Promise((resolve) => {
+			if (signal.aborted) {
+				resolve();
+				return;
+			}
+			signal.addEventListener('abort', () => resolve(), { once: true });
+		});
+	}
+
+	function createPreviewVoiceEngine(options = {}) {
+		const state = {
+			synthCalls: [],
+			playCalls: [],
+			stopCalls: 0,
+			cleanupPaths: [],
+			disposed: false,
+		};
+		const labels = Array.isArray(options.labels) ? options.labels : [options.engineLabel ?? 'Edge 晓晓'];
+		return {
+			state,
+			async synthesize(text, config, signal) {
+				if (signal?.aborted) {
+					throw makeAbortError();
+				}
+				const index = state.synthCalls.length;
+				state.synthCalls.push({ text, config, signal });
+				if (options.onSynthesize) {
+					await options.onSynthesize({ text, config, signal, index });
+				}
+				if (signal?.aborted) {
+					throw makeAbortError();
+				}
+				const engineLabel = labels[Math.min(index, labels.length - 1)];
+				return {
+					text,
+					engineLabel,
+					temporary: true,
+					path: `/tmp/radio-preview-${index + 1}.mp3`,
+				};
+			},
+			async play(clip, volume, signal) {
+				const index = state.playCalls.length;
+				state.playCalls.push({ clip, volume, signal });
+				if (options.onPlay) {
+					await options.onPlay({ clip, volume, signal, index });
+				}
+				if (signal?.aborted) {
+					throw makeAbortError();
+				}
+			},
+			stop() {
+				state.stopCalls += 1;
+			},
+			async cleanupClip(clip) {
+				state.cleanupPaths.push(clip?.path);
+			},
+			dispose() {
+				state.disposed = true;
+			},
+		};
+	}
+
+	it('previewVoice plays VOICE_PREVIEW_TEXT with zero LLM/backend calls and emits preparing -> speaking -> idle', async () => {
+		const backend = createBackend();
+		const voice = createPreviewVoiceEngine({ engineLabel: 'Edge 晓晓' });
+		let llmCalls = 0;
+		const { controller } = createController({
+			config: makeRadioConfig({ ttsProvider: 'edge', voiceVolume: 0.95 }),
+			backend,
+			voice,
+			generateScriptFn: async () => {
+				llmCalls += 1;
+				throw new Error('previewVoice must not generate a radio script');
+			},
+		});
+		const events = [];
+		try {
+			const result = await controller.previewVoice({
+				onProgress: (event) => events.push({ ...event }),
+			});
+			assert.equal(llmCalls, 0);
+			assert.equal(voice.state.synthCalls.length, 1);
+			assert.equal(voice.state.synthCalls[0].text, VOICE_PREVIEW_TEXT);
+			assert.equal(voice.state.synthCalls[0].config.ttsProvider, 'edge');
+			assert.ok(voice.state.synthCalls[0].signal instanceof AbortSignal);
+			assert.equal(voice.state.playCalls.length, 1);
+			assert.equal(voice.state.playCalls[0].clip.path, '/tmp/radio-preview-1.mp3');
+			assert.equal(voice.state.playCalls[0].volume, 0.95);
+			assert.equal(backend.state.playCalls, 0);
+			assert.equal(backend.state.pauseCalls, 0);
+			assert.equal(backend.state.setVolumeCalls, 0);
+			const expectedIdle = {
+				state: 'idle',
+				engineLabel: 'Edge 晓晓',
+				requestedProvider: 'edge',
+				fallbackUsed: false,
+			};
+			assert.deepEqual(events, [
+				{ state: 'preparing', requestedProvider: 'edge' },
+				{
+					state: 'speaking',
+					engineLabel: 'Edge 晓晓',
+					requestedProvider: 'edge',
+					fallbackUsed: false,
+				},
+				expectedIdle,
+			]);
+			assert.deepEqual(result, expectedIdle);
+			assert.deepEqual(voice.state.cleanupPaths, ['/tmp/radio-preview-1.mp3']);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('previewVoice detects fallbackUsed when azure falls back to system voice Microsoft Yaoyao', async () => {
+		const backend = createBackend();
+		const voice = createPreviewVoiceEngine({ engineLabel: 'Microsoft Yaoyao' });
+		const { controller } = createController({
+			config: makeRadioConfig({ ttsProvider: 'azure', voiceVolume: 0.8 }),
+			backend,
+			voice,
+		});
+		const events = [];
+		try {
+			assert.equal(detectFallbackUsed('edge', 'Edge 晓晓'), false);
+			assert.equal(detectFallbackUsed('azure', 'Azure 晓晓'), false);
+			assert.equal(detectFallbackUsed('azure', 'Microsoft Yaoyao'), true);
+			assert.equal(detectFallbackUsed('system', 'Microsoft Yaoyao'), false);
+
+			const result = await controller.previewVoice({
+				onProgress: (event) => events.push({ ...event }),
+			});
+			assert.equal(result.state, 'idle');
+			assert.equal(result.requestedProvider, 'azure');
+			assert.equal(result.engineLabel, 'Microsoft Yaoyao');
+			assert.equal(result.fallbackUsed, true);
+			assert.equal(voice.state.playCalls[0].volume, 0.8);
+			assert.deepEqual(
+				events.find((event) => event.state === 'speaking'),
+				{
+					state: 'speaking',
+					engineLabel: 'Microsoft Yaoyao',
+					requestedProvider: 'azure',
+					fallbackUsed: true,
+				},
+			);
+			assert.equal(events.find((event) => event.state === 'idle').fallbackUsed, true);
+			assert.equal(backend.state.playCalls, 0);
+			assert.equal(backend.state.pauseCalls, 0);
+			assert.equal(backend.state.setVolumeCalls, 0);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('a second previewVoice cancels the in-flight preview via AbortSignal and voiceEngine.stop and cleans temp clips', async () => {
+		const backend = createBackend();
+		let resolveFirstPlayStarted;
+		const firstPlayStarted = new Promise((resolve) => {
+			resolveFirstPlayStarted = resolve;
+		});
+		const voice = createPreviewVoiceEngine({
+			labels: ['Edge 晓晓', 'Edge 云希'],
+			onPlay: async ({ index, signal }) => {
+				if (index !== 0) {
+					return;
+				}
+				resolveFirstPlayStarted();
+				await waitForAbort(signal);
+			},
+		});
+		const { controller } = createController({
+			config: makeRadioConfig({ ttsProvider: 'edge' }),
+			backend,
+			voice,
+		});
+		const firstEvents = [];
+		const secondEvents = [];
+		try {
+			const firstPromise = controller.previewVoice({
+				onProgress: (event) => firstEvents.push({ ...event }),
+			});
+			await firstPlayStarted;
+			assert.deepEqual(
+				firstEvents.map((event) => event.state),
+				['preparing', 'speaking'],
+			);
+			assert.equal(voice.state.synthCalls.length, 1);
+			assert.equal(voice.state.playCalls.length, 1);
+
+			const secondPromise = controller.previewVoice({
+				onProgress: (event) => secondEvents.push({ ...event }),
+			});
+			const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+
+			assert.equal(voice.state.synthCalls[0].signal.aborted, true);
+			assert.equal(voice.state.playCalls[0].signal.aborted, true);
+			assert.equal(voice.state.synthCalls[1].signal.aborted, false);
+			assert.ok(voice.state.stopCalls >= 2, 'each preview start should stop the active engine audio');
+			assert.equal(firstResult.state, 'idle');
+			assert.equal(secondResult.state, 'idle');
+			assert.equal(secondResult.engineLabel, 'Edge 云希');
+			assert.equal(secondResult.fallbackUsed, false);
+			assert.deepEqual(
+				firstEvents.map((event) => event.state),
+				['preparing', 'speaking'],
+			);
+			assert.deepEqual(
+				secondEvents.map((event) => event.state),
+				['preparing', 'speaking', 'idle'],
+			);
+			assert.deepEqual(
+				[...voice.state.cleanupPaths].sort(),
+				['/tmp/radio-preview-1.mp3', '/tmp/radio-preview-2.mp3'],
+			);
+			assert.equal(backend.state.playCalls, 0);
+			assert.equal(backend.state.pauseCalls, 0);
+			assert.equal(backend.state.setVolumeCalls, 0);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('a second previewVoice while the first is synthesizing aborts the first synthesize signal', async () => {
+		const voice = createPreviewVoiceEngine({
+			labels: ['Edge 晓晓', 'Edge 云希'],
+			onSynthesize: async ({ index, signal }) => {
+				if (index === 0) {
+					await waitForAbort(signal);
+				}
+			},
+		});
+		const { controller } = createController({
+			config: makeRadioConfig({ ttsProvider: 'edge' }),
+			voice,
+		});
+		const firstEvents = [];
+		const secondEvents = [];
+		try {
+			const firstPromise = controller.previewVoice({
+				onProgress: (event) => firstEvents.push({ ...event }),
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			assert.equal(voice.state.synthCalls.length, 1);
+
+			const secondPromise = controller.previewVoice({
+				onProgress: (event) => secondEvents.push({ ...event }),
+			});
+			const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+
+			assert.equal(voice.state.synthCalls[0].signal.aborted, true);
+			assert.equal(voice.state.synthCalls[1].signal.aborted, false);
+			assert.ok(voice.state.stopCalls >= 2);
+			assert.equal(firstResult.state, 'idle');
+			assert.equal(secondResult.state, 'idle');
+			assert.deepEqual(
+				firstEvents.map((event) => event.state),
+				['preparing'],
+			);
+			assert.deepEqual(
+				secondEvents.map((event) => event.state),
+				['preparing', 'speaking', 'idle'],
+			);
+			assert.deepEqual(voice.state.cleanupPaths, ['/tmp/radio-preview-2.mp3']);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('cancelCurrent(false) aborts an in-flight preview, stops the engine, cleans temp clips, and leaves backend untouched', async () => {
+		const backend = createBackend();
+		let resolvePlayStarted;
+		const playStarted = new Promise((resolve) => {
+			resolvePlayStarted = resolve;
+		});
+		const voice = createPreviewVoiceEngine({
+			onPlay: async ({ signal }) => {
+				resolvePlayStarted();
+				await waitForAbort(signal);
+			},
+		});
+		const { controller, statuses } = createController({
+			config: makeRadioConfig({ ttsProvider: 'edge' }),
+			backend,
+			voice,
+		});
+		const events = [];
+		try {
+			const preview = controller.previewVoice({
+				onProgress: (event) => events.push({ ...event }),
+			});
+			await playStarted;
+			await controller.cancelCurrent(false);
+			const result = await preview;
+
+			assert.equal(voice.state.synthCalls[0].signal.aborted, true);
+			assert.equal(voice.state.playCalls[0].signal.aborted, true);
+			assert.ok(voice.state.stopCalls >= 2);
+			assert.equal(result.state, 'idle');
+			assert.deepEqual(
+				events.map((event) => event.state),
+				['preparing', 'speaking'],
+			);
+			assert.deepEqual(voice.state.cleanupPaths, ['/tmp/radio-preview-1.mp3']);
+			assert.equal(backend.state.playCalls, 0);
+			assert.equal(backend.state.pauseCalls, 0);
+			assert.equal(backend.state.setVolumeCalls, 0);
+			assert.equal(backend.state.volume, 0.9);
+			assert.equal(controller.getStatus().phase, 'idle');
+			assert.equal(statuses.at(-1).phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('src/extension.ts awaits applyRadioConfigPatch before previewVoice and forwards radioVoicePreview events', () => {
+		const source = readSource('src', 'extension.ts');
+		assert.match(source, /\| \{ type: 'previewRadioVoice'; patch\?: RadioConfigPatch \}/);
+		assert.match(source, /\| \{ type: 'stopRadioVoicePreview' \}/);
+
+		const previewCase = sliceBetween(source, "case 'previewRadioVoice':", "case 'stopRadioVoicePreview':");
+		assert.match(
+			previewCase,
+			/if \(message\.patch && Object\.keys\(message\.patch\)\.length > 0\) \{\s*await applyRadioConfigPatch\(message\.patch\);\s*\}/,
+			'previewRadioVoice must await applyRadioConfigPatch(message.patch) when a patch is present',
+		);
+		const savePatchAt = previewCase.indexOf('await applyRadioConfigPatch(message.patch);');
+		const previewAt = previewCase.indexOf('?.previewVoice({');
+		assert.ok(savePatchAt >= 0, 'previewRadioVoice must save message.patch');
+		assert.ok(previewAt > savePatchAt, 'previewVoice must run only after message.patch is saved');
+		assert.match(
+			previewCase,
+			/void panel\?\.webview\.postMessage\(\{ type: 'radioVoicePreview', \.\.\.event \}\);/,
+			'previewVoice progress events must be forwarded to the webview',
+		);
+		assert.match(
+			previewCase,
+			/void panel\?\.webview\.postMessage\(\{ type: 'radioVoicePreview', state: 'idle' \}\);/,
+			'previewRadioVoice failure must reset the webview preview state',
+		);
+		assert.match(previewCase, /report\(e\);/);
+
+		const stopCase = sliceBetween(source, "case 'stopRadioVoicePreview':", "case 'toggle':");
+		assert.match(stopCase, /await radioController\?\.cancelCurrent\(false\);/);
+		assert.match(stopCase, /void panel\?\.webview\.postMessage\(\{ type: 'radioVoicePreview', state: 'idle' \}\);/);
+	});
+
+	it('media/view/main.js parses and wires instant voice preview button, badge, and message protocol', () => {
+		const mainJsPath = path.join(ROOT, 'media', 'view', 'main.js');
+		const check = spawnSync(process.execPath, ['--check', mainJsPath], { encoding: 'utf8' });
+		assert.equal(check.status, 0, check.stderr || check.stdout);
+
+		const source = readSource('media', 'view', 'main.js');
+		assert.match(source, /let radioVoicePreview = \{ state: 'idle', engineLabel: '', fallbackUsed: false \};/);
+		assert.match(source, /previewBtn\.id = 'radio-voice-preview-btn';/);
+		assert.match(source, /previewBadge\.id = 'radio-voice-preview-badge';/);
+		assert.match(source, /previewBar\.className = 'radio-voice-preview-bar';/);
+
+		const messageBlock = sliceBetween(
+			source,
+			"if (message.type === 'radioVoicePreview') {",
+			"if (message.type === 'viewState') {",
+		);
+		assert.match(messageBlock, /state: message\.state \|\| 'idle'/);
+		assert.match(messageBlock, /engineLabel: message\.engineLabel \|\| ''/);
+		assert.match(messageBlock, /fallbackUsed: !!message\.fallbackUsed/);
+		assert.match(messageBlock, /syncVoicePreviewUi\(\);/);
+		assert.match(
+			messageBlock,
+			/prevState !== 'speaking' &&\s*radioVoicePreview\.state === 'speaking' &&\s*radioVoicePreview\.fallbackUsed/,
+		);
+		assert.match(
+			messageBlock,
+			/showToast\(`当前引擎不可用，已降级为 \$\{radioVoicePreview\.engineLabel \|\| '系统语音'\} 试听`\);/,
+		);
+
+		const syncBlock = sliceBetween(source, 'function syncVoicePreviewUi()', 'function renderSettings()');
+		assert.match(syncBlock, /const btn = document\.getElementById\('radio-voice-preview-btn'\);/);
+		assert.match(syncBlock, /const badge = document\.getElementById\('radio-voice-preview-badge'\);/);
+		assert.match(syncBlock, /btn\.classList\.toggle\('is-busy', state === 'preparing'\);/);
+		assert.match(syncBlock, /btn\.classList\.toggle\('is-playing', state === 'speaking'\);/);
+		assert.match(syncBlock, /btn\.setAttribute\('aria-pressed', state === 'speaking' \? 'true' : 'false'\);/);
+		assert.match(
+			syncBlock,
+			/badge\.className =\s*'settings-pill radio-voice-preview-badge' \+\s*\(state === 'preparing' \? '' : warn \? ' is-warn' : ' is-ok'\);/,
+		);
+
+		const clickBlock = sliceBetween(
+			source,
+			"previewBtn.addEventListener('click', () => {",
+			'ttsGroup.card.appendChild(previewBar);',
+		);
+		assert.match(
+			clickBlock,
+			/if \(radioVoicePreview\.state === 'preparing' \|\| radioVoicePreview\.state === 'speaking'\) \{/,
+		);
+		assert.match(clickBlock, /send\(\{ type: 'stopRadioVoicePreview' \}\);/);
+		assert.match(
+			clickBlock,
+			/radioVoicePreview = \{ state: 'preparing', engineLabel: '', fallbackUsed: false \};/,
+		);
+		assert.match(
+			clickBlock,
+			/if \(radioDirty\) \{\s*const patch = collectDirtyTextPatch\(\);\s*radioDirty = false;\s*updateDirtyBar\(\);\s*applyLocalRadioPatch\(patch\);\s*send\(\{ type: 'previewRadioVoice', patch \}\);\s*\} else \{\s*send\(\{ type: 'previewRadioVoice' \}\);\s*\}/,
+		);
+	});
+
+	it('media/view/style.css has balanced braces and defines instant voice preview selectors', () => {
+		const css = readSource('media', 'view', 'style.css');
+		let cleaned = '';
+		let quote = null;
+		for (let i = 0; i < css.length; i += 1) {
+			const ch = css[i];
+			if (quote) {
+				if (ch === '\\') {
+					i += 1;
+				} else if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '/' && css[i + 1] === '*') {
+				const end = css.indexOf('*/', i + 2);
+				i = end === -1 ? css.length : end + 1;
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				continue;
+			}
+			cleaned += ch;
+		}
+
+		let depth = 0;
+		for (const ch of cleaned) {
+			if (ch === '{') {
+				depth += 1;
+			} else if (ch === '}') {
+				depth -= 1;
+				assert.ok(depth >= 0, 'style.css has an unmatched closing brace');
+			}
+		}
+		assert.equal(depth, 0, 'style.css braces must be balanced');
+
+		for (const selector of [
+			'.radio-voice-preview-bar',
+			'.radio-voice-preview-actions',
+			'.radio-voice-preview-btn',
+			'.radio-voice-preview-btn.is-playing',
+			'.radio-voice-preview-badge[hidden]',
+		]) {
+			const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			assert.match(css, new RegExp(`${escaped}\\s*\\{`), `missing CSS rule for ${selector}`);
+		}
+		for (const selector of ['.radio-voice-preview-btn', '.radio-voice-preview-badge.is-warn']) {
+			const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			assert.match(
+				css,
+				new RegExp(`body\\.vscode-light\\s+${escaped}\\s*[,{]`),
+				`missing light-theme CSS rule for ${selector}`,
+			);
+		}
 	});
 });
 

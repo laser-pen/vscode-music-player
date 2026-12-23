@@ -20,7 +20,18 @@ import type {
 	RadioSegmentKind,
 	RadioStatus,
 	RadioTimeSlot,
+	RadioTtsProvider,
 } from './types';
+
+export const VOICE_PREVIEW_TEXT =
+	'你好，欢迎收听音乐电台，这是一段当前音色的试听测试，祝你今天有个好心情。';
+
+export interface VoicePreviewEvent {
+	state: 'preparing' | 'speaking' | 'idle';
+	engineLabel?: string;
+	requestedProvider?: RadioTtsProvider;
+	fallbackUsed?: boolean;
+}
 
 export interface RadioVoiceEngineLike {
 	synthesize(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip>;
@@ -76,6 +87,27 @@ function clamp(value: number, min: number, max: number): number {
 
 function isSensibleVolume(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value) && value >= 0.15 && value <= 1;
+}
+
+export function detectFallbackUsed(provider: RadioTtsProvider, engineLabel: string | undefined): boolean {
+	if (provider === 'system') {
+		return false;
+	}
+	if (!engineLabel) {
+		return true;
+	}
+	switch (provider) {
+		case 'edge':
+			return !/^Edge\b/i.test(engineLabel);
+		case 'azure':
+			return !/^Azure\b/i.test(engineLabel);
+		case 'google':
+			return !/^Google\b/i.test(engineLabel);
+		case 'openai':
+			return !/^OpenAI/i.test(engineLabel);
+		default:
+			return true;
+	}
 }
 
 function isAbortError(error: unknown): boolean {
@@ -906,6 +938,107 @@ export class RadioController {
 		} else if (durationMs < 8000 || remainingMs <= 0) {
 			this.clearNearEndTimer();
 		}
+	}
+
+	async previewVoice(opts?: {
+		text?: string;
+		onProgress?: (event: VoicePreviewEvent) => void;
+	}): Promise<VoicePreviewEvent> {
+		const previousCancel = this.cancelAbortController;
+		this.cancelAbortController = undefined;
+		if (previousCancel && !previousCancel.signal.aborted) {
+			try {
+				previousCancel.abort();
+			} catch {
+				// ignore
+			}
+		}
+		const previousSpeech = this.speechAbortController;
+		this.speechAbortController = undefined;
+		if (previousSpeech && !previousSpeech.signal.aborted) {
+			try {
+				previousSpeech.abort();
+			} catch {
+				// ignore
+			}
+		}
+		try {
+			this.voiceEngine.stop();
+		} catch {
+			// ignore
+		}
+		this.transitioning = false;
+		this.fadingVolume = false;
+		if (this.phase !== 'idle') {
+			this.emitIdle();
+		}
+
+		const myGen = ++this.gen;
+		const cancelCtrl = new AbortController();
+		const speechCtrl = new AbortController();
+		this.cancelAbortController = cancelCtrl;
+		this.speechAbortController = speechCtrl;
+		const combined = combineSignals(cancelCtrl.signal, speechCtrl.signal);
+		const isCurrent = () => this.gen === myGen;
+
+		const config = this.deps.getConfig();
+		const requestedProvider: RadioTtsProvider = config.ttsProvider || 'edge';
+		const voiceVol = clamp(Number(config.voiceVolume ?? 0.95), 0.2, 1.0);
+		const text = (opts?.text || VOICE_PREVIEW_TEXT).trim() || VOICE_PREVIEW_TEXT;
+
+		opts?.onProgress?.({ state: 'preparing', requestedProvider });
+
+		let clip: SynthesizedClip | undefined;
+		let fallbackUsed = false;
+		try {
+			clip = await this.voiceEngine.synthesize(text, config, combined);
+			if (!isCurrent() || combined.aborted) {
+				return { state: 'idle', requestedProvider };
+			}
+			fallbackUsed = detectFallbackUsed(requestedProvider, clip.engineLabel);
+			opts?.onProgress?.({
+				state: 'speaking',
+				engineLabel: clip.engineLabel,
+				requestedProvider,
+				fallbackUsed,
+			});
+			try {
+				await this.voiceEngine.play(clip, voiceVol, combined);
+			} catch (error) {
+				if (isCurrent() && !combined.aborted && !isAbortError(error)) {
+					diagnostics.warn('radio', `voice preview playback failed: ${errorMessage(error)}`);
+				}
+			}
+		} catch (error) {
+			if (!isCurrent() || combined.aborted || isAbortError(error)) {
+				return { state: 'idle', requestedProvider };
+			}
+			throw error;
+		} finally {
+			if (clip) {
+				await this.cleanupClip(clip);
+			}
+			if (isCurrent()) {
+				if (this.speechAbortController === speechCtrl) {
+					this.speechAbortController = undefined;
+				}
+				if (this.cancelAbortController === cancelCtrl) {
+					this.cancelAbortController = undefined;
+				}
+				opts?.onProgress?.({
+					state: 'idle',
+					engineLabel: clip?.engineLabel,
+					requestedProvider,
+					fallbackUsed,
+				});
+			}
+		}
+		return {
+			state: 'idle',
+			engineLabel: clip?.engineLabel,
+			requestedProvider,
+			fallbackUsed,
+		};
 	}
 
 	async testBroadcast(): Promise<void> {
