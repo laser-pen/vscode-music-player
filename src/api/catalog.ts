@@ -12,12 +12,19 @@ import type {
 	Track,
 } from '../core/model';
 import { ApiHttpError, apiRequest, TokenManager } from './tokens';
+import {
+	MetadataLocalizer,
+	localizeSystemLabel,
+	normalizeMetadataLanguage,
+	type MetadataLanguageMode,
+} from './metadata-localize';
 
 export interface CatalogClientOptions {
 	tokens: TokenManager;
 	tryUserToken?: () => Promise<string | undefined>;
 	refreshUserToken?: () => Promise<string | undefined>;
 	language?: () => string;
+	localizer?: MetadataLocalizer;
 }
 
 interface Artwork {
@@ -89,7 +96,8 @@ function withLanguage(path: string, language: string | undefined): string {
 	if (!language || language === 'storefront' || /[?&]l=/.test(path)) {
 		return path;
 	}
-	return `${path}${path.includes('?') ? '&' : '?'}l=${encodeURIComponent(language)}`;
+	const effective = language === 'zh-en' ? 'en-US' : language;
+	return `${path}${path.includes('?') ? '&' : '?'}l=${encodeURIComponent(effective)}`;
 }
 
 function pathOf(next: string): string {
@@ -218,12 +226,18 @@ export class AppleMusicCatalogClient {
 	private readonly tryUserToken?: () => Promise<string | undefined>;
 	private readonly refreshUserToken?: () => Promise<string | undefined>;
 	private readonly language: () => string;
+	private readonly localizer: MetadataLocalizer;
 
 	constructor(opts: CatalogClientOptions) {
 		this.tokens = opts.tokens;
 		this.tryUserToken = opts.tryUserToken;
 		this.refreshUserToken = opts.refreshUserToken;
 		this.language = opts.language ?? (() => 'en-US');
+		this.localizer =
+			opts.localizer ??
+			new MetadataLocalizer({
+				tryDeveloperToken: () => this.tokens.developerToken().catch(() => undefined),
+			});
 	}
 
 	private readonly tokens: TokenManager;
@@ -332,24 +346,92 @@ export class AppleMusicCatalogClient {
 				body = await fetchSearch(basePath);
 				results = body?.results;
 			}
-			return {
-				query: q,
-				songs: (results?.songs?.data ?? []).map(mapCatalogSong).filter((t): t is Track => !!t),
-				albums: (results?.albums?.data ?? []).map(mapCatalogAlbum).filter((a): a is CatalogAlbum => !!a),
-				artists: (results?.artists?.data ?? [])
-					.map(mapCatalogArtist)
-					.filter((a): a is CatalogArtist => !!a),
-				playlists: (results?.playlists?.data ?? [])
-					.map(mapCatalogPlaylist)
-					.filter((p): p is CatalogPlaylist => !!p),
-			};
+			return await this.localizeSearchResult(
+				{
+					query: q,
+					songs: (results?.songs?.data ?? []).map(mapCatalogSong).filter((t): t is Track => !!t),
+					albums: (results?.albums?.data ?? []).map(mapCatalogAlbum).filter((a): a is CatalogAlbum => !!a),
+					artists: (results?.artists?.data ?? [])
+						.map(mapCatalogArtist)
+						.filter((a): a is CatalogArtist => !!a),
+					playlists: (results?.playlists?.data ?? [])
+						.map(mapCatalogPlaylist)
+						.filter((p): p is CatalogPlaylist => !!p),
+				},
+				normalizeMetadataLanguage(lang),
+			);
 		} catch (err) {
 			diagnostics.warn(
 				'catalog',
 				`Apple Music catalog search failed, falling back to iTunes Search: ${err instanceof Error ? err.message : String(err)}`,
 			);
-			return await this.searchItunesFallback(q, limit, empty);
+			const fallback = await this.searchItunesFallback(q, limit, empty);
+			const mode = normalizeMetadataLanguage(lang);
+			if (mode !== 'storefront' && fallback.songs.length) {
+				fallback.songs = (await this.localizer.localizeTracks(fallback.songs, mode)).tracks;
+			}
+			return fallback;
 		}
+	}
+
+	private async localizeSearchResult(
+		result: CatalogSearchResult,
+		mode: MetadataLanguageMode,
+	): Promise<CatalogSearchResult> {
+		if (mode === 'storefront') {
+			return result;
+		}
+		const [{ tracks }, localizedAlbums, localizedArtists, localizedPlaylists] = await Promise.all([
+			this.localizer.localizeTracks(result.songs, mode),
+			this.localizer.localizeCatalogItems(
+				result.albums.map((album) => ({
+					kind: 'album' as const,
+					id: album.id,
+					title: album.title,
+					subtitle: album.artist,
+				})),
+				mode,
+			),
+			this.localizer.localizeCatalogItems(
+				result.artists.map((artist) => ({
+					kind: 'artist' as const,
+					id: artist.id,
+					title: artist.name,
+					subtitle: artist.name,
+				})),
+				mode,
+			),
+			this.localizer.localizeCatalogItems(
+				result.playlists.map((playlist) => ({
+					kind: 'playlist' as const,
+					id: playlist.id,
+					title: playlist.name,
+					subtitle: playlist.curatorName ?? '',
+				})),
+				mode,
+			),
+		]);
+		return {
+			query: result.query,
+			songs: tracks,
+			albums: result.albums.map((album, index) => ({
+				...album,
+				title: localizedAlbums[index]?.title ?? album.title,
+				artist: localizedAlbums[index]?.subtitle || album.artist,
+			})),
+			artists: result.artists.map((artist, index) => ({
+				...artist,
+				name: localizedArtists[index]?.title ?? artist.name,
+			})),
+			playlists: result.playlists.map((playlist, index) => ({
+				...playlist,
+				name: localizedPlaylists[index]?.title ?? playlist.name,
+				curatorName:
+					playlist.curatorName !== undefined
+						? localizedPlaylists[index]?.subtitle || playlist.curatorName
+						: playlist.curatorName,
+			})),
+		};
 	}
 
 	private async searchItunesFallback(
@@ -435,7 +517,12 @@ export class AppleMusicCatalogClient {
 			}
 			return out;
 		});
-		return tracks ?? [];
+		const rawTracks = tracks ?? [];
+		const mode = normalizeMetadataLanguage(this.language());
+		if (mode === 'storefront' || rawTracks.length === 0) {
+			return rawTracks;
+		}
+		return (await this.localizer.localizeTracks(rawTracks, mode)).tracks;
 	}
 
 	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
@@ -457,7 +544,7 @@ export class AppleMusicCatalogClient {
 		);
 		const artist = body?.data?.[0];
 		const attrs = artist?.attributes;
-		return {
+		const detail: CatalogArtistDetail = {
 			id: String(artist?.id ?? catalogId),
 			name: attrs?.name ?? '',
 			artworkUrl: normalizeArtwork(attrs?.artwork?.url),
@@ -468,6 +555,43 @@ export class AppleMusicCatalogClient {
 			albums: (artist?.views?.['full-albums']?.data ?? [])
 				.map(mapCatalogAlbum)
 				.filter((a): a is CatalogAlbum => !!a),
+		};
+		const mode = normalizeMetadataLanguage(lang);
+		if (mode === 'storefront') {
+			return detail;
+		}
+		const [localizedTracks, localizedAlbums, localizedArtist] = await Promise.all([
+			this.localizer.localizeTracks(detail.topSongs, mode),
+			this.localizer.localizeCatalogItems(
+				detail.albums.map((album) => ({
+					kind: 'album' as const,
+					id: album.id,
+					title: album.title,
+					subtitle: album.artist,
+				})),
+				mode,
+			),
+			this.localizer.localizeCatalogItems(
+				[
+					{
+						kind: 'artist' as const,
+						id: detail.id,
+						title: detail.name,
+						subtitle: detail.name,
+					},
+				],
+				mode,
+			),
+		]);
+		return {
+			...detail,
+			name: localizedArtist[0]?.title ?? detail.name,
+			topSongs: localizedTracks.tracks,
+			albums: detail.albums.map((album, index) => ({
+				...album,
+				title: localizedAlbums[index]?.title ?? album.title,
+				artist: localizedAlbums[index]?.subtitle || album.artist,
+			})),
 		};
 	}
 
@@ -507,8 +631,24 @@ export class AppleMusicCatalogClient {
 		}
 		ordered.push(...chartSections);
 
+		let sections = dedupeSections(ordered);
+		const mode = normalizeMetadataLanguage(lang);
+		if (mode !== 'storefront' && sections.length) {
+			sections = await Promise.all(
+				sections.map(async (section) => ({
+					...section,
+					title: localizeSystemLabel(section.title, mode),
+					subtitle:
+						section.subtitle !== undefined
+							? localizeSystemLabel(section.subtitle, mode)
+							: section.subtitle,
+					items: await this.localizer.localizeCatalogItems(section.items, mode),
+				})),
+			);
+		}
+
 		return {
-			sections: dedupeSections(ordered),
+			sections,
 			fetchedAt: Date.now(),
 			personalized,
 		};

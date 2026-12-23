@@ -7174,18 +7174,22 @@ function renderSettings() {
 			}),
 		);
 
-		const isEnMeta = !settings || settings.metadataLanguage !== 'storefront';
+		const metaLang =
+			settings && ['zh-en', 'en-US', 'storefront'].includes(settings.metadataLanguage)
+				? settings.metadataLanguage
+				: 'zh-en';
 		playGroup.card.appendChild(
 			makeItem({
 				label: '元数据语言',
-				hint: '歌名、艺人、专辑的显示语言（歌词始终保持原语言）',
+				hint: '智能把日区片假名替换为 Apple 官方中文或英文（歌词始终保持原语言）',
 				control: makeSelect(
 					'settings-metadata-language',
 					[
+						{ value: 'zh-en', label: '中文 / 英文（智能去日语 · 推荐）' },
 						{ value: 'en-US', label: '英文 (en-US)' },
-						{ value: 'storefront', label: '跟随地区' },
+						{ value: 'storefront', label: '跟随账号地区' },
 					],
-					isEnMeta ? 'en-US' : 'storefront',
+					metaLang,
 					(value) => send({ type: 'setMetadataLanguage', value }),
 				),
 			}),

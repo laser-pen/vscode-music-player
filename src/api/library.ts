@@ -1,5 +1,9 @@
 import { ApiHttpError, apiGet, apiRequest, ORIGIN, TokenManager } from '../api/tokens';
 import { AppleMusicCatalogClient } from './catalog';
+import {
+	MetadataLocalizer,
+	normalizeMetadataLanguage,
+} from './metadata-localize';
 import type { LibraryProvider } from '../api/provider';
 import type { JsonCache } from '../cache';
 import {
@@ -61,10 +65,11 @@ function withLanguage(path: string, language: string | undefined): string {
 	if (!language || language === 'storefront') {
 		return path;
 	}
+	const effective = language === 'zh-en' ? 'en-US' : language;
 	if (/[?&]l=/.test(path)) {
 		return path;
 	}
-	return `${path}${path.includes('?') ? '&' : '?'}l=${encodeURIComponent(language)}`;
+	return `${path}${path.includes('?') ? '&' : '?'}l=${encodeURIComponent(effective)}`;
 }
 
 /** Follow `next` until the collection is exhausted. */
@@ -87,18 +92,26 @@ async function paginate<T>(
 
 export class LibrarySource implements LibraryProvider {
 	private readonly catalog: AppleMusicCatalogClient;
+	private readonly localizer: MetadataLocalizer;
 
 	constructor(
 		private readonly tokens: TokenManager,
 		private readonly userToken: (forceRefresh?: boolean) => Promise<string>,
 		private readonly trackCache: JsonCache<Track[]>,
 		private readonly language: () => string = () => 'en-US',
+		localizer?: MetadataLocalizer,
 	) {
+		this.localizer =
+			localizer ??
+			new MetadataLocalizer({
+				tryDeveloperToken: () => this.tokens.developerToken().catch(() => undefined),
+			});
 		this.catalog = new AppleMusicCatalogClient({
 			tokens: this.tokens,
 			tryUserToken: () => this.userToken(false),
 			refreshUserToken: () => this.userToken(true),
 			language: this.language,
+			localizer: this.localizer,
 		});
 	}
 
@@ -121,6 +134,7 @@ export class LibrarySource implements LibraryProvider {
 
 	async load(): Promise<Library> {
 		const lang = this.language();
+		const mode = normalizeMetadataLanguage(lang);
 		const [songPages, albumPages, playlistPages] = await this.withAuth((dev, user) =>
 			Promise.all([
 				paginate<SongAttrs>('/v1/me/library/songs', dev, user, lang),
@@ -129,7 +143,7 @@ export class LibrarySource implements LibraryProvider {
 			]),
 		);
 
-		const songs: Track[] = songPages.map((r) => ({
+		const rawSongs: Track[] = songPages.map((r) => ({
 			id: r.id,
 			catalogId: r.attributes.playParams?.catalogId ? String(r.attributes.playParams.catalogId) : undefined,
 			title: r.attributes.name,
@@ -140,23 +154,54 @@ export class LibrarySource implements LibraryProvider {
 			trackNumber: r.attributes.trackNumber,
 		}));
 
-		const albums = enrichAndCleanAlbums(
-			mergeDuplicateAlbums(
-				albumPages.map((r) => ({
-					id: r.id,
-					title: r.attributes.name,
-					artist: r.attributes.artistName,
-					artworkUrl: artworkTemplate(r.attributes.artwork?.url),
-					year: r.attributes.releaseDate?.slice(0, 4),
-					trackCount: r.attributes.trackCount ?? 0,
-				})),
-			),
-			songs,
-		);
+		const { tracks: songs, artistMap, albumMap } = await this.localizer.localizeTracks(rawSongs, mode);
+
+		const norm = (value: string | undefined) => (value ?? '').trim().toLowerCase();
+		const originalArtistOf = (song: Track) => song.nativeArtist ?? song.artist;
+		const originalAlbumOf = (song: Track) => song.nativeAlbum ?? song.album;
+		const songByAlbumKey = new Map<string, Track>();
+		const songByAlbumTitle = new Map<string, Track>();
+		const artistByOriginal = new Map<string, string>();
+		for (const song of songs) {
+			const origArtist = originalArtistOf(song);
+			const origAlbum = originalAlbumOf(song);
+			const exactKey = `${norm(origArtist)}::${norm(origAlbum)}`;
+			if (!songByAlbumKey.has(exactKey)) {
+				songByAlbumKey.set(exactKey, song);
+			}
+			const titleKey = norm(origAlbum);
+			if (titleKey && !songByAlbumTitle.has(titleKey)) {
+				songByAlbumTitle.set(titleKey, song);
+			}
+			const artistKey = norm(origArtist);
+			if (artistKey && !artistByOriginal.has(artistKey)) {
+				artistByOriginal.set(artistKey, song.artist);
+			}
+		}
+
+		const rawAlbums: Album[] = albumPages.map((r) => {
+			const origTitle = r.attributes.name;
+			const origArtist = r.attributes.artistName;
+			const exactSong = songByAlbumKey.get(`${norm(origArtist)}::${norm(origTitle)}`);
+			const titleSong = exactSong ?? songByAlbumTitle.get(norm(origTitle));
+			const title = titleSong ? titleSong.album : albumMap.get(`${origArtist}::${origTitle}`) ?? origTitle;
+			const artist =
+				artistMap.get(origArtist) ?? artistByOriginal.get(norm(origArtist)) ?? origArtist;
+			return {
+				id: r.id,
+				title,
+				artist,
+				artworkUrl: artworkTemplate(r.attributes.artwork?.url),
+				year: r.attributes.releaseDate?.slice(0, 4),
+				trackCount: r.attributes.trackCount ?? 0,
+			};
+		});
+
+		const albums = enrichAndCleanAlbums(mergeDuplicateAlbums(rawAlbums), songs);
 
 		const playlists: Playlist[] = playlistPages.map((r) => ({
 			id: r.id,
-			name: r.attributes.name,
+			name: this.localizer.localizePlaylistName(r.attributes.name, mode),
 			artworkUrl: artworkTemplate(r.attributes.artwork?.url),
 		}));
 
@@ -189,7 +234,7 @@ export class LibrarySource implements LibraryProvider {
 		const path =
 			kind === 'album' ? `/v1/me/library/albums/${id}/tracks` : `/v1/me/library/playlists/${id}/tracks`;
 		const rows = await this.withAuth((dev, user) => paginate<SongAttrs>(path, dev, user, lang));
-		const tracks = rows.map((r) => ({
+		const rawTracks: Track[] = rows.map((r) => ({
 			id: r.id,
 			catalogId: r.attributes.playParams?.catalogId ? String(r.attributes.playParams.catalogId) : undefined,
 			title: r.attributes.name,
@@ -199,6 +244,10 @@ export class LibrarySource implements LibraryProvider {
 			artworkUrl: artworkTemplate(r.attributes.artwork?.url),
 			trackNumber: r.attributes.trackNumber,
 		}));
+		const { tracks } = await this.localizer.localizeTracks(
+			rawTracks,
+			normalizeMetadataLanguage(lang),
+		);
 		this.trackCache.set(key, tracks);
 		return tracks;
 	}
@@ -264,6 +313,23 @@ export class LibrarySource implements LibraryProvider {
 			}
 		}
 		const attrs = best.attributes;
+		const mode = normalizeMetadataLanguage(this.language());
+		if (mode !== 'storefront') {
+			const track: Track = {
+				id: `cat:${best.id}`,
+				catalogId: best.id ? String(best.id) : undefined,
+				title: attrs.name ?? '',
+				artist: attrs.artistName ?? '',
+				album: attrs.albumName ?? '',
+				durationMs: attrs.durationInMillis ?? 0,
+			};
+			const localized = (await this.localizer.localizeTracks([track], mode)).tracks[0];
+			return {
+				artworkUrl: artworkTemplate(attrs.artwork?.url),
+				album: localized.album || undefined,
+				artist: localized.artist || undefined,
+			};
+		}
 		return {
 			artworkUrl: artworkTemplate(attrs.artwork?.url),
 			album: attrs.albumName || undefined,

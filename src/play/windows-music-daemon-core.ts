@@ -76,6 +76,28 @@ function normalizeText(value: string | undefined): string {
 	return (value ?? '').trim().toLowerCase().normalize('NFKC');
 }
 
+function bridgeTitleOf(track: Track): string {
+	return track.nativeTitle || track.title;
+}
+
+function bridgeArtistOf(track: Track): string {
+	return track.nativeArtist || track.artist || '';
+}
+
+function bridgeAlbumOf(track: Track): string {
+	return track.nativeAlbum || track.album;
+}
+
+function trackTitleKeys(track: Track): string[] {
+	return Array.from(
+		new Set(
+			[track.title, track.nativeTitle]
+				.map((value) => normalizeText(value))
+				.filter((value) => !!value),
+		),
+	);
+}
+
 function splitClientArtist(rawArtist: string): { artist: string; album?: string } {
 	const match = rawArtist.match(/^(.*?)\s+—\s+(.*)$/) ?? rawArtist.match(/^(.*?)\s+-\s+(.*)$/);
 	if (match) {
@@ -150,6 +172,7 @@ export class WindowsMusicDaemonCore {
 	lastStateCode: number | undefined;
 	activeTrackId: string | undefined;
 	activeTrackTitle: string | undefined;
+	activeTrackNativeTitle: string | undefined;
 	activeSmtcTitle: string | undefined;
 	previousTrackId: string | undefined;
 	wasPlayingManagedTrack = false;
@@ -1012,12 +1035,14 @@ export class WindowsMusicDaemonCore {
 	setActiveTrack(track: Track, smtcTitle?: string): void {
 		this.activeTrackId = track.id;
 		this.activeTrackTitle = track.title;
+		this.activeTrackNativeTitle = track.nativeTitle;
 		this.activeSmtcTitle = smtcTitle;
 	}
 
 	clearActiveTrack(): void {
 		this.activeTrackId = undefined;
 		this.activeTrackTitle = undefined;
+		this.activeTrackNativeTitle = undefined;
 		this.activeSmtcTitle = undefined;
 	}
 
@@ -1032,6 +1057,9 @@ export class WindowsMusicDaemonCore {
 		if (this.activeTrackTitle && title === normalizeText(this.activeTrackTitle)) {
 			return true;
 		}
+		if (this.activeTrackNativeTitle && title === normalizeText(this.activeTrackNativeTitle)) {
+			return true;
+		}
 		return false;
 	}
 
@@ -1042,13 +1070,16 @@ export class WindowsMusicDaemonCore {
 		if (!clientArtist && !clientAlbum) {
 			return false;
 		}
-		const trackArtist = normalizeText(track.artist);
-		const trackPrimary = normalizeText(track.primaryArtist);
-		const trackAlbum = normalizeText(track.album);
-		if (clientArtist && (trackArtist === clientArtist || trackPrimary === clientArtist)) {
+		const trackArtists = [track.artist, track.primaryArtist, track.nativeArtist]
+			.map(normalizeText)
+			.filter((value) => !!value);
+		const trackAlbums = [track.album, track.nativeAlbum]
+			.map(normalizeText)
+			.filter((value) => !!value);
+		if (clientArtist && trackArtists.includes(clientArtist)) {
 			return true;
 		}
-		if (clientAlbum && trackAlbum === clientAlbum) {
+		if (clientAlbum && trackAlbums.includes(clientAlbum)) {
 			return true;
 		}
 		return false;
@@ -1061,36 +1092,67 @@ export class WindowsMusicDaemonCore {
 		if (a.albumCatalogId && b.albumCatalogId) {
 			return a.albumCatalogId === b.albumCatalogId;
 		}
-		if (!a.album || !b.album) {
-			return false;
+		const albumMatches = (
+			albumA: string | undefined,
+			albumB: string | undefined,
+			artistA: string | undefined,
+			artistB: string | undefined,
+		): boolean => {
+			if (!albumA || !albumB) {
+				return false;
+			}
+			if (normalizeText(albumA) !== normalizeText(albumB)) {
+				return false;
+			}
+			const aArtist = normalizeText(artistA);
+			const bArtist = normalizeText(artistB);
+			if (aArtist && bArtist) {
+				return aArtist === bArtist || aArtist.includes(bArtist) || bArtist.includes(aArtist);
+			}
+			return true;
+		};
+		if (albumMatches(a.album, b.album, a.primaryArtist || a.artist, b.primaryArtist || b.artist)) {
+			return true;
 		}
-		if (normalizeText(a.album) !== normalizeText(b.album)) {
-			return false;
+		if (
+			(a.nativeAlbum || b.nativeAlbum) &&
+			albumMatches(a.nativeAlbum, b.nativeAlbum, a.nativeArtist || a.artist, b.nativeArtist || b.artist)
+		) {
+			return true;
 		}
-		const aArtist = normalizeText(a.primaryArtist || a.artist);
-		const bArtist = normalizeText(b.primaryArtist || b.artist);
-		if (aArtist && bArtist) {
-			return aArtist === bArtist || aArtist.includes(bArtist) || bArtist.includes(aArtist);
-		}
-		return true;
+		return false;
 	}
 
 	private titleMatchesTarget(rawTitle: string | undefined, target: Track): boolean {
 		const actual = normalizeText(rawTitle);
-		const expected = normalizeText(target.title);
-		if (!actual || !expected) {
+		if (!actual) {
 			return false;
 		}
-		if (actual === expected) {
-			return true;
+		const candidates = new Set<string>();
+		const localized = normalizeText(target.title);
+		const native = normalizeText(target.nativeTitle);
+		if (localized) {
+			candidates.add(localized);
+		}
+		if (native) {
+			candidates.add(native);
 		}
 		// Require a delimiter-qualified suffix (e.g. "(Live)", "- Remix"), never a word continuation like "Cry" -> "Cry For Me".
 		const boundary = (rest: string) => /^\s*[(\[\-–—:]/.test(rest);
-		if (actual.length > expected.length && actual.startsWith(expected)) {
-			return boundary(actual.slice(expected.length));
-		}
-		if (expected.length > actual.length && expected.startsWith(actual)) {
-			return boundary(expected.slice(actual.length));
+		for (const expected of candidates) {
+			if (actual === expected) {
+				return true;
+			}
+			if (actual.length > expected.length && actual.startsWith(expected)) {
+				if (boundary(actual.slice(expected.length))) {
+					return true;
+				}
+			}
+			if (expected.length > actual.length && expected.startsWith(actual)) {
+				if (boundary(expected.slice(actual.length))) {
+					return true;
+				}
+			}
 		}
 		return false;
 	}
@@ -1128,7 +1190,7 @@ export class WindowsMusicDaemonCore {
 		if (!candidates.length) {
 			return undefined;
 		}
-		const exact = candidates.filter((c) => normalizeText(c.track.title) === target);
+		const exact = candidates.filter((c) => trackTitleKeys(c.track).includes(target));
 		if (exact.length) {
 			const preferred = exact.find((c) =>
 				this.trackMatchesMetadata(c.track, rawArtist, rawAlbum),
@@ -1272,9 +1334,9 @@ export class WindowsMusicDaemonCore {
 				'prepareTrack',
 				{
 					catalogId,
-					title: next.title,
-					artist: next.artist ?? '',
-					album: next.album,
+					title: bridgeTitleOf(next),
+					artist: bridgeArtistOf(next),
+					album: bridgeAlbumOf(next),
 					albumCatalogId: next.albumCatalogId ?? '',
 					trackNumber: next.trackNumber ?? 0,
 					storefront: this.storefront,
@@ -1344,9 +1406,9 @@ export class WindowsMusicDaemonCore {
 				'playTrack',
 				{
 					catalogId,
-					title: track.title,
-					artist: track.artist ?? '',
-					album: track.album,
+					title: bridgeTitleOf(track),
+					artist: bridgeArtistOf(track),
+					album: bridgeAlbumOf(track),
 					albumCatalogId: track.albumCatalogId ?? '',
 					trackNumber: track.trackNumber ?? 0,
 					storefront: this.storefront,
@@ -1449,9 +1511,9 @@ export class WindowsMusicDaemonCore {
 			const isNext = index === prevIndex + 1;
 			const isPrev = index === prevIndex - 1;
 			const prevTrack = items[prevIndex];
-			const targetTitle = normalizeText(target.title);
+			const targetTitles = trackTitleKeys(target);
 			const upcomingTitle = normalizeText(this.clientUpcoming[0]?.title);
-			const matchesUpcoming = !!upcomingTitle && targetTitle === upcomingTitle;
+			const matchesUpcoming = !!upcomingTitle && targetTitles.includes(upcomingTitle);
 			const trackDelta =
 				typeof prevTrack?.trackNumber === 'number' && typeof target.trackNumber === 'number'
 					? target.trackNumber - prevTrack.trackNumber

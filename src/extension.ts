@@ -3,6 +3,11 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { assignPrimaryArtists, deriveArtists, enrichAndCleanAlbums } from './api/library';
+import {
+	normalizeMetadataLanguage,
+	type MetadataLanguageMode,
+	type MetadataLocaleCacheEntry,
+} from './api/metadata-localize';
 import type { LibraryProvider } from './api/provider';
 import type { TokenManager } from './api/tokens';
 import {
@@ -138,6 +143,8 @@ let cache:
 			covers: CoverStore;
 			audioTraits: JsonCache<string[]>;
 			macArtwork: JsonCache<string | null>;
+			metaLocale: JsonCache<MetadataLocaleCacheEntry>;
+			artistLocale: JsonCache<string>;
 	  }
 	| undefined;
 let lyricsService: LyricsService | undefined;
@@ -238,8 +245,10 @@ function readBackendMode(): BackendMode {
 	return raw === 'browser' || raw === 'macos-app' || raw === 'windows-app' ? raw : 'auto';
 }
 
-function currentMetadataLanguage(): string {
-	return vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'en-US') || 'en-US';
+function currentMetadataLanguage(): MetadataLanguageMode {
+	return normalizeMetadataLanguage(
+		vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'zh-en'),
+	);
 }
 
 function readRadioConfig(): RadioConfig {
@@ -401,8 +410,7 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	const config = vscode.workspace.getConfiguration('music');
 	const mode = readBackendMode();
 	const storefront = config.get<string>('storefront', 'jp') || 'jp';
-	const metadataLanguage = () =>
-		vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'en-US') || 'en-US';
+	const metadataLanguage = () => currentMetadataLanguage();
 	const graceSeconds = Math.max(0, config.get<number>('backgroundGraceSeconds', 300));
 	const browserPath = (config.get<string>('browserPath', '') || '').trim() || undefined;
 
@@ -418,6 +426,8 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 		metadataLanguage,
 		trackCache: cache!.tracks,
 		macArtworkCache: cache!.macArtwork,
+		metaLocaleCache: cache!.metaLocale,
+		artistLocaleCache: cache!.artistLocale,
 		devTokenStore: {
 			get: <T>(key: string) => {
 				if (key === 'devToken') {
@@ -630,6 +640,8 @@ export function activate(context: vscode.ExtensionContext): void {
 		covers: new BinaryCoverCache(sharedCacheDir, 'covers', 80),
 		audioTraits: new JsonCache<string[]>(sharedCacheDir, 'audio-traits', 1000),
 		macArtwork: new JsonCache<string | null>(sharedCacheDir, 'mac-artwork-urls', 1500),
+		metaLocale: new JsonCache<MetadataLocaleCacheEntry>(sharedCacheDir, 'metadata-locale', 8000),
+		artistLocale: new JsonCache<string>(sharedCacheDir, 'artist-locale', 2000),
 	};
 	lyricsService = new LyricsService(cache.lyrics);
 	useCoverCache(cache.covers);
@@ -803,6 +815,8 @@ export function deactivate(): void {
 	cache?.tracks.flush();
 	cache?.covers.flush();
 	cache?.macArtwork.flush();
+	cache?.metaLocale.flush();
+	cache?.artistLocale.flush();
 	if (session.wasAuthorized !== undefined) {
 		writeJsonFileSync(sessionFile(), session);
 	}
@@ -1062,7 +1076,7 @@ function settingsSnapshot(): SettingsSnapshot {
 	const browserPath = (config.get<string>('browserPath', '') || '').trim() || undefined;
 	return {
 		storefront: config.get<string>('storefront', 'jp') || 'jp',
-		metadataLanguage: config.get<string>('metadataLanguage', 'en-US') || 'en-US',
+		metadataLanguage: currentMetadataLanguage(),
 		showStatusBar: config.get<boolean>('showStatusBar', true),
 		albumView,
 		nowPlayingStyle,
@@ -1433,16 +1447,24 @@ function normalizeNowPlayingMetadata(state: NowPlaying | undefined): NowPlaying 
 		const title = normalizeMatchText(state.title);
 		const artist = normalizeMatchText(state.artist);
 		const album = normalizeMatchText(state.album);
-		const song = library?.songs.find((s) => {
-			if (normalizeMatchText(s.title) !== title) {
-				return false;
-			}
-			const artistMatches =
-				!!artist &&
-				(normalizeMatchText(s.artist) === artist || normalizeMatchText(s.primaryArtist) === artist);
-			const albumMatches = !!album && normalizeMatchText(s.album) === album;
-			return artistMatches || albumMatches;
-		});
+		const song =
+			(state.catalogId ? library?.songs.find((s) => s.catalogId === state.catalogId) : undefined) ??
+			library?.songs.find((s) => {
+				const titleMatches =
+					normalizeMatchText(s.title) === title || normalizeMatchText(s.nativeTitle) === title;
+				if (!titleMatches) {
+					return false;
+				}
+				const artistMatches =
+					!!artist &&
+					(normalizeMatchText(s.artist) === artist ||
+						normalizeMatchText(s.primaryArtist) === artist ||
+						normalizeMatchText(s.nativeArtist) === artist);
+				const albumMatches =
+					!!album &&
+					(normalizeMatchText(s.album) === album || normalizeMatchText(s.nativeAlbum) === album);
+				return artistMatches || albumMatches;
+			});
 		if (!song) {
 			return qualityChanged ? { ...state, audioQuality } : state;
 		}
@@ -1460,25 +1482,23 @@ function normalizeNowPlayingMetadata(state: NowPlaying | undefined): NowPlaying 
 	// match the user's chosen metadataLanguage consistently.
 	let match =
 		library?.songs.find((s) => s.id === state.trackId) ??
+		(state.catalogId ? library?.songs.find((s) => s.catalogId === state.catalogId) : undefined) ??
 		queue.items.find((s) => s.id === state.trackId);
 	if (!match && state.title) {
 		const norm = (value: string | undefined) => (value ?? '').trim().toLowerCase().normalize('NFKC');
 		const title = norm(state.title);
 		const artist = norm(state.artist);
 		const album = norm(state.album);
+		const titleMatches = (s: Track) => norm(s.title) === title || norm(s.nativeTitle) === title;
+		const artistMatches = (s: Track) =>
+			!artist || norm(s.artist) === artist || norm(s.primaryArtist) === artist || norm(s.nativeArtist) === artist;
+		const albumMatches = (s: Track) => norm(s.album) === album || norm(s.nativeAlbum) === album;
 		match =
-			library?.songs.find(
-				(s) =>
-					norm(s.title) === title &&
-					(!artist || norm(s.artist) === artist || norm(s.primaryArtist) === artist),
-			) ??
-			(album
-				? library?.songs.find((s) => norm(s.title) === title && norm(s.album) === album)
-				: undefined) ??
+			library?.songs.find((s) => titleMatches(s) && artistMatches(s)) ??
+			(album ? library?.songs.find((s) => titleMatches(s) && albumMatches(s)) : undefined) ??
 			queue.items.find(
 				(q) =>
-					norm(q.title) === title &&
-					(!artist || norm(q.artist) === artist || (album && norm(q.album) === album)),
+					titleMatches(q) && (!artist || norm(q.artist) === artist || (album && albumMatches(q))),
 			);
 	}
 	if (!match) {
@@ -2316,7 +2336,7 @@ type InboundMessage =
 	| { type: 'setBackend'; value: BackendMode }
 	| { type: 'setAlbumView'; value: 'grid' | 'coverflow' | 'shelf' | 'tape' }
 	| { type: 'setNowPlayingStyle'; value: 'cover' | 'cd' | 'tape' }
-	| { type: 'setMetadataLanguage'; value: 'en-US' | 'storefront' }
+	| { type: 'setMetadataLanguage'; value: 'zh-en' | 'en-US' | 'storefront' }
 	| { type: 'clearCache' }
 	| { type: 'openSettings' }
 	| { type: 'showDiagnostics' }
@@ -2563,12 +2583,17 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			return;
 		}
 		case 'setMetadataLanguage': {
+			const nextLanguage: MetadataLanguageMode =
+				message.value === 'en-US' || message.value === 'storefront' || message.value === 'zh-en'
+					? message.value
+					: 'zh-en';
 			await vscode.workspace
 				.getConfiguration('music')
-				.update('metadataLanguage', message.value, vscode.ConfigurationTarget.Global);
+				.update('metadataLanguage', nextLanguage, vscode.ConfigurationTarget.Global);
+			forYouCache = undefined;
+			cache?.tracks.clear();
 			void pushAuth();
-			await refreshLibrary();
-			await refreshState();
+			void refreshLibrary();
 			return;
 		}
 		case 'clearCache': {
@@ -2576,6 +2601,8 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			cache?.tracks.clear();
 			cache?.covers.clear();
 			cache?.macArtwork.clear();
+			cache?.metaLocale.clear();
+			cache?.artistLocale.clear();
 			forYouCache = undefined;
 			void pushAuth();
 			return;

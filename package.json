@@ -124,12 +124,13 @@
         },
         "music.metadataLanguage": {
           "type": "string",
-          "enum": ["en-US", "storefront"],
+          "enum": ["zh-en", "en-US", "storefront"],
           "enumDescriptions": [
-            "English / Romanized metadata (avoids Japanese katakana on JP accounts; lyrics stay in original language)",
+            "Smart Chinese / English (keeps Chinese songs in Chinese, Western songs in English, replaces Japanese kana via Apple HK/US catalogs)",
+            "English / Romanized metadata (prefers Apple US English catalog; avoids Japanese kana)",
             "Follow storefront default language"
           ],
-          "default": "en-US",
+          "default": "zh-en",
           "description": "Language used for song, album, and artist metadata."
         },
         "music.radio.enabled": {

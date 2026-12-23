@@ -14,6 +14,12 @@ export interface Track {
 	durationMs: number;
 	artworkUrl?: string;
 	trackNumber?: number;
+	/** Original storefront title before cross-storefront localization (used for native client matching). */
+	nativeTitle?: string;
+	/** Original storefront artist before cross-storefront localization. */
+	nativeArtist?: string;
+	/** Original storefront album before cross-storefront localization. */
+	nativeAlbum?: string;
 }
 
 export interface Album {
@@ -54,7 +60,7 @@ export interface Artist {
  * fields (that is how artist artwork never appeared for anyone with an old
  * cache).
  */
-export const LIBRARY_SCHEMA = 3;
+export const LIBRARY_SCHEMA = 4;
 
 export interface Library {
 	songs: Track[];

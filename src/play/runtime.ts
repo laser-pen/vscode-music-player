@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { LibrarySource } from '../api/library';
 import { MacMusicLibraryProvider } from '../api/macos-music-library';
+import { MetadataLocalizer, type MetadataLocaleCacheEntry } from '../api/metadata-localize';
 import type { LibraryProvider } from '../api/provider';
 import { TokenManager, type SecretBox } from '../api/tokens';
 import type { JsonCache } from '../cache';
@@ -36,6 +37,8 @@ export interface RuntimeConfig {
 	metadataLanguage: () => string;
 	trackCache: JsonCache<Track[]>;
 	macArtworkCache: JsonCache<string | null>;
+	metaLocaleCache?: JsonCache<MetadataLocaleCacheEntry>;
+	artistLocaleCache?: JsonCache<string>;
 	devTokenStore: {
 		get<T>(key: string): T | undefined;
 		set(key: string, value: unknown): void;
@@ -158,6 +161,11 @@ export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 		graceSeconds: cfg.graceSeconds,
 	});
 	const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
+	const localizer = new MetadataLocalizer({
+		tryDeveloperToken: () => tokens.developerToken().catch(() => undefined),
+		cache: cfg.metaLocaleCache,
+		artistCache: cfg.artistLocaleCache,
+	});
 	if (resolved === 'windows-app') {
 		const authBackend = new MusicKitBackend(bridge, cfg.storefront, cfg.origin, async (force = false) => {
 			await tokens.getUserToken(bridge, force);
@@ -175,7 +183,13 @@ export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 				return tokens.getUserToken(bridge, true);
 			}
 		};
-		const libraryProvider = new LibrarySource(tokens, userToken, cfg.trackCache, cfg.metadataLanguage);
+		const libraryProvider = new LibrarySource(
+			tokens,
+			userToken,
+			cfg.trackCache,
+			cfg.metadataLanguage,
+			localizer,
+		);
 		const bridgeScriptPath = path.join(cfg.extensionPath, 'bridge', 'windows-music-bridge.ps1');
 		const daemonClient = new WindowsMusicDaemonClient({
 			daemonScriptPath: path.join(cfg.extensionPath, 'out', 'play', 'windows-music-daemon.js'),
@@ -210,6 +224,7 @@ export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 		(forceRefresh) => tokens.getUserToken(bridge, !!forceRefresh),
 		cfg.trackCache,
 		cfg.metadataLanguage,
+		localizer,
 	);
 	return {
 		id: 'browser',
