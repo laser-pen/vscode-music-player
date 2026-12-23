@@ -119,6 +119,23 @@ app.play(track, { once: true });
 return JSON.stringify({ ok: true, id: String(track.persistentID()) });
 `;
 
+const JXA_OPEN_CATALOG_SONG = `
+const url = argv[0] || "";
+const app = Application("Music");
+try {
+	app.openLocation(url);
+} catch (e) {
+	return JSON.stringify({ ok: false, error: String(e) });
+}
+try { delay(0.45); } catch (e) {}
+let ps = "";
+try { ps = String(app.playerState() || ""); } catch (e) {}
+if (ps !== "playing") {
+	try { app.play(); } catch (e) {}
+}
+return JSON.stringify({ ok: true, playerState: ps });
+`;
+
 const JXA_CHECK_AUTH = `
 const app = Application("Music");
 if (!app.running()) {
@@ -276,6 +293,9 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		engineLabel: 'macOS 原生 Music.app',
 		requiresSignIn: false,
 		supportsLossless: true,
+		supportsLibraryManage: true,
+		supportsCatalogSearch: true,
+		supportsForYou: true,
 	};
 
 	private watcher: ChildProcess | undefined;
@@ -303,6 +323,7 @@ export class MacMusicAppBackend implements PlaybackBackend {
 	constructor(
 		private readonly watcherScriptPath: string,
 		helperBinaryPath?: string,
+		private readonly storefront = 'us',
 	) {
 		if (helperBinaryPath) {
 			const bridge = new MacNativeBridge(helperBinaryPath);
@@ -601,10 +622,28 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		if (seq !== this.navSeq) {
 			return;
 		}
+		let openedInCatalog = false;
 		if (!res?.ok) {
-			throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
+			if (!track.catalogId) {
+				throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
+			}
+			const url = `music://music.apple.com/${this.storefront}/song/${track.catalogId}`;
+			const opened = await runJxaJson<{ ok?: boolean; error?: string }>(
+				JXA_OPEN_CATALOG_SONG,
+				[url],
+				12_000,
+			).catch(() => undefined);
+			if (seq !== this.navSeq) {
+				return;
+			}
+			if (!opened?.ok) {
+				throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
+			}
+			openedInCatalog = true;
 		}
-		if (res.id) {
+		if (openedInCatalog) {
+			this.activeTrackId = track.id;
+		} else if (res?.id) {
 			this.activeTrackId = res.id;
 		}
 		this.wasPlayingManagedTrack = true;

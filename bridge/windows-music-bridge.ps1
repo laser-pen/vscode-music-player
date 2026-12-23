@@ -791,6 +791,10 @@ $script:togglesCleared = $false
 $script:autoplayDisabled = $false
 $script:preparedCatalogId = ''
 $script:preparedPageSig = ''
+$script:preparedAlbumKey = ''
+$script:lastPlayedCatalogId = ''
+$script:lastPlayedAlbumCatalogId = ''
+$script:lastPlayedAlbumKey = ''
 
 function Write-Diag([string]$message) {
 	[Console]::Error.WriteLine("[win-music] $message")
@@ -950,6 +954,25 @@ function Test-TitleMatch([string]$a, [string]$b) {
 	return $false
 }
 
+function Make-AlbumIdentity([string]$albumCatalogId, [string]$artist, [string]$album) {
+	if ($albumCatalogId) { return "id:$albumCatalogId" }
+	$na = Normalize-Title $album
+	if (-not $na) { return '' }
+	$nart = Normalize-Title $artist
+	return "$nart|$na"
+}
+
+function Test-ArtistMatch([string]$stateArtistRaw, [string]$targetArtist) {
+	$nt = Normalize-Title $targetArtist
+	if (-not $nt) { return $false }
+	$split = Split-ArtistAlbum $stateArtistRaw
+	$nsFull = Normalize-Title $stateArtistRaw
+	$nsArtist = Normalize-Title $split.artist
+	if ($nsArtist -and ($nsArtist -eq $nt -or $nsArtist.Contains($nt) -or $nt.Contains($nsArtist))) { return $true }
+	if ($nsFull -and ($nsFull -eq $nt -or $nsFull.Contains($nt))) { return $true }
+	return $false
+}
+
 function Test-IsTransientTitle([string]$value) {
 	if (-not $value) { return $true }
 	$trimmed = $value.Trim()
@@ -961,7 +984,7 @@ function Parse-TrackRow([string]$rawName) {
 	$raw = if ($null -eq $rawName) { '' } else { [string]$rawName }
 	$work = $raw.Trim()
 	$trackNumber = 0
-	$lead = [regex]::Match($work, '^(?:音轨|曲目|track)\s*(\d+)\s+', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+	$lead = [regex]::Match($work, '^(?:音轨|音軌|曲目|トラック|track)\s*(\d+)\s+', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 	if (-not $lead.Success) {
 		$lead = [regex]::Match($work, '^(\d+)\s+')
 	}
@@ -974,10 +997,18 @@ function Parse-TrackRow([string]$rawName) {
 	if ($colonDur.Success -and $colonDur.Index -gt 0) {
 		$work = $work.Substring(0, $colonDur.Index).TrimEnd()
 	} else {
-		$locDur = [regex]::Match($work, '(?:\s*\d+\s*(?:小时|hour)s?[，,\s]*)?(?:\s*\d+\s*(?:分钟|minute)s?[，,\s]*)?(?:\s*\d+\s*(?:秒钟|秒|second)s?)?\s*$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+		$locDur = [regex]::Match($work, '(?:\s*\d+\s*(?:小时|小時|時間|hours?)[，,\s]*)?(?:\s*\d+\s*(?:分钟|分鐘|分|minutes?)[，,\s]*)?(?:\s*\d+\s*(?:秒钟|秒鐘|秒|seconds?))?\s*$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 		if ($locDur.Success -and $locDur.Index -gt 0 -and $locDur.Value -match '\d') {
 			$work = $work.Substring(0, $locDur.Index).TrimEnd()
 		}
+	}
+	$badgePattern = '\s+(?:儿童不宜|兒童不宜|露骨|Explicit|不適切な表現|クリーン|Clean|音乐视频|音樂錄影帶|Music Video|视频|影片|Video|已添加到资料库|已加入資料庫|In Library|已下载|已下載|Downloaded|不可用|Not Available)\s*$'
+	while ($true) {
+		$badge = [regex]::Match($work, $badgePattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+		if (-not $badge.Success) { break }
+		$candidate = $work.Substring(0, $badge.Index).TrimEnd()
+		if (-not $candidate) { break }
+		$work = $candidate
 	}
 	return [pscustomobject]@{
 		trackNumber = [int]$trackNumber
@@ -1003,8 +1034,13 @@ function Test-TitleBoundaryMatch([string]$a, [string]$b) {
 
 function Find-ByAutomationId($win, [string]$automationId) {
 	if (-not $win) { return $null }
-	$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $automationId)
-	return $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+	try {
+		$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $automationId)
+		return $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+	} catch {
+		$script:cachedWin = $null
+		return $null
+	}
 }
 
 function Get-AudioBadge {
@@ -1114,7 +1150,9 @@ function Get-TrackListItems($win) {
 				[void]$result.Add($e)
 			} catch { }
 		}
-	} catch { }
+	} catch {
+		$script:cachedWin = $null
+	}
 	$out = $result.ToArray()
 	return ,$out
 }
@@ -1137,13 +1175,15 @@ function Get-AlbumTracks($win) {
 				raw = [string]$raw
 			})
 			$i++
-		} catch { }
+		} catch {
+			$script:cachedWin = $null
+		}
 	}
 	$out = $tracks.ToArray()
 	return ,$out
 }
 
-function Find-AlbumIndex($albumTracks, [string]$targetTitle, [int]$trackNumber = 0) {
+function Find-AlbumIndex($albumTracks, [string]$targetTitle, [int]$trackNumber = 0, [switch]$TitleOnly) {
 	$tracks = @($albumTracks)
 	if ($tracks.Count -eq 0) { return -1 }
 	$exact = New-Object System.Collections.ArrayList
@@ -1172,7 +1212,7 @@ function Find-AlbumIndex($albumTracks, [string]$targetTitle, [int]$trackNumber =
 		}
 		return [int]$boundary[0].index
 	}
-	if ($trackNumber -gt 0) {
+	if (-not $TitleOnly -and $trackNumber -gt 0) {
 		foreach ($row in $tracks) {
 			if ($row -and [int]$row.trackNumber -eq $trackNumber) { return [int]$row.index }
 		}
@@ -1299,14 +1339,17 @@ function Set-ToggleOff($win, [string]$automationId) {
 	return $false
 }
 
-function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [string]$storefront, [string]$album = '') {
+function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [string]$storefront, [string]$album = '', [string]$artist = '', [string]$albumCatalogId = '') {
 	if (-not $catalogId) { throw 'missing catalogId' }
 	$sf = if ($storefront) { $storefront } else { 'jp' }
 	Write-Diag "playTrack $title ($catalogId)"
 
+	$targetAlbumKey = Make-AlbumIdentity $albumCatalogId $artist $album
 	$preparedCatalogId = $script:preparedCatalogId
+	$preparedAlbumKey = $script:preparedAlbumKey
 	$script:preparedCatalogId = ''
 	$script:preparedPageSig = ''
+	$script:preparedAlbumKey = ''
 
 	# Serialize playback across multiple VS Code windows/bridges.
 	$playLock = $null
@@ -1325,7 +1368,7 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 		}
 		if (-not $lockTaken) { throw 'timed out waiting for another playTrack request' }
 
-		$overallDeadline = (Get-Date).AddSeconds(18)
+		$overallDeadline = (Get-Date).AddSeconds(26)
 		$beforeState = Get-PlaybackState -Lightweight
 		$attempts = 0
 		$restarted = $false
@@ -1333,6 +1376,7 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 		$state = $null
 		$targetIdx = -1
 		$curIdx = -1
+		$sameAlbumVerified = $false
 
 		[MpStealthGuard]::Boost(25000)
 		Ensure-ClientHidden ([IntPtr]::Zero)
@@ -1347,14 +1391,6 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 		}
 		if ($beforeAlbumTracks.Count -gt 0 -and $beforeState.session -and -not (Test-IsTransientTitle $beforeState.title)) {
 			$curIdx = Find-AlbumIndexByTitle $beforeAlbumTracks $beforeState.title
-			$fastTargetIdx = Find-AlbumIndex $beforeAlbumTracks $title $trackNumber
-			$fastTitleMatch = $false
-			if ($fastTargetIdx -ge 0 -and $fastTargetIdx -lt $beforeAlbumTracks.Count) {
-				$fastRow = $beforeAlbumTracks[$fastTargetIdx]
-				if ((Test-TitleEqual ([string]$fastRow.title) $title) -or (Test-TitleBoundaryMatch ([string]$fastRow.title) $title)) {
-					$fastTitleMatch = $true
-				}
-			}
 			$albumMatches = $false
 			if ($album) {
 				$splitArtistAlbum = Split-ArtistAlbum ([string]$beforeState.artist)
@@ -1363,7 +1399,22 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 				$nSplitAlbum = Normalize-Title ([string]$splitArtistAlbum.album)
 				if ($nAlbum -and ($nAlbum -eq $nStateAlbum -or $nAlbum -eq $nSplitAlbum)) { $albumMatches = $true }
 			}
-			if ($curIdx -ge 0 -and $fastTargetIdx -ge 0 -and ($fastTitleMatch -or $albumMatches)) {
+			$artistMatches = if ($artist) { Test-ArtistMatch ([string]$beforeState.artist) $artist } else { $true }
+			$sameAlbumById = ($albumCatalogId -and $script:lastPlayedAlbumCatalogId -and $albumCatalogId -eq $script:lastPlayedAlbumCatalogId)
+			$sameAlbumVerified = [bool]($sameAlbumById -or ($albumMatches -and $artistMatches))
+			$fastTargetIdx = Find-AlbumIndex $beforeAlbumTracks $title $trackNumber -TitleOnly
+			if ($fastTargetIdx -lt 0 -and $sameAlbumVerified) {
+				$fastTargetIdx = Find-AlbumIndex $beforeAlbumTracks $title $trackNumber
+			}
+			$fastTitleMatch = $false
+			if ($fastTargetIdx -ge 0 -and $fastTargetIdx -lt $beforeAlbumTracks.Count) {
+				$fastRow = $beforeAlbumTracks[$fastTargetIdx]
+				if ((Test-TitleEqual ([string]$fastRow.title) $title) -or (Test-TitleBoundaryMatch ([string]$fastRow.title) $title)) {
+					$fastTitleMatch = $true
+				}
+			}
+			$canFastInPlace = ($catalogId -eq $script:lastPlayedCatalogId) -or ((Test-TitleEqual ([string]$beforeState.title) $title) -and $sameAlbumVerified)
+			if ($curIdx -ge 0 -and $fastTargetIdx -ge 0 -and $sameAlbumVerified -and (($curIdx -ne $fastTargetIdx) -or $canFastInPlace)) {
 				$targetIdx = $fastTargetIdx
 				if ($curIdx -eq $fastTargetIdx) {
 					try { [void](Set-Seek 0) } catch { }
@@ -1385,6 +1436,10 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 						$fresh['usedPrepared'] = [bool]$usedPrepared
 						$fresh['targetIdx'] = $fastTargetIdx
 						$fresh['landedIdx'] = $curIdx
+						$fresh['navigated'] = $false
+						$script:lastPlayedCatalogId = $catalogId
+						$script:lastPlayedAlbumCatalogId = $albumCatalogId
+						$script:lastPlayedAlbumKey = $targetAlbumKey
 						return $fresh
 					}
 				}
@@ -1488,6 +1543,10 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 								$fresh['usedPrepared'] = [bool]$usedPrepared
 								$fresh['targetIdx'] = $fastTargetIdx
 								$fresh['landedIdx'] = $landed
+								$fresh['navigated'] = $false
+								$script:lastPlayedCatalogId = $catalogId
+								$script:lastPlayedAlbumCatalogId = $albumCatalogId
+								$script:lastPlayedAlbumKey = $targetAlbumKey
 								return $fresh
 							}
 						}
@@ -1511,7 +1570,7 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 			$win = Get-MusicWindow
 			$prepTracks = Get-AlbumTracks $win
 			$prepPlay = Find-ByAutomationId $win 'PlayButtonElement'
-			if ($prepTracks.Count -gt 0 -and $prepPlay -and ((Find-AlbumIndex $prepTracks $title $trackNumber) -ge 0)) {
+			if ($prepTracks.Count -gt 0 -and $prepPlay -and (((Find-AlbumIndex $prepTracks $title $trackNumber -TitleOnly) -ge 0) -or ($trackNumber -gt 0 -and $trackNumber -gt $prepTracks.Count) -or ($targetAlbumKey -and $targetAlbumKey -eq $preparedAlbumKey))) {
 				$albumTracks = $prepTracks
 				$play = $prepPlay
 				$usedPrepared = $true
@@ -1519,35 +1578,63 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 			}
 		}
 
+		$sigNow = $beforeSig
+		$targetOnPage = $false
 		if (-not $usedPrepared) {
 			# Navigate to the target song's album page via music://.
+			$wasColdStart = (@(Get-MusicAppPids -Force).Length -eq 0)
 			$null = Start-Process -FilePath "music://music.apple.com/$sf/song/$catalogId"
 
 			$win = $null
 			$play = $null
 			$albumTracks = @()
 			$navStart = Get-Date
-			$navDeadline = $navStart.AddMilliseconds(6000)
+			$navBudgetMs = if ($wasColdStart) { 14000 } else { 10500 }
+			$navDeadline = $navStart.AddMilliseconds($navBudgetMs)
 			if ($navDeadline -gt $overallDeadline) { $navDeadline = $overallDeadline }
+			$retryAfterSec = if ($wasColdStart) { 5.5 } else { 4.2 }
+			$retriedNav = $false
+			$sigChangedAt = $null
+			$navChanged = $false
 			$tick = 0
 			while ((Get-Date) -lt $navDeadline) {
+				$elapsed = ((Get-Date) - $navStart).TotalSeconds
 				try {
 					$win = Get-MusicWindow
 					if ($win) {
 						$albumTracks = Get-AlbumTracks $win
-						if ($albumTracks.Count -gt 0) {
-							$play = Find-ByAutomationId $win 'PlayButtonElement'
-							if ($play) {
-								$sigNow = (($albumTracks | Select-Object -First 3 | ForEach-Object { [string]$_.raw }) -join '|')
-								$elapsed = ((Get-Date) - $navStart).TotalSeconds
-								$targetOnPage = (Find-AlbumIndexByTitle $albumTracks $title) -ge 0
-								if ($sigNow -ne $beforeSig) { break }
-								if ($sigNow -eq $beforeSig -and $targetOnPage -and $elapsed -ge 0.9) { break }
-								if ($elapsed -ge 3.5) { break }
+						$play = Find-ByAutomationId $win 'PlayButtonElement'
+						if ($albumTracks.Count -gt 0 -and $play) {
+							$sigNow = (($albumTracks | Select-Object -First 3 | ForEach-Object { [string]$_.raw }) -join '|')
+							$targetOnPage = (Find-AlbumIndex $albumTracks $title 0 -TitleOnly) -ge 0
+							if ($sigNow -ne $beforeSig) {
+								$navChanged = $true
+								if ($targetOnPage) { break }
+								if (-not $sigChangedAt) { $sigChangedAt = Get-Date }
+								elseif (((Get-Date) - $sigChangedAt).TotalMilliseconds -ge 350) { break }
+							} else {
+								if ($targetOnPage -and ($sameAlbumVerified -or ($targetAlbumKey -and $targetAlbumKey -eq $script:lastPlayedAlbumKey) -or (-not $beforeSig)) -and $elapsed -ge 0.9) { break }
+								if ($targetOnPage -and $elapsed -ge 1.5) {
+									$targetExactOnPage = $false
+									foreach ($exactRow in @($albumTracks)) {
+										if ($exactRow -and (Test-TitleEqual ([string]$exactRow.title) $title)) { $targetExactOnPage = $true; break }
+									}
+									$beforeTitleExact = Test-TitleEqual ([string]$beforeState.title) $title
+									$beforeArtistMismatch = ($artist -and (-not (Test-ArtistMatch ([string]$beforeState.artist) $artist)))
+									if ($targetExactOnPage -and (-not ($beforeTitleExact -and $beforeArtistMismatch))) { break }
+								}
 							}
 						}
 					}
 				} catch { }
+				if (-not $retriedNav -and $elapsed -ge $retryAfterSec) {
+					$retriedNav = $true
+					$script:cachedWin = $null
+					$retryUri = if ($albumCatalogId) { "music://music.apple.com/$sf/album/${albumCatalogId}?i=$catalogId" } else { "music://music.apple.com/$sf/song/$catalogId" }
+					Write-Diag "playTrack nav retry: $title ($retryUri)"
+					$null = Start-Process -FilePath $retryUri
+					[MpStealthGuard]::Boost(15000)
+				}
 				$tick++
 				if (($tick % 50) -eq 0) { try { [MpStealthGuard]::Boost(4500) } catch { } }
 				Start-Sleep -Milliseconds 60
@@ -1557,6 +1644,10 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 				$albumTracks = Get-AlbumTracks $win
 			}
 			if (-not $play -and $win) { $play = Find-ByAutomationId $win 'PlayButtonElement' }
+			if ($albumTracks.Count -gt 0) {
+				$sigNow = (($albumTracks | Select-Object -First 3 | ForEach-Object { [string]$_.raw }) -join '|')
+				$targetOnPage = (Find-AlbumIndex $albumTracks $title 0 -TitleOnly) -ge 0
+			}
 		}
 
 		if (-not $play) {
@@ -1567,6 +1658,19 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 			throw "track not found in Apple Music client: $title"
 		}
 
+		if ((-not $usedPrepared) -and $beforeSig -and ($sigNow -eq $beforeSig) -and (-not $sameAlbumVerified)) {
+			if (-not $targetOnPage) {
+				throw "Apple Music client did not navigate to target track: $title"
+			}
+			$targetExactMatch = $false
+			foreach ($row in @($albumTracks)) {
+				if ($row -and (Test-TitleEqual ([string]$row.title) $title)) { $targetExactMatch = $true; break }
+			}
+			if (-not $targetExactMatch) {
+				throw "Apple Music client did not navigate to target track: $title"
+			}
+		}
+
 		[MpStealthGuard]::Boost(15000)
 		if ($win -and -not $script:togglesCleared) {
 			[void](Set-ToggleOff $win 'ShuffleButton')
@@ -1574,8 +1678,16 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 			$script:togglesCleared = $true
 		}
 
-		$targetIdx = Find-AlbumIndex $albumTracks $title $trackNumber
-		if ($targetIdx -lt 0 -and $trackNumber -gt 0) { $targetIdx = $trackNumber - 1 }
+		$targetIdxByTitle = Find-AlbumIndex $albumTracks $title $trackNumber -TitleOnly
+		$targetFromTrackNumber = $false
+		if ($targetIdxByTitle -ge 0) {
+			$targetIdx = $targetIdxByTitle
+		} elseif ($trackNumber -gt 0) {
+			$targetIdx = $trackNumber - 1
+			$targetFromTrackNumber = $true
+		} else {
+			$targetIdx = -1
+		}
 
 		# Invoke the album Play button and wait for a real, non-transient track title.
 		for ($playAttempt = 0; $playAttempt -lt 2; $playAttempt++) {
@@ -1620,13 +1732,13 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 		# Index-guided bidirectional fast skip loop (verified against the album track list).
 		$curIdx = Find-AlbumIndexByTitle $albumTracks $state.title
 		if ($curIdx -lt 0 -and $restarted) { $curIdx = 0 }
-		for ($round = 0; $round -lt 4; $round++) {
+		for ($round = 0; $round -lt 6; $round++) {
 			if ((Get-Date) -ge $overallDeadline) { break }
 			if ((Test-TitleEqual $state.title $title) -or ($targetIdx -ge 0 -and $curIdx -eq $targetIdx)) { break }
 			if ($targetIdx -lt 0 -or $curIdx -lt 0) { break }
 			$delta = $targetIdx - $curIdx
 			if ($delta -eq 0) { break }
-			if ($albumTracks.Count -gt 0 -and $targetIdx -ge $albumTracks.Count) {
+			if ((-not $targetFromTrackNumber) -and $albumTracks.Count -gt 0 -and $targetIdx -ge $albumTracks.Count) {
 				$targetIdx = $albumTracks.Count - 1
 				$delta = $targetIdx - $curIdx
 				if ($delta -eq 0) { break }
@@ -1646,6 +1758,7 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 				$probe = Get-PlaybackState -Lightweight
 				if (-not (Test-IsTransientTitle $probe.title) -and (Test-TitleEqual $probe.title $title)) {
 					$state = $probe
+					$curIdx = $targetIdx
 					break
 				}
 			}
@@ -1660,14 +1773,15 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 				Start-Sleep -Milliseconds 40
 			}
 			$state = $cur
-			$prevCurIdx = $curIdx
-			$curIdx = Find-AlbumIndexByTitle $albumTracks $state.title
-			if ($curIdx -lt 0) {
-				if ($albumTracks.Count -eq 0) {
-					$curIdx = $prevCurIdx + $delta
-				} else {
-					break
-				}
+			$nextCurIdx = Find-AlbumIndexByTitle $albumTracks $state.title
+			if ($nextCurIdx -ge 0) {
+				$curIdx = $nextCurIdx
+			} elseif (Test-TitleEqual $state.title $title) {
+				$curIdx = $targetIdx
+			} elseif ($targetFromTrackNumber -and $curIdx -ge 0) {
+				$curIdx = [Math]::Max(0, $curIdx + $delta)
+			} else {
+				break
 			}
 		}
 
@@ -1692,12 +1806,16 @@ function Play-Track([string]$catalogId, [string]$title, [int]$trackNumber, [stri
 		}
 
 		if ($null -ne $state -and $state.session) {
+			$script:lastPlayedCatalogId = $catalogId
+			$script:lastPlayedAlbumCatalogId = $albumCatalogId
+			$script:lastPlayedAlbumKey = $targetAlbumKey
 			$state['ok'] = $true
 			$state['requestedTitle'] = $title
 			$state['skips'] = $attempts
 			$state['attempts'] = $attempts
 			$state['restarted'] = $restarted
 			$state['usedPrepared'] = [bool]$usedPrepared
+			$state['navigated'] = $true
 			$state['targetIdx'] = $targetIdx
 			$state['landedIdx'] = $curIdx
 			return $state
@@ -2157,15 +2275,17 @@ function Clear-ClientUpNext([bool]$keepUpNext = $false) {
 	}
 }
 
-function Prepare-Track([string]$catalogId, [string]$title, [int]$trackNumber, [string]$storefront, [string]$album = '') {
+function Prepare-Track([string]$catalogId, [string]$title, [int]$trackNumber, [string]$storefront, [string]$album = '', [string]$artist = '', [string]$albumCatalogId = '') {
 	if (-not $catalogId) { return @{ prepared = $false } }
 	$sf = if ($storefront) { $storefront } else { 'jp' }
+	$targetAlbumKey = Make-AlbumIdentity $albumCatalogId $artist $album
 
 	if ($catalogId -eq $script:preparedCatalogId) {
 		$winNow = Get-MusicWindow
 		if ($winNow) {
 			$tracksNow = Get-AlbumTracks $winNow
-			if ($tracksNow.Count -gt 0 -and (Find-ByAutomationId $winNow 'PlayButtonElement')) {
+			if ($tracksNow.Count -gt 0 -and (Find-ByAutomationId $winNow 'PlayButtonElement') -and ((Find-AlbumIndex $tracksNow $title $trackNumber -TitleOnly) -ge 0) -and (($catalogId -eq $script:lastPlayedCatalogId) -or ($targetAlbumKey -and $targetAlbumKey -eq $script:lastPlayedAlbumKey))) {
+				$script:preparedAlbumKey = $targetAlbumKey
 				return @{ prepared = $true; alreadyLoaded = $true; catalogId = $catalogId }
 			}
 		}
@@ -2202,18 +2322,20 @@ function Prepare-Track([string]$catalogId, [string]$title, [int]$trackNumber, [s
 		if ($beforeAlbumTracks.Count -gt 0) {
 			$beforeSig = (($beforeAlbumTracks | Select-Object -First 3 | ForEach-Object { [string]$_.raw }) -join '|')
 		}
-		if ($beforeAlbumTracks.Count -gt 0 -and (Find-AlbumIndexByTitle $beforeAlbumTracks $title) -ge 0 -and (Find-ByAutomationId $win 'PlayButtonElement')) {
+		if ($beforeAlbumTracks.Count -gt 0 -and (Find-AlbumIndex $beforeAlbumTracks $title $trackNumber -TitleOnly) -ge 0 -and (Find-ByAutomationId $win 'PlayButtonElement') -and (($catalogId -eq $script:lastPlayedCatalogId) -or ($targetAlbumKey -and $targetAlbumKey -eq $script:lastPlayedAlbumKey))) {
 			$script:preparedCatalogId = $catalogId
 			$script:preparedPageSig = $beforeSig
+			$script:preparedAlbumKey = $targetAlbumKey
 			return @{ prepared = $true; alreadyLoaded = $true; catalogId = $catalogId }
 		}
 
 		$null = Start-Process -FilePath "music://music.apple.com/$sf/song/$catalogId"
 
 		$navStart = Get-Date
-		$navDeadline = $navStart.AddMilliseconds(4500)
+		$navDeadline = $navStart.AddMilliseconds(6500)
 		$albumTracks = @()
 		$sigNow = $beforeSig
+		$sigChangedAt = $null
 		$loaded = $false
 		$tick = 0
 		while ((Get-Date) -lt $navDeadline) {
@@ -2226,9 +2348,15 @@ function Prepare-Track([string]$catalogId, [string]$title, [int]$trackNumber, [s
 						if ($play) {
 							$sigNow = (($albumTracks | Select-Object -First 3 | ForEach-Object { [string]$_.raw }) -join '|')
 							$elapsed = ((Get-Date) - $navStart).TotalSeconds
-							$targetOnPage = (Find-AlbumIndexByTitle $albumTracks $title) -ge 0
-							if ($sigNow -ne $beforeSig) { $loaded = $true; break }
-							if ($targetOnPage -and $elapsed -ge 0.9) { $loaded = $true; break }
+							$targetOnPage = (Find-AlbumIndex $albumTracks $title $trackNumber -TitleOnly) -ge 0
+							if ($sigNow -ne $beforeSig) {
+								if ($targetOnPage) { $loaded = $true; break }
+								if (-not $sigChangedAt) { $sigChangedAt = Get-Date }
+								elseif (((Get-Date) - $sigChangedAt).TotalMilliseconds -ge 250) { $loaded = $true; break }
+							} elseif ($targetOnPage -and $targetAlbumKey -and $targetAlbumKey -eq $script:lastPlayedAlbumKey -and $elapsed -ge 0.9) {
+								$loaded = $true
+								break
+							}
 						}
 					}
 				}
@@ -2241,10 +2369,12 @@ function Prepare-Track([string]$catalogId, [string]$title, [int]$trackNumber, [s
 		if ($loaded) {
 			$script:preparedCatalogId = $catalogId
 			$script:preparedPageSig = $sigNow
+			$script:preparedAlbumKey = $targetAlbumKey
 			return @{ prepared = $true; alreadyLoaded = $false; catalogId = $catalogId; trackCount = $albumTracks.Count }
 		}
 		$script:preparedCatalogId = ''
 		$script:preparedPageSig = ''
+		$script:preparedAlbumKey = ''
 		return @{ prepared = $false; catalogId = $catalogId }
 	} finally {
 		if ($playLock) {
@@ -2277,11 +2407,11 @@ function Invoke-Request($req) {
 			return $true
 		}
 		'playTrack' {
-			return Play-Track -catalogId ([string]$req.catalogId) -title ([string]$req.title) -trackNumber ([int]$req.trackNumber) -storefront ([string]$req.storefront) -album ([string]$req.album)
+			return Play-Track -catalogId ([string]$req.catalogId) -title ([string]$req.title) -trackNumber ([int]$req.trackNumber) -storefront ([string]$req.storefront) -album ([string]$req.album) -artist ([string]$req.artist) -albumCatalogId ([string]$req.albumCatalogId)
 		}
 		'clearQueue' { return Clear-ClientUpNext ([bool]$req.keepUpNext) }
 		'prepareTrack' {
-			return Prepare-Track -catalogId ([string]$req.catalogId) -title ([string]$req.title) -trackNumber ([int]$req.trackNumber) -storefront ([string]$req.storefront) -album ([string]$req.album)
+			return Prepare-Track -catalogId ([string]$req.catalogId) -title ([string]$req.title) -trackNumber ([int]$req.trackNumber) -storefront ([string]$req.storefront) -album ([string]$req.album) -artist ([string]$req.artist) -albumCatalogId ([string]$req.albumCatalogId)
 		}
 		'queue' { return Get-ClientQueue }
 		'account' { return Get-AccountName }

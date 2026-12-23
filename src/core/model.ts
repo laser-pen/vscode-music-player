@@ -4,6 +4,8 @@ export interface Track {
 	id: string;
 	/** Catalog song id, e.g. `1817609514`. Needed for deep links into the native client. */
 	catalogId?: string;
+	/** Catalog album id, e.g. `1817609450`. Needed for deep links and album navigation. */
+	albumCatalogId?: string;
 	title: string;
 	artist: string;
 	/** Primary artist derived by separating featured/collaborating artists (for artist grouping). */
@@ -118,3 +120,70 @@ export interface NowPlaying {
 }
 
 export type RepeatMode = 'off' | 'one' | 'all';
+
+
+export interface CatalogAlbum {
+	id: string;
+	title: string;
+	artist: string;
+	artworkUrl?: string;
+	year?: string;
+	trackCount?: number;
+}
+
+export interface CatalogArtist {
+	id: string;
+	name: string;
+	artworkUrl?: string;
+	genres?: string[];
+}
+
+export interface CatalogPlaylist {
+	id: string;
+	name: string;
+	curatorName?: string;
+	description?: string;
+	artworkUrl?: string;
+}
+
+export interface CatalogSearchResult {
+	query: string;
+	songs: Track[];
+	albums: CatalogAlbum[];
+	artists: CatalogArtist[];
+	playlists: CatalogPlaylist[];
+}
+
+export interface RecommendationItem {
+	kind: 'song' | 'album' | 'playlist';
+	id: string;
+	isLibrary?: boolean;
+	title: string;
+	subtitle: string;
+	artworkUrl?: string;
+	track?: Track;
+	description?: string;
+}
+
+export interface RecommendationSection {
+	id: string;
+	title: string;
+	subtitle?: string;
+	layout: 'shelf' | 'songs';
+	items: RecommendationItem[];
+}
+
+export interface ForYouData {
+	sections: RecommendationSection[];
+	fetchedAt: number;
+	personalized: boolean;
+}
+
+export interface CatalogArtistDetail {
+	id: string;
+	name: string;
+	artworkUrl?: string;
+	genres?: string[];
+	topSongs: Track[];
+	albums: CatalogAlbum[];
+}

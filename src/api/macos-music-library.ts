@@ -11,9 +11,14 @@ import {
 } from './library';
 import type { LibraryProvider } from './provider';
 import type { JsonCache } from '../cache';
+import { AppleMusicCatalogClient } from './catalog';
+import { ApiHttpError, apiRequest, TokenManager } from './tokens';
 import {
 	LIBRARY_SCHEMA,
 	type Album,
+	type CatalogArtistDetail,
+	type CatalogSearchResult,
+	type ForYouData,
 	type Library,
 	type Playlist,
 	type Track,
@@ -151,6 +156,81 @@ return JSON.stringify({
 });
 `;
 
+const JXA_DELETE_TRACK = `
+const targetId = argv[0] || "";
+const title = argv[1] || "";
+const artist = argv[2] || "";
+const app = Application("Music");
+const lib = app.libraryPlaylists[0];
+let target = null;
+if (targetId) {
+	try {
+		const matches = lib.tracks.whose({ persistentID: targetId })();
+		if (matches && matches.length > 0) { target = matches[0]; }
+	} catch (e) {}
+}
+if (!target && title) {
+	try {
+		const matches = artist
+			? lib.tracks.whose({ name: title, artist: artist })()
+			: lib.tracks.whose({ name: title })();
+		if (matches && matches.length > 0) { target = matches[0]; }
+	} catch (e) {}
+}
+if (!target) {
+	return JSON.stringify({ ok: false, error: "not-found" });
+}
+const id = String(target.persistentID() || targetId || "");
+try {
+	app.delete(target);
+} catch (e) {
+	return JSON.stringify({ ok: false, error: String(e) });
+}
+return JSON.stringify({ ok: true, id: id });
+`;
+
+const JXA_ADD_SONG_TO_LIBRARY = `
+const url = argv[0] || "";
+const app = Application("Music");
+try {
+	app.openLocation(url);
+} catch (e) {
+	return JSON.stringify({ ok: false, error: String(e) });
+}
+const deadline = Date.now() + 2500;
+let track = null;
+while (Date.now() < deadline) {
+	try {
+		const t = app.currentTrack;
+		if (t && String(t.persistentID() || "")) {
+			track = t;
+			break;
+		}
+	} catch (e) {}
+	try { delay(0.2); } catch (e) {}
+}
+if (!track) {
+	return JSON.stringify({ ok: false, error: "track-unavailable" });
+}
+try {
+	app.duplicate(track, { to: app.sources.byName("Library") });
+} catch (e) {
+	return JSON.stringify({ ok: false, error: String(e) });
+}
+return JSON.stringify({ ok: true });
+`;
+
+const JXA_OPEN_LOCATION = `
+const url = argv[0] || "";
+const app = Application("Music");
+try {
+	app.openLocation(url);
+} catch (e) {
+	return JSON.stringify({ ok: false, error: String(e) });
+}
+return JSON.stringify({ ok: true });
+`;
+
 function albumKeyOf(artist: string, album: string): string {
 	return `${artist.trim().toLowerCase()}\u0000${album.trim().toLowerCase()}`;
 }
@@ -285,6 +365,7 @@ async function lookupItunesAlbumArtwork(
 }
 
 export class MacMusicLibraryProvider implements LibraryProvider {
+	private readonly catalog?: AppleMusicCatalogClient;
 	private currentLibrary: Library | undefined;
 	private songById = new Map<string, Track>();
 	private albumTracksById = new Map<string, Track[]>();
@@ -297,7 +378,17 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 		private readonly storefront: string,
 		private readonly trackCache: JsonCache<Track[]>,
 		private readonly artworkUrlCache: JsonCache<string | null>,
-	) {}
+		private readonly tokens?: TokenManager,
+		private readonly language: () => string = () => 'en-US',
+	) {
+		if (tokens) {
+			this.catalog = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: () => tokens.peekCachedUserToken(),
+				language: this.language,
+			});
+		}
+	}
 
 	onLibraryUpdated(listener: (library: Library) => void): () => void {
 		this.listeners.add(listener);
@@ -655,5 +746,143 @@ export class MacMusicLibraryProvider implements LibraryProvider {
 		}
 		this.trackCache.set(cacheKey, tracks);
 		return tracks;
+	}
+
+	private requireCatalog(): AppleMusicCatalogClient {
+		if (!this.catalog) {
+			throw new Error('当前 macOS 模式未配置 Apple Music 目录凭据');
+		}
+		return this.catalog;
+	}
+
+	async searchCatalog(query: string, limit = 15): Promise<CatalogSearchResult> {
+		return this.requireCatalog().search(query, limit);
+	}
+
+	async loadForYou(libraryHint?: Library): Promise<ForYouData> {
+		return this.requireCatalog().loadForYou(libraryHint);
+	}
+
+	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
+		return this.requireCatalog().catalogTracksOf(kind, catalogId);
+	}
+
+	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
+		return this.requireCatalog().catalogArtistDetail(catalogId);
+	}
+
+	async removeFromLibrary(
+		songId: string,
+		meta?: { title?: string; artist?: string; catalogId?: string },
+	): Promise<void> {
+		await ensureMacMusicAppRunning();
+		const res = await runJxaJson<{ ok: boolean; id?: string; error?: string }>(
+			JXA_DELETE_TRACK,
+			[songId, meta?.title ?? '', meta?.artist ?? ''],
+			15_000,
+		);
+		if (!res?.ok) {
+			throw new Error('未在 macOS「音乐」资料库中找到该曲目');
+		}
+		const deletedId = String(res.id || songId);
+		const matchesDeleted = (track: Track) =>
+			track.id === songId ||
+			track.id === deletedId ||
+			(!!meta?.title &&
+				track.title === meta.title &&
+				(!meta.artist || track.artist === meta.artist));
+
+		this.songById.delete(songId);
+		this.songById.delete(deletedId);
+
+		for (const [albumId, tracks] of this.albumTracksById) {
+			if (!tracks.some(matchesDeleted)) {
+				continue;
+			}
+			const remaining = tracks.filter((track) => !matchesDeleted(track));
+			this.albumTracksById.set(albumId, remaining);
+			this.trackCache.delete(`mac:album:${albumId}`);
+		}
+		for (const [playlistId, trackIds] of this.playlistTrackIdsById) {
+			if (!trackIds.some((id) => id === songId || id === deletedId)) {
+				continue;
+			}
+			this.playlistTrackIdsById.set(
+				playlistId,
+				trackIds.filter((id) => id !== songId && id !== deletedId),
+			);
+			this.trackCache.delete(`mac:playlist:${playlistId}`);
+		}
+	}
+
+	async addToLibrary(
+		kind: 'song' | 'album' | 'playlist',
+		catalogId: string,
+	): Promise<{ libraryId?: string }> {
+		const plural = kind === 'song' ? 'songs' : kind === 'album' ? 'albums' : 'playlists';
+		if (this.tokens) {
+			const user = await this.tokens.peekCachedUserToken();
+			if (user) {
+				const path = `/v1/me/library?ids[${plural}]=${encodeURIComponent(catalogId)}`;
+				const postOnce = async (host: 'api' | 'amp') => {
+					const dev = await this.tokens!.developerToken();
+					return apiRequest<{ data?: { id?: string }[] }>({
+						host,
+						method: 'POST',
+						path,
+						developer: dev,
+						user,
+					});
+				};
+				const post = async (host: 'api' | 'amp') => {
+					try {
+						return await postOnce(host);
+					} catch (err) {
+						if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+							this.tokens!.invalidateDeveloperToken();
+							return await postOnce(host);
+						}
+						throw err;
+					}
+				};
+				let res: { data?: { id?: string }[] } | undefined;
+				try {
+					res = await post('api');
+				} catch (err) {
+					if (
+						err instanceof ApiHttpError &&
+						(err.status === 400 || err.status === 403 || err.status === 404 || err.status === 405)
+					) {
+						res = await post('amp');
+					} else {
+						throw err;
+					}
+				}
+				return { libraryId: res?.data?.[0]?.id };
+			}
+		}
+
+		await ensureMacMusicAppRunning();
+		if (kind === 'song') {
+			const url = `music://music.apple.com/${this.storefront}/song/${catalogId}`;
+			const res = await runJxaJson<{ ok: boolean; error?: string }>(
+				JXA_ADD_SONG_TO_LIBRARY,
+				[url],
+				12_000,
+			);
+			if (!res?.ok) {
+				throw new Error(
+					'已尝试通过 Apple Music 客户端添加，但需要登录云端资料库或在「音乐」App 中确认添加',
+				);
+			}
+			return {};
+		}
+		const url = `music://music.apple.com/${this.storefront}/${kind}/${catalogId}`;
+		await runJxaJson<{ ok: boolean; error?: string }>(JXA_OPEN_LOCATION, [url], 12_000).catch(
+			() => undefined,
+		);
+		throw new Error(
+			'macOS 原生模式暂不支持静默添加整张专辑/歌单，已在「音乐」中打开，或先登录一次以启用云端静默同步',
+		);
 	}
 }

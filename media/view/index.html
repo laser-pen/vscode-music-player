@@ -132,6 +132,20 @@
 				<path d="M9 4v16" stroke="currentColor" stroke-width="1.8"/>
 				<path d="M5.5 8.5h1.2M5.5 11.5h1.2M5.5 14.5h1.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
 			</symbol>
+			<symbol id="ic-for-you" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3.2l1.9 4.9 4.9 1.9-4.9 1.9L12 16.8l-1.9-4.9L5.2 10l4.9-1.9L12 3.2z"/>
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M18.6 15.4l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/>
+				<circle cx="5.4" cy="17.8" r="1.1" fill="currentColor"/>
+			</symbol>
+			<symbol id="ic-plus" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 5v14M5 12h14"/>
+			</symbol>
+			<symbol id="ic-check" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5.5 12.5l4.2 4.2L18.5 7.5"/>
+			</symbol>
+			<symbol id="ic-trash" viewBox="0 0 24 24">
+				<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4.5 7h15M9.5 7V5.2c0-.7.5-1.2 1.2-1.2h2.6c.7 0 1.2.5 1.2 1.2V7M6.5 7l.9 11.4c.1 1 .9 1.6 1.9 1.6h5.4c1 0 1.8-.6 1.9-1.6L17.5 7M10 10.5v5.5M14 10.5v5.5"/>
+			</symbol>
 		</defs>
 	</svg>
 
@@ -152,6 +166,10 @@
 						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-search"/></svg>
 						<span>搜索</span>
 						<kbd class="nav-kbd">⌘K</kbd>
+					</li>
+					<li data-page="forYou" id="nav-for-you" hidden>
+						<svg class="nav-ic" viewBox="0 0 24 24"><use href="#ic-for-you"/></svg>
+						<span>为我推荐</span>
 					</li>
 				</ul>
 
@@ -250,6 +268,9 @@
 						<button id="shuffle-all" class="am-circle" type="button" title="随机播放">
 							<svg viewBox="0 0 24 24"><use href="#ic-shuffle"/></svg>
 						</button>
+						<button id="for-you-refresh" class="am-circle" type="button" title="刷新推荐" hidden>
+							<svg viewBox="0 0 24 24"><use href="#ic-refresh"/></svg>
+						</button>
 						<span id="count" class="count"></span>
 					</div>
 				</header>
@@ -306,6 +327,9 @@
 								<div id="now-title" class="now-title">未在播放</div>
 								<div id="now-sub" class="now-sub"></div>
 							</div>
+							<button id="now-lib-btn" class="now-icon-pill now-lib-btn" type="button" title="将当前歌曲加入资料库" hidden>
+								<svg viewBox="0 0 24 24"><use href="#ic-plus"/></svg>
+							</button>
 							<button id="now-goto-album" class="now-icon-pill" type="button" title="前往专辑">
 								<svg viewBox="0 0 24 24"><use href="#ic-more"/></svg>
 							</button>
@@ -410,6 +434,9 @@
 							<span class="bar-time-hint" id="bar-time-hint">
 								<span id="elapsed">0:00</span> / <span id="remaining">0:00</span>
 							</span>
+							<button id="bar-lib-btn" class="bar-btn sm bar-lib-btn" type="button" title="将当前歌曲加入资料库" hidden>
+								<svg viewBox="0 0 24 24"><use href="#ic-plus"/></svg>
+							</button>
 							<button id="bar-more" class="bar-btn sm bar-more-btn" type="button" title="前往当前专辑">
 								<svg viewBox="0 0 24 24"><use href="#ic-more"/></svg>
 							</button>
@@ -451,6 +478,7 @@
 				</div>
 			</footer>
 		</div>
+		<div id="am-toast" class="am-toast" hidden role="status" aria-live="polite"></div>
 	</div>
 	__INITIAL_HYDRATE_SCRIPT__
 	__INLINE_SCRIPT__

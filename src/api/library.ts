@@ -1,7 +1,18 @@
-import { ApiHttpError, apiGet, ORIGIN, TokenManager } from '../api/tokens';
+import { ApiHttpError, apiGet, apiRequest, ORIGIN, TokenManager } from '../api/tokens';
+import { AppleMusicCatalogClient } from './catalog';
 import type { LibraryProvider } from '../api/provider';
 import type { JsonCache } from '../cache';
-import { LIBRARY_SCHEMA, type Album, type Artist, type Library, type Playlist, type Track } from '../core/model';
+import {
+	LIBRARY_SCHEMA,
+	type Album,
+	type Artist,
+	type CatalogArtistDetail,
+	type CatalogSearchResult,
+	type ForYouData,
+	type Library,
+	type Playlist,
+	type Track,
+} from '../core/model';
 
 interface ApiResource<T> {
 	id: string;
@@ -75,12 +86,21 @@ async function paginate<T>(
 }
 
 export class LibrarySource implements LibraryProvider {
+	private readonly catalog: AppleMusicCatalogClient;
+
 	constructor(
 		private readonly tokens: TokenManager,
 		private readonly userToken: (forceRefresh?: boolean) => Promise<string>,
 		private readonly trackCache: JsonCache<Track[]>,
 		private readonly language: () => string = () => 'en-US',
-	) {}
+	) {
+		this.catalog = new AppleMusicCatalogClient({
+			tokens: this.tokens,
+			tryUserToken: () => this.userToken(false),
+			refreshUserToken: () => this.userToken(true),
+			language: this.language,
+		});
+	}
 
 	/** Runs an API call and transparently retries once via CDP on HTTP 401/403. */
 	private async withAuth<T>(fn: (dev: string, user: string) => Promise<T>): Promise<T> {
@@ -280,6 +300,99 @@ export class LibrarySource implements LibraryProvider {
 		);
 		const traits = body.data?.[0]?.attributes?.audioTraits;
 		return Array.isArray(traits) ? traits : [];
+	}
+
+	async searchCatalog(query: string, limit = 15): Promise<CatalogSearchResult> {
+		return this.catalog.search(query, limit);
+	}
+
+	async loadForYou(libraryHint?: Library): Promise<ForYouData> {
+		return this.catalog.loadForYou(libraryHint);
+	}
+
+	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
+		return this.catalog.catalogTracksOf(kind, catalogId);
+	}
+
+	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
+		return this.catalog.catalogArtistDetail(catalogId);
+	}
+
+	async addToLibrary(
+		kind: 'song' | 'album' | 'playlist',
+		catalogId: string,
+	): Promise<{ libraryId?: string }> {
+		const plural = kind === 'song' ? 'songs' : kind === 'album' ? 'albums' : 'playlists';
+		const path = `/v1/me/library?ids[${plural}]=${encodeURIComponent(catalogId)}`;
+		const add = (host: 'api' | 'amp') =>
+			this.withAuth((dev, user) =>
+				apiRequest<{ data?: { id?: string }[] }>({
+					host,
+					method: 'POST',
+					path,
+					developer: dev,
+					user,
+				}),
+			);
+		let res: { data?: { id?: string }[] } | undefined;
+		try {
+			res = await add('api');
+		} catch (err) {
+			if (
+				err instanceof ApiHttpError &&
+				(err.status === 400 || err.status === 403 || err.status === 404 || err.status === 405)
+			) {
+				res = await add('amp');
+			} else {
+				throw err;
+			}
+		}
+		return { libraryId: res?.data?.[0]?.id };
+	}
+
+	async removeFromLibrary(
+		songId: string,
+		meta?: { title?: string; artist?: string; catalogId?: string },
+	): Promise<void> {
+		let realId = songId;
+		if (realId.startsWith('cat:')) {
+			const catalogId = meta?.catalogId ?? realId.slice(4);
+			const rows = await this.withAuth((dev, user) =>
+				paginate<SongAttrs>('/v1/me/library/songs', dev, user, this.language()),
+			);
+			const match = rows.find((row) => {
+				const rowCatalogId = row.attributes?.playParams?.catalogId;
+				return rowCatalogId !== undefined && String(rowCatalogId) === String(catalogId);
+			});
+			if (!match) {
+				throw new Error('歌曲尚未同步到云端资料库，请稍后刷新后重试');
+			}
+			realId = match.id;
+		}
+		const path = `/v1/me/library/songs/${encodeURIComponent(realId)}`;
+		const remove = (host: 'api' | 'amp') =>
+			this.withAuth((dev, user) =>
+				apiRequest({ host, method: 'DELETE', path, developer: dev, user }),
+			);
+		try {
+			await remove('amp');
+		} catch (err) {
+			if (err instanceof ApiHttpError && err.status === 404) {
+				return;
+			}
+			if (err instanceof ApiHttpError && (err.status === 405 || err.status === 400)) {
+				try {
+					await remove('api');
+				} catch (fallbackErr) {
+					if (fallbackErr instanceof ApiHttpError && fallbackErr.status === 404) {
+						return;
+					}
+					throw fallbackErr;
+				}
+				return;
+			}
+			throw err;
+		}
 	}
 }
 

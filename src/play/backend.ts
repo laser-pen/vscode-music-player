@@ -19,6 +19,9 @@ export interface BackendCapabilities {
 	engineLabel: string;
 	requiresSignIn: boolean;
 	supportsLossless: boolean;
+	supportsLibraryManage: boolean;
+	supportsCatalogSearch: boolean;
+	supportsForYou: boolean;
 }
 
 export interface StatePushMeta {

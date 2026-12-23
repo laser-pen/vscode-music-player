@@ -44,6 +44,9 @@ interface WinVolumeResult {
 interface WinPlayResult extends WinRawState {
 	ok?: boolean;
 	requestedTitle?: string;
+	navigated?: boolean;
+	targetIdx?: number;
+	landedIdx?: number;
 }
 
 interface WinQueueItem {
@@ -1051,6 +1054,27 @@ export class WindowsMusicDaemonCore {
 		return false;
 	}
 
+	private tracksShareAlbum(a: Track | undefined, b: Track | undefined): boolean {
+		if (!a || !b) {
+			return false;
+		}
+		if (a.albumCatalogId && b.albumCatalogId) {
+			return a.albumCatalogId === b.albumCatalogId;
+		}
+		if (!a.album || !b.album) {
+			return false;
+		}
+		if (normalizeText(a.album) !== normalizeText(b.album)) {
+			return false;
+		}
+		const aArtist = normalizeText(a.primaryArtist || a.artist);
+		const bArtist = normalizeText(b.primaryArtist || b.artist);
+		if (aArtist && bArtist) {
+			return aArtist === bArtist || aArtist.includes(bArtist) || bArtist.includes(aArtist);
+		}
+		return true;
+	}
+
 	private titleMatchesTarget(rawTitle: string | undefined, target: Track): boolean {
 		const actual = normalizeText(rawTitle);
 		const expected = normalizeText(target.title);
@@ -1145,10 +1169,7 @@ export class WindowsMusicDaemonCore {
 		if (!cur || !next) {
 			return false;
 		}
-		if (!cur.album || !next.album) {
-			return false;
-		}
-		if (normalizeText(cur.album) !== normalizeText(next.album)) {
+		if (!this.tracksShareAlbum(cur, next)) {
 			return false;
 		}
 		if (!(typeof cur.trackNumber === 'number' && cur.trackNumber > 0)) {
@@ -1252,9 +1273,11 @@ export class WindowsMusicDaemonCore {
 				{
 					catalogId,
 					title: next.title,
+					artist: next.artist ?? '',
+					album: next.album,
+					albumCatalogId: next.albumCatalogId ?? '',
 					trackNumber: next.trackNumber ?? 0,
 					storefront: this.storefront,
-					album: next.album,
 				},
 				8_000,
 			);
@@ -1322,7 +1345,9 @@ export class WindowsMusicDaemonCore {
 				{
 					catalogId,
 					title: track.title,
+					artist: track.artist ?? '',
 					album: track.album,
+					albumCatalogId: track.albumCatalogId ?? '',
 					trackNumber: track.trackNumber ?? 0,
 					storefront: this.storefront,
 				},
@@ -1372,7 +1397,20 @@ export class WindowsMusicDaemonCore {
 				}
 			}
 			const status = res.status || 'Playing';
-			const matchedTarget = !res.title || this.titleMatchesTarget(res.title, track);
+			const titleMatched = !res.title || this.titleMatchesTarget(res.title, track);
+			const resDurationMs = Number(res.durationMs) || 0;
+			const durationConsistent =
+				!resDurationMs ||
+				!track.durationMs ||
+				Math.abs(resDurationMs - track.durationMs) <= 5000;
+			const navigatedIndexVerified =
+				res.navigated === true &&
+				typeof res.targetIdx === 'number' &&
+				res.targetIdx >= 0 &&
+				typeof res.landedIdx === 'number' &&
+				res.landedIdx === res.targetIdx &&
+				durationConsistent;
+			const matchedTarget = titleMatched || navigatedIndexVerified;
 			this.lastKnownPositionMs = Math.max(0, Number(res.positionMs) || 0);
 			this.lastKnownDurationMs =
 				Number(res.durationMs) > 0 ? Number(res.durationMs) : track.durationMs;
@@ -1419,11 +1457,10 @@ export class WindowsMusicDaemonCore {
 					? target.trackNumber - prevTrack.trackNumber
 					: 0;
 			const sameAlbumStep =
+				!!prevTrack &&
 				trackDelta !== 0 &&
 				Math.abs(trackDelta) <= 5 &&
-				!!prevTrack?.album &&
-				!!target.album &&
-				normalizeText(prevTrack.album) === normalizeText(target.album) &&
+				this.tracksShareAlbum(prevTrack, target) &&
 				typeof prevTrack.trackNumber === 'number' &&
 				typeof target.trackNumber === 'number' &&
 				prevTrack.trackNumber > 0 &&

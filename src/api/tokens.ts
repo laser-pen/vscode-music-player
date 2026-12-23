@@ -104,6 +104,18 @@ export class TokenManager {
 		return fresh;
 	}
 
+	async peekCachedUserToken(): Promise<string | undefined> {
+		if (this.user) {
+			return this.user;
+		}
+		const stored = await this.secrets?.get(USER_TOKEN_KEY);
+		if (stored) {
+			this.user = stored;
+			return stored;
+		}
+		return undefined;
+	}
+
 	async hasCachedUserToken(): Promise<boolean> {
 		if (this.user) {
 			return true;
@@ -174,22 +186,54 @@ export class TokenManager {
 	}
 }
 
+export interface ApiRequestOptions {
+	path: string;
+	developer: string;
+	user?: string;
+	method?: 'GET' | 'POST' | 'DELETE';
+	host?: 'api' | 'amp';
+	body?: unknown;
+}
+
+export async function apiRequest<T = unknown>(opts: ApiRequestOptions): Promise<T | undefined> {
+	const base = opts.host === 'amp' ? 'https://amp-api.music.apple.com' : 'https://api.music.apple.com';
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${opts.developer}`,
+		Origin: ORIGIN,
+		Referer: `${ORIGIN}/`,
+		'User-Agent': UA,
+	};
+	if (opts.user) {
+		headers['Music-User-Token'] = opts.user;
+	}
+	const init: RequestInit = {
+		method: opts.method ?? 'GET',
+		headers,
+	};
+	if (opts.body !== undefined) {
+		headers['Content-Type'] = 'application/json';
+		init.body = JSON.stringify(opts.body);
+	}
+	const res = await fetch(`${base}${opts.path}`, init);
+	if (!res.ok) {
+		diagnostics.error('api', `${res.status} ${opts.path}`, 'Apple Music API request rejected');
+		throw new ApiHttpError(res.status, opts.path);
+	}
+	if (res.status === 204) {
+		return undefined;
+	}
+	const text = await res.text();
+	if (!text.trim()) {
+		return undefined;
+	}
+	return JSON.parse(text) as T;
+}
+
 export async function apiGet<T>(
 	path: string,
 	developer: string,
 	user: string,
 ): Promise<T> {
-	const res = await fetch(`https://api.music.apple.com${path}`, {
-		headers: {
-			Authorization: `Bearer ${developer}`,
-			'Music-User-Token': user,
-			Origin: ORIGIN,
-			'User-Agent': UA,
-		},
-	});
-	if (!res.ok) {
-		diagnostics.error('api', `${res.status} ${path}`, `storefront/music-user-token rejected`);
-		throw new ApiHttpError(res.status, path);
-	}
-	return (await res.json()) as T;
+	const data = await apiRequest<T>({ path, developer, user, method: 'GET', host: 'api' });
+	return data as T;
 }

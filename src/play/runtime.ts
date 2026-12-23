@@ -127,16 +127,20 @@ export function createMusicRuntime(cfg: RuntimeConfig): MusicRuntime {
 	if (resolved === 'macos-app') {
 		const watcherScript = path.join(cfg.extensionPath, 'bridge', 'macos-music-watcher.js');
 		const helperBinary = path.join(cfg.extensionPath, 'bridge', 'bin', 'macos-music-helper');
-		const backend = new MacMusicAppBackend(watcherScript, helperBinary);
+		const tokens = new TokenManager(cfg.storefront, cfg.devTokenStore, cfg.secrets);
+		const backend = new MacMusicAppBackend(watcherScript, helperBinary, cfg.storefront);
 		const libraryProvider = new MacMusicLibraryProvider(
 			cfg.storefront,
 			cfg.trackCache,
 			cfg.macArtworkCache,
+			tokens,
+			cfg.metadataLanguage,
 		);
 		return {
 			id: 'macos-app',
 			backend,
 			libraryProvider,
+			tokens,
 			dispose: () => {
 				libraryProvider.dispose();
 				backend.dispose();

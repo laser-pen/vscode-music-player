@@ -69,6 +69,9 @@ export class WindowsMusicDaemonBackend implements PlaybackBackend {
 		engineLabel: 'Apple Music Windows 客户端',
 		requiresSignIn: true,
 		supportsLossless: true,
+		supportsLibraryManage: true,
+		supportsCatalogSearch: true,
+		supportsForYou: true,
 	};
 
 	private readonly pushHandlers = new Set<

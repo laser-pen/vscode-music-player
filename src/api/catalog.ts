@@ -1,0 +1,846 @@
+import { diagnostics } from '../diagnostics';
+import type {
+	CatalogAlbum,
+	CatalogArtist,
+	CatalogArtistDetail,
+	CatalogPlaylist,
+	CatalogSearchResult,
+	ForYouData,
+	Library,
+	RecommendationItem,
+	RecommendationSection,
+	Track,
+} from '../core/model';
+import { ApiHttpError, apiRequest, TokenManager } from './tokens';
+
+export interface CatalogClientOptions {
+	tokens: TokenManager;
+	tryUserToken?: () => Promise<string | undefined>;
+	refreshUserToken?: () => Promise<string | undefined>;
+	language?: () => string;
+}
+
+interface Artwork {
+	url?: string;
+}
+
+interface ResourceAttributes {
+	name?: string;
+	artistName?: string;
+	albumName?: string;
+	durationInMillis?: number;
+	artwork?: Artwork;
+	trackNumber?: number;
+	url?: string;
+	curatorName?: string;
+	releaseDate?: string;
+	trackCount?: number;
+	genreNames?: string[];
+	description?: string | { short?: string; standard?: string };
+	playParams?: { catalogId?: string };
+}
+
+interface Resource {
+	id: string;
+	type?: string;
+	attributes?: ResourceAttributes;
+	relationships?: {
+		albums?: { data?: { id?: string }[] };
+		contents?: { data?: Resource[] };
+	};
+}
+
+interface PagedResources {
+	data?: Resource[];
+	next?: string;
+	included?: Resource[];
+}
+
+interface ChartEntry {
+	name?: string;
+	data?: Resource[];
+}
+
+interface ChartsResponse {
+	results?: {
+		songs?: ChartEntry | ChartEntry[];
+		albums?: ChartEntry | ChartEntry[];
+		playlists?: ChartEntry | ChartEntry[];
+	};
+}
+
+interface RecGroup {
+	id?: string;
+	type?: string;
+	attributes?: {
+		title?: string | { stringForDisplay?: string; string?: string };
+	};
+	relationships?: {
+		contents?: { data?: Resource[] };
+	};
+}
+
+interface RecommendationsResponse {
+	data?: RecGroup[];
+	included?: Resource[];
+}
+
+function withLanguage(path: string, language: string | undefined): string {
+	if (!language || language === 'storefront' || /[?&]l=/.test(path)) {
+		return path;
+	}
+	return `${path}${path.includes('?') ? '&' : '?'}l=${encodeURIComponent(language)}`;
+}
+
+function pathOf(next: string): string {
+	if (/^https?:\/\//i.test(next)) {
+		try {
+			const url = new URL(next);
+			return `${url.pathname}${url.search}`;
+		} catch {
+			return next;
+		}
+	}
+	return next;
+}
+
+function normalizeArtwork(url: string | undefined): string | undefined {
+	if (!url) {
+		return undefined;
+	}
+	// Apple's public iTunes API returns fixed pixel sizes; normalize to the same
+	// `{w}x{h}` template the catalog API uses.
+	return url.replace(/\/\d+x\d+/, '/{w}x{h}');
+}
+
+function descriptionOf(
+	description: string | { short?: string; standard?: string } | undefined,
+): string | undefined {
+	if (!description) {
+		return undefined;
+	}
+	if (typeof description === 'string') {
+		return description;
+	}
+	return description.short || description.standard || undefined;
+}
+
+function albumCatalogIdOf(r: Resource): string | undefined {
+	const related = r.relationships?.albums?.data?.[0]?.id;
+	if (related) {
+		return String(related);
+	}
+	const url = r.attributes?.url;
+	if (url) {
+		const match = url.match(/\/album\/[^/]+\/(\d+)/);
+		if (match) {
+			return match[1];
+		}
+	}
+	return undefined;
+}
+
+function mapCatalogSong(r: Resource): Track | undefined {
+	const attrs = r.attributes;
+	if (!r.id || !attrs?.name) {
+		return undefined;
+	}
+	return {
+		id: `cat:${String(r.id)}`,
+		catalogId: String(r.id),
+		title: attrs.name,
+		artist: attrs.artistName ?? '',
+		album: attrs.albumName ?? '',
+		durationMs: attrs.durationInMillis ?? 0,
+		artworkUrl: normalizeArtwork(attrs.artwork?.url),
+		trackNumber: attrs.trackNumber,
+		albumCatalogId: albumCatalogIdOf(r),
+	};
+}
+
+function mapCatalogAlbum(r: Resource): CatalogAlbum | undefined {
+	const attrs = r.attributes;
+	if (!r.id || !attrs?.name) {
+		return undefined;
+	}
+	return {
+		id: String(r.id),
+		title: attrs.name,
+		artist: attrs.artistName ?? '',
+		artworkUrl: normalizeArtwork(attrs.artwork?.url),
+		year: attrs.releaseDate?.slice(0, 4),
+		trackCount: attrs.trackCount,
+	};
+}
+
+function mapCatalogArtist(r: Resource): CatalogArtist | undefined {
+	const attrs = r.attributes;
+	if (!r.id || !attrs?.name) {
+		return undefined;
+	}
+	return {
+		id: String(r.id),
+		name: attrs.name,
+		artworkUrl: normalizeArtwork(attrs.artwork?.url),
+		genres: attrs.genreNames,
+	};
+}
+
+function mapCatalogPlaylist(r: Resource): CatalogPlaylist | undefined {
+	const attrs = r.attributes;
+	if (!r.id || !attrs?.name) {
+		return undefined;
+	}
+	return {
+		id: String(r.id),
+		name: attrs.name,
+		curatorName: attrs.curatorName,
+		description: descriptionOf(attrs.description),
+		artworkUrl: normalizeArtwork(attrs.artwork?.url),
+	};
+}
+
+function normText(value: string | undefined): string {
+	return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ').normalize('NFKC');
+}
+
+function chartOf(entry: ChartEntry | ChartEntry[] | undefined): ChartEntry | undefined {
+	if (!entry) {
+		return undefined;
+	}
+	if (Array.isArray(entry)) {
+		return entry.find((c) => (c.data?.length ?? 0) > 0) ?? entry[0];
+	}
+	return entry;
+}
+
+export class AppleMusicCatalogClient {
+	private readonly tryUserToken?: () => Promise<string | undefined>;
+	private readonly refreshUserToken?: () => Promise<string | undefined>;
+	private readonly language: () => string;
+
+	constructor(opts: CatalogClientOptions) {
+		this.tokens = opts.tokens;
+		this.tryUserToken = opts.tryUserToken;
+		this.refreshUserToken = opts.refreshUserToken;
+		this.language = opts.language ?? (() => 'en-US');
+	}
+
+	private readonly tokens: TokenManager;
+
+	private get storefront(): string {
+		return this.tokens.storefrontId;
+	}
+
+	private async withDev<T>(fn: (dev: string) => Promise<T>): Promise<T> {
+		const dev = await this.tokens.developerToken();
+		try {
+			return await fn(dev);
+		} catch (err) {
+			if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+				this.tokens.invalidateDeveloperToken();
+				const freshDev = await this.tokens.developerToken();
+				return await fn(freshDev);
+			}
+			throw err;
+		}
+	}
+
+	private async withOptionalUser<T>(fn: (dev: string, user?: string) => Promise<T>): Promise<T> {
+		const dev = await this.tokens.developerToken();
+		let user: string | undefined;
+		try {
+			user = await this.tryUserToken?.();
+		} catch {
+			user = undefined;
+		}
+		if (!user || !user.trim()) {
+			user = undefined;
+		}
+		try {
+			return await fn(dev, user);
+		} catch (err) {
+			if (err instanceof ApiHttpError && (err.status === 401 || err.status === 403)) {
+				this.tokens.invalidateDeveloperToken();
+				let freshUser = user;
+				if (user && this.refreshUserToken) {
+					try {
+						freshUser = await this.refreshUserToken();
+					} catch {
+						freshUser = user;
+					}
+					if (!freshUser || !freshUser.trim()) {
+						freshUser = undefined;
+					}
+				}
+				const freshDev = await this.tokens.developerToken();
+				return await fn(freshDev, freshUser);
+			}
+			throw err;
+		}
+	}
+
+	private async requestApiThenAmp<T>(
+		path: string,
+		developer: string,
+		user?: string,
+	): Promise<T | undefined> {
+		try {
+			return await apiRequest<T>({ path, developer, user, method: 'GET', host: 'api' });
+		} catch {
+			return await apiRequest<T>({ path, developer, user, method: 'GET', host: 'amp' });
+		}
+	}
+
+	async search(query: string, limit = 15): Promise<CatalogSearchResult> {
+		const q = query.trim();
+		const empty: CatalogSearchResult = {
+			query: q,
+			songs: [],
+			albums: [],
+			artists: [],
+			playlists: [],
+		};
+		if (!q) {
+			return empty;
+		}
+		const lang = this.language();
+		const hasLang = !!lang && lang !== 'storefront';
+		const basePath = `/v1/catalog/${this.storefront}/search?term=${encodeURIComponent(q)}&types=songs,albums,artists,playlists&limit=${limit}`;
+		const path = withLanguage(basePath, lang);
+		const fetchSearch = async (p: string) =>
+			this.withDev((dev) =>
+				apiRequest<{
+					results?: {
+						songs?: { data?: Resource[] };
+						albums?: { data?: Resource[] };
+						artists?: { data?: Resource[] };
+						playlists?: { data?: Resource[] };
+					};
+				}>({ path: p, developer: dev, method: 'GET', host: 'api' }),
+			);
+
+		try {
+			let body = await fetchSearch(path);
+			let results = body?.results;
+			const countOf = (r: typeof results) =>
+				(r?.songs?.data?.length ?? 0) +
+				(r?.albums?.data?.length ?? 0) +
+				(r?.artists?.data?.length ?? 0) +
+				(r?.playlists?.data?.length ?? 0);
+			if (countOf(results) === 0 && hasLang) {
+				body = await fetchSearch(basePath);
+				results = body?.results;
+			}
+			return {
+				query: q,
+				songs: (results?.songs?.data ?? []).map(mapCatalogSong).filter((t): t is Track => !!t),
+				albums: (results?.albums?.data ?? []).map(mapCatalogAlbum).filter((a): a is CatalogAlbum => !!a),
+				artists: (results?.artists?.data ?? [])
+					.map(mapCatalogArtist)
+					.filter((a): a is CatalogArtist => !!a),
+				playlists: (results?.playlists?.data ?? [])
+					.map(mapCatalogPlaylist)
+					.filter((p): p is CatalogPlaylist => !!p),
+			};
+		} catch (err) {
+			diagnostics.warn(
+				'catalog',
+				`Apple Music catalog search failed, falling back to iTunes Search: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			return await this.searchItunesFallback(q, limit, empty);
+		}
+	}
+
+	private async searchItunesFallback(
+		query: string,
+		limit: number,
+		empty: CatalogSearchResult,
+	): Promise<CatalogSearchResult> {
+		const params = new URLSearchParams({
+			term: query,
+			country: this.storefront || 'us',
+			entity: 'song',
+			limit: String(limit),
+		});
+		try {
+			const res = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+			if (!res.ok) {
+				return empty;
+			}
+			const body = (await res.json()) as {
+				results?: {
+					trackId?: number;
+					trackName?: string;
+					artistName?: string;
+					collectionName?: string;
+					collectionId?: number;
+					trackTimeMillis?: number;
+					trackNumber?: number;
+					artworkUrl100?: string;
+				}[];
+			};
+			const songs: Track[] = [];
+			for (const item of body.results ?? []) {
+				if (item.trackId === undefined || !item.trackName) {
+					continue;
+				}
+				const catalogId = String(item.trackId);
+				songs.push({
+					id: `cat:${catalogId}`,
+					catalogId,
+					title: item.trackName,
+					artist: item.artistName ?? '',
+					album: item.collectionName ?? '',
+					durationMs: item.trackTimeMillis ?? 0,
+					artworkUrl: normalizeArtwork(item.artworkUrl100),
+					trackNumber: item.trackNumber,
+					albumCatalogId: item.collectionId !== undefined ? String(item.collectionId) : undefined,
+				});
+			}
+			return { ...empty, songs };
+		} catch {
+			return empty;
+		}
+	}
+
+	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
+		const lang = this.language();
+		const encodedId = encodeURIComponent(catalogId);
+		const basePath =
+			kind === 'album'
+				? `/v1/catalog/${this.storefront}/albums/${encodedId}/tracks?limit=100`
+				: `/v1/catalog/${this.storefront}/playlists/${encodedId}/tracks?limit=100`;
+		const tracks = await this.withOptionalUser(async (dev, user) => {
+			const out: Track[] = [];
+			let next: string | undefined = withLanguage(basePath, lang);
+			for (let pageIndex = 0; pageIndex < 2 && next; pageIndex += 1) {
+				const page: PagedResources | undefined = await apiRequest<PagedResources>({
+					path: pathOf(next),
+					developer: dev,
+					user,
+					method: 'GET',
+					host: 'api',
+				});
+				for (const row of page?.data ?? []) {
+					const track = mapCatalogSong(row);
+					if (track) {
+						out.push(track);
+					}
+					if (out.length >= 200) {
+						return out;
+					}
+				}
+				next = page?.next ? pathOf(page.next) : undefined;
+			}
+			return out;
+		});
+		return tracks ?? [];
+	}
+
+	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
+		const lang = this.language();
+		const basePath = `/v1/catalog/${this.storefront}/artists/${encodeURIComponent(catalogId)}?views=top-songs,full-albums`;
+		const path = withLanguage(basePath, lang);
+		const body = await this.withDev((dev) =>
+			apiRequest<{
+				data?: {
+					id?: string;
+					type?: string;
+					attributes?: ResourceAttributes;
+					views?: {
+						'top-songs'?: { data?: Resource[] };
+						'full-albums'?: { data?: Resource[] };
+					};
+				}[];
+			}>({ path, developer: dev, method: 'GET', host: 'api' }),
+		);
+		const artist = body?.data?.[0];
+		const attrs = artist?.attributes;
+		return {
+			id: String(artist?.id ?? catalogId),
+			name: attrs?.name ?? '',
+			artworkUrl: normalizeArtwork(attrs?.artwork?.url),
+			genres: attrs?.genreNames,
+			topSongs: (artist?.views?.['top-songs']?.data ?? [])
+				.map(mapCatalogSong)
+				.filter((t): t is Track => !!t),
+			albums: (artist?.views?.['full-albums']?.data ?? [])
+				.map(mapCatalogAlbum)
+				.filter((a): a is CatalogAlbum => !!a),
+		};
+	}
+
+	async loadForYou(libraryHint?: Library): Promise<ForYouData> {
+		const lang = this.language();
+		const hasUser = !!(await this.tryUserToken?.().catch(() => undefined));
+		const [recResult, chartResult] = await Promise.allSettled([
+			hasUser ? this.loadPersonalized(lang) : Promise.resolve({ sections: [], recent: undefined }),
+			this.loadCharts(lang),
+		]);
+
+		let recSections: RecommendationSection[] = [];
+		let recentSection: RecommendationSection | undefined;
+		if (recResult.status === 'fulfilled') {
+			recSections = recResult.value.sections;
+			recentSection = recResult.value.recent;
+		} else {
+			diagnostics.warn('catalog', 'personalized recommendations unavailable, using editorial charts');
+		}
+
+		let chartSections: RecommendationSection[] = [];
+		if (chartResult.status === 'fulfilled') {
+			chartSections = chartResult.value;
+		} else {
+			diagnostics.warn('catalog', 'Apple Music charts unavailable');
+		}
+
+		const personalized = recSections.length > 0 || !!recentSection;
+		const ordered: RecommendationSection[] = [];
+		if (personalized) {
+			ordered.push(...recSections);
+			if (recentSection) {
+				ordered.push(recentSection);
+			}
+		} else if (libraryHint?.artists?.length) {
+			ordered.push(...(await this.loadTasteFallback(libraryHint, lang)));
+		}
+		ordered.push(...chartSections);
+
+		return {
+			sections: dedupeSections(ordered),
+			fetchedAt: Date.now(),
+			personalized,
+		};
+	}
+
+	private async loadPersonalized(lang: string): Promise<{
+		sections: RecommendationSection[];
+		recent?: RecommendationSection;
+	}> {
+		const [recs, recent] = await Promise.allSettled([
+			this.fetchPersonalizedShelves(lang),
+			this.fetchRecentPlayed(lang),
+		]);
+		return {
+			sections: recs.status === 'fulfilled' ? recs.value : [],
+			recent: recent.status === 'fulfilled' ? recent.value : undefined,
+		};
+	}
+
+	private async fetchPersonalizedShelves(lang: string): Promise<RecommendationSection[]> {
+		const path = withLanguage('/v1/me/recommendations?limit=12', lang);
+		const body = await this.withOptionalUser(async (dev, user) => {
+			if (!user) {
+				return undefined;
+			}
+			return await this.requestApiThenAmp<RecommendationsResponse>(path, dev, user);
+		});
+		if (!body) {
+			return [];
+		}
+		const included = new Map<string, Resource>();
+		for (const item of body.included ?? []) {
+			if (item.type && item.id) {
+				included.set(`${item.type}:${item.id}`, item);
+			}
+		}
+		const sections: RecommendationSection[] = [];
+		for (let i = 0; i < (body.data ?? []).length && sections.length < 4; i += 1) {
+			const group = body.data![i];
+			const rawContents = group.relationships?.contents?.data ?? [];
+			if (!Array.isArray(rawContents) || !rawContents.length) {
+				continue;
+			}
+			const items: RecommendationItem[] = [];
+			const seen = new Set<string>();
+			for (const raw of rawContents) {
+				const type = String(raw.type ?? '');
+				const resolved =
+					!raw.attributes && raw.type && raw.id
+						? included.get(`${raw.type}:${raw.id}`) ?? raw
+						: raw;
+				const fullType = String(resolved.type ?? type);
+				if (
+					fullType !== 'playlists' &&
+					fullType !== 'albums' &&
+					fullType !== 'library-playlists' &&
+					fullType !== 'library-albums'
+				) {
+					continue;
+				}
+				const attrs = resolved.attributes;
+				if (!attrs?.name || !resolved.id) {
+					continue;
+				}
+				const id = String(resolved.id);
+				const key = `${fullType}:${id}`;
+				if (seen.has(key)) {
+					continue;
+				}
+				seen.add(key);
+				const isPlaylist = fullType === 'playlists' || fullType === 'library-playlists';
+				const isLibrary =
+					fullType === 'library-playlists' ||
+					fullType === 'library-albums' ||
+					id.startsWith('p.') ||
+					id.startsWith('l.');
+				items.push({
+					kind: isPlaylist ? 'playlist' : 'album',
+					id,
+					isLibrary,
+					title: attrs.name,
+					subtitle: isPlaylist
+						? attrs.curatorName || attrs.artistName || (isLibrary ? '资料库歌单' : 'Apple Music 歌单')
+						: attrs.artistName || '专辑',
+					artworkUrl: normalizeArtwork(attrs.artwork?.url),
+					description: descriptionOf(attrs.description),
+				});
+			}
+			if (!items.length) {
+				continue;
+			}
+			const rawTitle = group.attributes?.title;
+			const title =
+				(typeof rawTitle === 'string'
+					? rawTitle
+					: rawTitle?.stringForDisplay || rawTitle?.string || '') || '为你推荐';
+			sections.push({
+				id: `rec-${group.id ?? i}`,
+				title,
+				layout: 'shelf',
+				items: items.slice(0, 12),
+			});
+		}
+		return sections;
+	}
+
+	private async fetchRecentPlayed(lang: string): Promise<RecommendationSection | undefined> {
+		const path = withLanguage('/v1/me/recent/played/tracks?limit=16', lang);
+		const body = await this.withOptionalUser(async (dev, user) => {
+			if (!user) {
+				return undefined;
+			}
+			return await this.requestApiThenAmp<PagedResources>(path, dev, user);
+		});
+		if (!body?.data?.length) {
+			return undefined;
+		}
+		const seen = new Set<string>();
+		const items: RecommendationItem[] = [];
+		for (const row of body.data) {
+			const track = mapCatalogSong(row);
+			if (!track?.catalogId) {
+				continue;
+			}
+			const key = track.catalogId;
+			if (seen.has(key)) {
+				continue;
+			}
+			seen.add(key);
+			items.push({
+				kind: 'song',
+				id: track.id,
+				title: track.title,
+				subtitle: track.artist,
+				artworkUrl: track.artworkUrl,
+				track,
+			});
+		}
+		if (items.length < 3) {
+			return undefined;
+		}
+		return {
+			id: 'recent-played',
+			title: '最近常听',
+			layout: 'songs',
+			items: items.slice(0, 16),
+		};
+	}
+
+	private async loadCharts(lang: string): Promise<RecommendationSection[]> {
+		const path = withLanguage(
+			`/v1/catalog/${this.storefront}/charts?types=songs,albums,playlists&limit=16`,
+			lang,
+		);
+		let body: ChartsResponse | undefined;
+		try {
+			body = await this.withDev((dev) =>
+				apiRequest<ChartsResponse>({ path, developer: dev, method: 'GET', host: 'api' }),
+			);
+		} catch (err) {
+			diagnostics.warn(
+				'catalog',
+				`Apple Music charts failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			return [];
+		}
+		const results = body?.results;
+		const sections: RecommendationSection[] = [];
+
+		const songsChart = chartOf(results?.songs);
+		const songs = (songsChart?.data ?? [])
+			.map(mapCatalogSong)
+			.filter((t): t is Track => !!t)
+			.slice(0, 12);
+		if (songs.length) {
+			sections.push({
+				id: 'charts-songs',
+				title: songsChart?.name || 'Apple Music 推荐歌曲',
+				subtitle: '热门单曲',
+				layout: 'songs',
+				items: songs.map((track) => ({
+					kind: 'song',
+					id: track.id,
+					title: track.title,
+					subtitle: track.artist,
+					artworkUrl: track.artworkUrl,
+					track,
+				})),
+			});
+		}
+
+		const playlistsChart = chartOf(results?.playlists);
+		const playlists = (playlistsChart?.data ?? [])
+			.map(mapCatalogPlaylist)
+			.filter((p): p is CatalogPlaylist => !!p)
+			.slice(0, 12);
+		if (playlists.length) {
+			sections.push({
+				id: 'charts-playlists',
+				title: playlistsChart?.name || 'Apple Music 精选歌单',
+				subtitle: '编辑推荐歌单',
+				layout: 'shelf',
+				items: playlists.map((playlist) => ({
+					kind: 'playlist',
+					id: playlist.id,
+					title: playlist.name,
+					subtitle: playlist.curatorName || 'Apple Music',
+					artworkUrl: playlist.artworkUrl,
+					description: playlist.description,
+				})),
+			});
+		}
+
+		const albumsChart = chartOf(results?.albums);
+		const albums = (albumsChart?.data ?? [])
+			.map(mapCatalogAlbum)
+			.filter((a): a is CatalogAlbum => !!a)
+			.slice(0, 10);
+		if (albums.length) {
+			sections.push({
+				id: 'charts-albums',
+				title: albumsChart?.name || '热门专辑',
+				subtitle: '精选专辑',
+				layout: 'shelf',
+				items: albums.map((album) => ({
+					kind: 'album',
+					id: album.id,
+					title: album.title,
+					subtitle: album.artist || '专辑',
+					artworkUrl: album.artworkUrl,
+				})),
+			});
+		}
+		return sections;
+	}
+
+	private async loadTasteFallback(libraryHint: Library, lang: string): Promise<RecommendationSection[]> {
+		const topArtists = [...(libraryHint.artists ?? [])]
+			.filter((a) => a.name?.trim() && a.trackCount > 0)
+			.sort((a, b) => b.trackCount - a.trackCount)
+			.slice(0, 3);
+		if (!topArtists.length) {
+			return [];
+		}
+		const results = await Promise.allSettled(
+			topArtists.map((artist) => this.search(artist.name, 8)),
+		);
+		const libraryKeys = new Set(
+			(libraryHint.songs ?? []).map((s) => `${normText(s.title)}|${normText(s.artist)}`),
+		);
+		const seenSongs = new Set<string>();
+		const songs: Track[] = [];
+		const seenPlaylists = new Set<string>();
+		const playlists: CatalogPlaylist[] = [];
+		for (const result of results) {
+			if (result.status !== 'fulfilled') {
+				continue;
+			}
+			for (const song of result.value.songs) {
+				const key = `${normText(song.title)}|${normText(song.artist)}`;
+				if (libraryKeys.has(key) || seenSongs.has(song.id)) {
+					continue;
+				}
+				seenSongs.add(song.id);
+				songs.push(song);
+			}
+			for (const playlist of result.value.playlists) {
+				if (seenPlaylists.has(playlist.id)) {
+					continue;
+				}
+				seenPlaylists.add(playlist.id);
+				playlists.push(playlist);
+			}
+		}
+		const sections: RecommendationSection[] = [];
+		if (songs.length) {
+			sections.push({
+				id: 'taste-songs',
+				title: '根据你的资料库推荐',
+				layout: 'songs',
+				items: songs.slice(0, 20).map((track) => ({
+					kind: 'song' as const,
+					id: track.id,
+					title: track.title,
+					subtitle: track.artist,
+					artworkUrl: track.artworkUrl,
+					track,
+				})),
+			});
+		}
+		if (playlists.length) {
+			sections.push({
+				id: 'taste-playlists',
+				title: '为你精选的艺人歌单',
+				layout: 'shelf',
+				items: playlists.slice(0, 12).map((playlist) => ({
+					kind: 'playlist' as const,
+					id: playlist.id,
+					title: playlist.name,
+					subtitle: playlist.curatorName || 'Apple Music',
+					artworkUrl: playlist.artworkUrl,
+					description: playlist.description,
+				})),
+			});
+		}
+		void lang;
+		return sections;
+	}
+}
+
+function dedupeSections(sections: RecommendationSection[]): RecommendationSection[] {
+	const seenSections = new Set<string>();
+	const seenItems = new Set<string>();
+	const out: RecommendationSection[] = [];
+	for (const section of sections) {
+		if (seenSections.has(section.id)) {
+			continue;
+		}
+		const items: RecommendationItem[] = [];
+		for (const item of section.items) {
+			const key = `${item.kind}:${item.id}`;
+			if (seenItems.has(key)) {
+				continue;
+			}
+			seenItems.add(key);
+			items.push(item);
+		}
+		if (!items.length) {
+			continue;
+		}
+		seenSections.add(section.id);
+		out.push({ ...section, items });
+	}
+	return out;
+}

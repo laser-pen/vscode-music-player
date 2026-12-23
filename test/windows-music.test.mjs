@@ -214,7 +214,9 @@ describe('WindowsMusicBackend', () => {
 		assert.deepEqual(h.bridge.ops('playTrack')[0].params, {
 			catalogId: 'cat1',
 			title: 'Song 1',
+			artist: 'Artist 1',
 			album: 'Album 1',
+			albumCatalogId: '',
 			trackNumber: 1,
 			storefront: 'jp',
 		});
@@ -931,7 +933,9 @@ describe('WindowsMusicBackend', () => {
 
 	it('fast-skips multiple same-album steps via SMTC next without calling playTrack', async () => {
 		const h = createHarness();
-		const tracks = [1, 2, 3, 4].map((n) => track(n, { album: 'Shared Album' }));
+		const tracks = [1, 2, 3, 4].map((n) =>
+			track(n, { album: 'Shared Album', artist: 'Shared Artist' }),
+		);
 		const target = tracks[3];
 		await primeManaged(h, tracks, 1, 'off');
 		h.bridge.replace('next', (params, count) =>
@@ -957,7 +961,9 @@ describe('WindowsMusicBackend', () => {
 
 	it('falls back to playTrack when a same-album multi-step SMTC skip lands on the wrong track', async () => {
 		const h = createHarness();
-		const tracks = [1, 2, 3, 4].map((n) => track(n, { album: 'Shared Album' }));
+		const tracks = [1, 2, 3, 4].map((n) =>
+			track(n, { album: 'Shared Album', artist: 'Shared Artist' }),
+		);
 		const target = tracks[3];
 		await primeManaged(h, tracks, 1, 'off');
 		h.bridge.replace('next', () =>
@@ -1025,7 +1031,9 @@ describe('WindowsMusicBackend', () => {
 		assert.deepEqual(call.params, {
 			catalogId: 'cat1',
 			title: 'Song 1',
+			artist: 'Artist 1',
 			album: 'A Custom Album',
+			albumCatalogId: '',
 			trackNumber: 1,
 			storefront: 'jp',
 		});
@@ -1103,6 +1111,168 @@ describe('WindowsMusicBackend', () => {
 		);
 		const snap = await h.backend.snapshot();
 		assert.deepEqual(snap, { state: undefined, stateCode: 10 });
+	});
+
+	it('passes artist and albumCatalogId to playTrack for strict bridge identity', async () => {
+		const h = createHarness();
+		const target = track(1, {
+			title: 'Skyfall',
+			artist: 'Adele',
+			album: 'Skyfall - Single',
+			albumCatalogId: '566322358',
+		});
+		h.bridge.replace('playTrack', (params) =>
+			rawState({
+				ok: true,
+				title: params.title,
+				artist: params.artist,
+				album: params.album,
+				status: 'Playing',
+				positionMs: 0,
+				durationMs: target.durationMs,
+			}),
+		);
+
+		await h.backend.setQueue([target], 0);
+
+		const call = h.bridge.ops('playTrack')[0];
+		assert.ok(call);
+		assert.equal(call.params.artist, 'Adele');
+		assert.equal(call.params.albumCatalogId, '566322358');
+		assert.deepEqual(call.params, {
+			catalogId: target.catalogId,
+			title: 'Skyfall',
+			artist: 'Adele',
+			album: 'Skyfall - Single',
+			albumCatalogId: '566322358',
+			trackNumber: 1,
+			storefront: 'jp',
+		});
+	});
+
+	it('jump() does not fast-skip identically named albums by different artists', async () => {
+		const h = createHarness();
+		const adele = track(1, {
+			id: 'cat:566322365',
+			catalogId: '566322365',
+			title: 'Skyfall',
+			artist: 'Adele',
+			album: 'Skyfall - Single',
+			trackNumber: 1,
+			albumCatalogId: '566322358',
+		});
+		const damiano = track(2, {
+			id: 'cat:940908629',
+			catalogId: '940908629',
+			title: 'Skyfall (feat. Minah)',
+			artist: 'Damiano',
+			album: 'Skyfall - Single',
+			trackNumber: 2,
+			albumCatalogId: '940908626',
+		});
+		await primeManaged(h, [adele, damiano], 0, 'off');
+		h.bridge.replace('playTrack', (params) =>
+			rawState({
+				ok: true,
+				title: params.title,
+				artist: params.artist,
+				album: params.album,
+				status: 'Playing',
+				positionMs: 0,
+				durationMs: damiano.durationMs,
+			}),
+		);
+
+		await h.backend.jump(1);
+
+		assert.equal(h.bridge.ops('next').length, 0);
+		assert.equal(h.bridge.ops('previous').length, 0);
+		assert.equal(h.bridge.ops('playTrack').length, 1);
+		assert.equal(h.bridge.ops('playTrack')[0].params.catalogId, damiano.catalogId);
+		assert.equal(h.bridge.ops('playTrack')[0].params.artist, 'Damiano');
+		assert.equal(h.bridge.ops('playTrack')[0].params.albumCatalogId, '940908626');
+		assert.equal(h.pushes.at(-1).state.index, 1);
+		assert.equal(h.pushes.at(-1).state.title, damiano.title);
+	});
+
+	it('jump() does not fast-skip same-titled albums by different artists without albumCatalogId', async () => {
+		const h = createHarness();
+		const adele = track(1, {
+			id: 'cat:566322365',
+			catalogId: '566322365',
+			title: 'Skyfall',
+			artist: 'Adele',
+			album: 'Skyfall - Single',
+			trackNumber: 1,
+		});
+		const damiano = track(2, {
+			id: 'cat:940908629',
+			catalogId: '940908629',
+			title: 'Skyfall (feat. Minah)',
+			artist: 'Damiano',
+			album: 'Skyfall - Single',
+			trackNumber: 2,
+		});
+		await primeManaged(h, [adele, damiano], 0, 'off');
+		h.bridge.replace('playTrack', (params) =>
+			rawState({
+				ok: true,
+				title: params.title,
+				artist: params.artist,
+				album: params.album,
+				status: 'Playing',
+				positionMs: 0,
+				durationMs: damiano.durationMs,
+			}),
+		);
+
+		await h.backend.jump(1);
+
+		assert.equal(h.bridge.ops('next').length, 0);
+		assert.equal(h.bridge.ops('playTrack').length, 1);
+		assert.equal(h.bridge.ops('playTrack')[0].params.catalogId, damiano.catalogId);
+		assert.equal(h.pushes.at(-1).state.index, 1);
+	});
+
+	it('keeps a track managed when cross-language playTrack navigation and duration are verified', async () => {
+		const h = createHarness();
+		const tracks = [
+			track(1, { id: 'i.w1', catalogId: 'cat.w1', title: 'Problem' }),
+			track(2, { id: 'i.w2', catalogId: 'cat.w2', title: 'Bang Bang' }),
+			track(3, {
+				id: 'i.w3',
+				catalogId: 'cat.w3',
+				title: 'Break Free',
+				artist: 'Ariana Grande',
+				album: 'My Everything',
+				trackNumber: 3,
+				durationMs: 214000,
+			}),
+		];
+		const target = tracks[2];
+		h.bridge.replace('playTrack', () =>
+			rawState({
+				ok: true,
+				status: 'Playing',
+				title: 'ブレイク・フリー (feat. Zedd)',
+				artist: 'Ariana Grande',
+				album: 'My Everything',
+				positionMs: 0,
+				durationMs: 214000,
+				navigated: true,
+				targetIdx: 2,
+				landedIdx: 2,
+			}),
+		);
+
+		await h.backend.setQueue(tracks, 2);
+
+		assert.equal(h.backend.activeTrackId, target.id);
+		assert.equal(h.backend.currentIndex, 2);
+		assert.equal(h.backend.wasPlayingManagedTrack, true);
+		assert.equal(h.pushes.at(-1).state.index, 2);
+		assert.equal(h.pushes.at(-1).state.trackId, target.id);
+		assert.equal(h.pushes.at(-1).state.title, target.title);
 	});
 });
 

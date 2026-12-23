@@ -294,6 +294,9 @@ export class MusicKitBackend implements PlaybackBackend {
 			engineLabel: origin,
 			requiresSignIn: true,
 			supportsLossless: false,
+			supportsLibraryManage: false,
+			supportsCatalogSearch: false,
+			supportsForYou: false,
 		};
 		this.bridge.onPush((payload) => {
 			try {

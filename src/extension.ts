@@ -8,6 +8,7 @@ import type { TokenManager } from './api/tokens';
 import {
 	LIBRARY_SCHEMA,
 	type AudioTier,
+	type ForYouData,
 	type Library,
 	type NowPlaying,
 	type PlayContext,
@@ -55,7 +56,15 @@ const WINDOW_ID = crypto.randomBytes(6).toString('hex');
 
 interface SavedViewState {
 	page?: string;
-	detail?: { kind: 'album' | 'playlist' | 'artist'; id?: string; name?: string; label: string } | null;
+	detail?: {
+		kind: 'album' | 'playlist' | 'artist' | 'catalog-album' | 'catalog-playlist' | 'catalog-artist';
+		id?: string;
+		name?: string;
+		label: string;
+		artworkUrl?: string;
+		subtitle?: string;
+		isLibrary?: boolean;
+	} | null;
 	detailFrom?: string;
 	scrollTop?: number;
 	cfPos?: number;
@@ -87,8 +96,11 @@ let isProbeMode = false;
 let library: Library | undefined;
 let lastState: NowPlaying | undefined;
 let backendAuthOk = false;
+let forYouCache: { data: ForYouData; fetchedAt: number } | undefined;
+let pendingLibraryRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 const LIBRARY_TTL_MS = 24 * 60 * 60 * 1000;
+const FOR_YOU_TTL_MS = 10 * 60_000;
 let needsRefreshOnOpen = false;
 let authWatcher: ReturnType<typeof setInterval> | undefined;
 let resumePromise: Promise<void> | undefined;
@@ -216,6 +228,10 @@ function readBackendMode(): BackendMode {
 	return raw === 'browser' || raw === 'macos-app' || raw === 'windows-app' ? raw : 'auto';
 }
 
+function currentMetadataLanguage(): string {
+	return vscode.workspace.getConfiguration('music').get<string>('metadataLanguage', 'en-US') || 'en-US';
+}
+
 function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	stopAuthWatcher();
 	stopPlayingWatchdog();
@@ -223,6 +239,11 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 		clearTimeout(pendingSkipTimer);
 		pendingSkipTimer = undefined;
 	}
+	if (pendingLibraryRefreshTimer) {
+		clearTimeout(pendingLibraryRefreshTimer);
+		pendingLibraryRefreshTimer = undefined;
+	}
+	forYouCache = undefined;
 	unsubBackendPush?.();
 	unsubBackendPush = undefined;
 	unsubQueueSync?.();
@@ -505,6 +526,10 @@ export function activate(context: vscode.ExtensionContext): void {
 					clearTimeout(pendingSkipTimer);
 					pendingSkipTimer = undefined;
 				}
+				if (pendingLibraryRefreshTimer) {
+					clearTimeout(pendingLibraryRefreshTimer);
+					pendingLibraryRefreshTimer = undefined;
+				}
 				unsubBackendPush?.();
 				unsubQueueSync?.();
 				unsubLibraryUpdated?.();
@@ -595,6 +620,10 @@ export function deactivate(): void {
 	if (pendingSkipTimer) {
 		clearTimeout(pendingSkipTimer);
 		pendingSkipTimer = undefined;
+	}
+	if (pendingLibraryRefreshTimer) {
+		clearTimeout(pendingLibraryRefreshTimer);
+		pendingLibraryRefreshTimer = undefined;
 	}
 	panel?.dispose();
 	cache?.lyrics.flush();
@@ -715,6 +744,11 @@ async function signOut(): Promise<void> {
 		report(e);
 	}
 	library = undefined;
+	forYouCache = undefined;
+	if (pendingLibraryRefreshTimer) {
+		clearTimeout(pendingLibraryRefreshTimer);
+		pendingLibraryRefreshTimer = undefined;
+	}
 	backendAuthOk = false;
 	queue.reset([], 0, false);
 	saveSession({ wasAuthorized: false, avatarUrl: undefined });
@@ -798,6 +832,19 @@ function postAuthMessage(auth: AuthState): void {
 	void panel?.webview.postMessage({ type: 'auth', auth, settings: settingsSnapshot() });
 }
 
+function scheduleLibraryRefresh(delayMs = 3500): void {
+	if (pendingLibraryRefreshTimer) {
+		clearTimeout(pendingLibraryRefreshTimer);
+	}
+	pendingLibraryRefreshTimer = setTimeout(() => {
+		pendingLibraryRefreshTimer = undefined;
+		void refreshLibrary();
+	}, delayMs);
+	if (typeof pendingLibraryRefreshTimer.unref === 'function') {
+		pendingLibraryRefreshTimer.unref();
+	}
+}
+
 async function pushAuth(): Promise<void> {
 	const live: AuthState = (await backend?.authState()) ?? { authorized: false, running: false };
 	if (live.running && live.authorized) {
@@ -850,6 +897,11 @@ function settingsSnapshot(): SettingsSnapshot {
 		origin: backend?.capabilities.engineLabel ?? MUSICKIT_ORIGIN,
 		backendMode: readBackendMode(),
 		backendId: runtime?.id ?? 'browser',
+		capabilities: {
+			libraryManage: !!backend?.capabilities.supportsLibraryManage,
+			catalogSearch: !!backend?.capabilities.supportsCatalogSearch,
+			forYou: !!backend?.capabilities.supportsForYou,
+		},
 		backendOptions: [
 			{
 				value: 'auto',
@@ -899,6 +951,11 @@ interface SettingsSnapshot {
 	origin: string;
 	backendMode: BackendMode;
 	backendId: 'browser' | 'macos-app' | 'windows-app';
+	capabilities: {
+		libraryManage: boolean;
+		catalogSearch: boolean;
+		forYou: boolean;
+	};
 	backendOptions: { value: BackendMode; label: string; available?: boolean }[];
 	library?: { songs: number; albums: number; playlists: number; fetchedAt: number };
 	failures: { at: number; scope: string; message: string }[];
@@ -954,6 +1011,170 @@ function fetchCatalogTraitsInBackground(catalogId: string): void {
 
 function normalizeMatchText(value: string | undefined): string {
 	return (value ?? '').trim().toLowerCase().normalize('NFKC');
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function preferLibraryTrack(track: Track): Track {
+	const songs = library?.songs;
+	if (!songs?.length) {
+		return track;
+	}
+	const catalogId = track.catalogId ?? (track.id.startsWith('cat:') ? track.id.slice(4) : undefined);
+	let match = catalogId ? songs.find((s) => s.catalogId === catalogId) : undefined;
+	if (!match) {
+		const title = normalizeMatchText(track.title);
+		const artist = normalizeMatchText(track.artist);
+		if (title) {
+			match = songs.find(
+				(s) => normalizeMatchText(s.title) === title && normalizeMatchText(s.artist) === artist,
+			);
+		}
+	}
+	if (!match) {
+		return track;
+	}
+	return {
+		...match,
+		catalogId: match.catalogId ?? track.catalogId ?? catalogId,
+		albumCatalogId: match.albumCatalogId ?? track.albumCatalogId,
+		artworkUrl: match.artworkUrl ?? track.artworkUrl,
+	};
+}
+
+async function fetchCatalogCollectionTracks(
+	kind: 'album' | 'playlist',
+	id: string,
+	isLibrary?: boolean,
+): Promise<Track[]> {
+	if (!source) {
+		return [];
+	}
+	if (isLibrary) {
+		return await source.tracksOf(kind, id);
+	}
+	const lang = currentMetadataLanguage();
+	const catKey = `cat:${kind}:${id}:${lang}`;
+	const cached = cache?.tracks.get(catKey);
+	if (cached) {
+		return cached;
+	}
+	const tracks = (await source.catalogTracksOf?.(kind, id)) ?? [];
+	if (cache) {
+		cache.tracks.set(catKey, tracks);
+	}
+	return tracks;
+}
+
+function applyOptimisticLibraryAdd(track: Track, catalogId: string, libraryId?: string): void {
+	if (!library) {
+		return;
+	}
+	const newTrack: Track = {
+		...track,
+		id: libraryId || track.id || `cat:${catalogId}`,
+		catalogId: catalogId || track.catalogId,
+	};
+	const songs = [...library.songs];
+	const titleNorm = normalizeMatchText(newTrack.title);
+	const artistNorm = normalizeMatchText(newTrack.artist);
+	const alreadyPresent = songs.some(
+		(song) =>
+			song.id === newTrack.id ||
+			(!!newTrack.catalogId && song.catalogId === newTrack.catalogId) ||
+			(!!titleNorm &&
+				normalizeMatchText(song.title) === titleNorm &&
+				normalizeMatchText(song.artist) === artistNorm),
+	);
+	if (alreadyPresent) {
+		return;
+	}
+	songs.push(newTrack);
+	songs.sort((a, b) => a.title.localeCompare(b.title));
+	const albums = library.albums.map((album) => ({ ...album }));
+	assignPrimaryArtists(albums, songs);
+	const artists = deriveArtists(albums, songs);
+	const nextLibrary: Library = {
+		...library,
+		songs,
+		albums,
+		artists,
+		fetchedAt: Date.now(),
+	};
+	library = nextLibrary;
+	void writeJsonFileAtomic(libraryFile(), nextLibrary);
+	void panel?.webview.postMessage({ type: 'library', library: nextLibrary });
+}
+
+function applyOptimisticLibraryRemove(
+	resolvedSongId: string,
+	meta: { catalogId?: string; title?: string; artist?: string },
+): void {
+	if (!library) {
+		return;
+	}
+	const matchesRemoved = (song: Track) =>
+		song.id === resolvedSongId || (!!meta.catalogId && song.catalogId === meta.catalogId);
+	const removedSongs = library.songs.filter(matchesRemoved);
+	const nextSongs = library.songs.filter((song) => !matchesRemoved(song));
+	const albumMatchesSong = (albumTitle: string, albumArtist: string, song: Track): boolean => {
+		const titleNorm = normalizeMatchText(song.album);
+		if (!titleNorm || normalizeMatchText(albumTitle) !== titleNorm) {
+			return false;
+		}
+		const albumArtistNorm = normalizeMatchText(albumArtist);
+		if (!albumArtistNorm) {
+			return true;
+		}
+		return (
+			normalizeMatchText(song.artist) === albumArtistNorm ||
+			normalizeMatchText(song.primaryArtist) === albumArtistNorm
+		);
+	};
+	const affectedAlbumIds: string[] = [];
+	const nextAlbums: Library['albums'] = [];
+	for (const album of library.albums) {
+		const matchingRemoved = removedSongs.filter((song) =>
+			albumMatchesSong(album.title, album.artist, song),
+		);
+		if (!matchingRemoved.length) {
+			nextAlbums.push({ ...album });
+			continue;
+		}
+		affectedAlbumIds.push(album.id);
+		const remainingSongs = nextSongs.filter((song) => albumMatchesSong(album.title, album.artist, song));
+		if (!remainingSongs.length) {
+			continue;
+		}
+		nextAlbums.push({
+			...album,
+			trackCount: Math.max(remainingSongs.length, Math.max(0, album.trackCount - matchingRemoved.length)),
+		});
+	}
+	const lang = currentMetadataLanguage();
+	for (const albumId of affectedAlbumIds) {
+		cache?.tracks.delete(`album:${albumId}:${lang}`);
+		cache?.tracks.delete(`mac:album:${albumId}`);
+	}
+	for (const song of removedSongs) {
+		if (song.albumCatalogId) {
+			cache?.tracks.delete(`cat:album:${song.albumCatalogId}:${lang}`);
+		}
+	}
+	const cleanedAlbums = enrichAndCleanAlbums(nextAlbums, nextSongs);
+	assignPrimaryArtists(cleanedAlbums, nextSongs);
+	const nextLibrary: Library = {
+		...library,
+		songs: nextSongs,
+		albums: cleanedAlbums,
+		artists: deriveArtists(cleanedAlbums, nextSongs),
+		fetchedAt: Date.now(),
+	};
+	library = nextLibrary;
+	void writeJsonFileAtomic(libraryFile(), nextLibrary);
+	void panel?.webview.postMessage({ type: 'library', library: nextLibrary });
 }
 
 function enrichClientTrack(track: Track): Track {
@@ -1725,7 +1946,33 @@ type InboundMessage =
 	| { type: 'shuffle'; enabled: boolean }
 	| { type: 'syncState' }
 	| { type: 'viewState'; state: SavedViewState }
-	| { type: 'jump'; index: number };
+	| { type: 'jump'; index: number }
+	| { type: 'catalogSearch'; query: string; requestId: number }
+	| { type: 'loadForYou'; force?: boolean }
+	| { type: 'catalogTracks'; kind: 'album' | 'playlist'; id: string; isLibrary?: boolean }
+	| {
+			type: 'playCatalogCollection';
+			kind: 'album' | 'playlist';
+			id: string;
+			title: string;
+			isLibrary?: boolean;
+			shuffled?: boolean;
+	  }
+	| { type: 'catalogArtist'; id: string }
+	| {
+			type: 'addToLibrary';
+			kind: 'song' | 'album' | 'playlist';
+			catalogId: string;
+			label?: string;
+			track?: Track;
+	  }
+	| {
+			type: 'removeFromLibrary';
+			songId: string;
+			catalogId?: string;
+			title?: string;
+			artist?: string;
+	  };
 
 async function handleMessage(message: InboundMessage, context: vscode.ExtensionContext): Promise<void> {
 	if (!backend || !panel) {
@@ -1818,6 +2065,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			cache?.tracks.clear();
 			cache?.covers.clear();
 			cache?.macArtwork.clear();
+			forYouCache = undefined;
 			void pushAuth();
 			return;
 		}
@@ -1924,8 +2172,13 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			return playContext({ label: message.name, tracks: songs, startIndex: 0 }, message.shuffled);
 		}
 		case 'playTrack': {
-			const index = message.tracks.findIndex((t) => t.id === message.trackId);
-			return playContext({ label: message.label, tracks: message.tracks, startIndex: Math.max(0, index) });
+			const tracks = message.tracks.map(preferLibraryTrack);
+			const index = tracks.findIndex(
+				(t) =>
+					t.id === message.trackId ||
+					(!!t.catalogId && message.trackId === 'cat:' + t.catalogId),
+			);
+			return playContext({ label: message.label, tracks, startIndex: Math.max(0, index) });
 		}
 		case 'playAlbum': {
 			if (!source) {
@@ -1940,6 +2193,251 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			}
 			const tracks = await source.tracksOf('playlist', message.playlistId);
 			return playContext({ label: message.title, tracks, startIndex: 0 }, message.shuffled);
+		}
+		case 'catalogSearch': {
+			const activeSource = source;
+			if (!backend.capabilities.supportsCatalogSearch || !activeSource?.searchCatalog) {
+				void panel?.webview.postMessage({
+					type: 'catalogSearchResult',
+					requestId: message.requestId,
+					query: message.query,
+					error: '当前播放模式不支持全曲库搜索',
+				});
+				return;
+			}
+			try {
+				const result = await activeSource.searchCatalog!(message.query);
+				void panel?.webview.postMessage({
+					type: 'catalogSearchResult',
+					requestId: message.requestId,
+					query: message.query,
+					result,
+				});
+			} catch (e) {
+				diagnostics.warn('catalog', `catalog search failed: ${errorMessage(e)}`);
+				void panel?.webview.postMessage({
+					type: 'catalogSearchResult',
+					requestId: message.requestId,
+					query: message.query,
+					error: errorMessage(e),
+				});
+			}
+			return;
+		}
+		case 'loadForYou': {
+			const activeSource = source;
+			if (!backend.capabilities.supportsForYou || !activeSource?.loadForYou) {
+				void panel?.webview.postMessage({
+					type: 'forYouData',
+					error: '当前播放模式不支持为我推荐',
+				});
+				return;
+			}
+			if (!message.force && forYouCache && Date.now() - forYouCache.fetchedAt < FOR_YOU_TTL_MS) {
+				void panel?.webview.postMessage({ type: 'forYouData', data: forYouCache.data });
+				return;
+			}
+			try {
+				const data = await activeSource.loadForYou!(library);
+				forYouCache = { data, fetchedAt: Date.now() };
+				void panel?.webview.postMessage({ type: 'forYouData', data });
+			} catch (e) {
+				diagnostics.warn('catalog', `For You load failed: ${errorMessage(e)}`);
+				void panel?.webview.postMessage({ type: 'forYouData', error: errorMessage(e) });
+			}
+			return;
+		}
+		case 'catalogTracks': {
+			if (
+				(!backend.capabilities.supportsCatalogSearch && !backend.capabilities.supportsForYou) ||
+				!source
+			) {
+				void panel?.webview.postMessage({
+					type: 'catalogTracksResult',
+					kind: message.kind,
+					id: message.id,
+					tracks: [],
+				});
+				return;
+			}
+			try {
+				const tracks = await fetchCatalogCollectionTracks(message.kind, message.id, message.isLibrary);
+				void panel?.webview.postMessage({
+					type: 'catalogTracksResult',
+					kind: message.kind,
+					id: message.id,
+					tracks,
+				});
+			} catch (e) {
+				diagnostics.warn('catalog', `catalog tracks failed: ${errorMessage(e)}`);
+				void panel?.webview.postMessage({
+					type: 'catalogTracksResult',
+					kind: message.kind,
+					id: message.id,
+					tracks: [],
+					error: errorMessage(e),
+				});
+			}
+			return;
+		}
+		case 'playCatalogCollection': {
+			if (!backend.capabilities.supportsCatalogSearch && !backend.capabilities.supportsForYou) {
+				return;
+			}
+			try {
+				const tracks = await fetchCatalogCollectionTracks(
+					message.kind,
+					message.id,
+					message.isLibrary,
+				);
+				const mapped = tracks.map(preferLibraryTrack);
+				if (mapped.length) {
+					return playContext(
+						{ label: message.title, tracks: mapped, startIndex: 0 },
+						message.shuffled,
+					);
+				}
+			} catch (e) {
+				diagnostics.warn('catalog', `catalog collection playback failed: ${errorMessage(e)}`);
+			}
+			return;
+		}
+		case 'catalogArtist': {
+			const activeSource = source;
+			if (
+				(!backend.capabilities.supportsCatalogSearch && !backend.capabilities.supportsForYou) ||
+				!activeSource?.catalogArtistDetail
+			) {
+				void panel?.webview.postMessage({
+					type: 'catalogArtistResult',
+					id: message.id,
+					error: '当前播放模式不支持目录艺人详情',
+				});
+				return;
+			}
+			try {
+				const detail = await activeSource.catalogArtistDetail!(message.id);
+				void panel?.webview.postMessage({ type: 'catalogArtistResult', id: message.id, detail });
+			} catch (e) {
+				diagnostics.warn('catalog', `catalog artist detail failed: ${errorMessage(e)}`);
+				void panel?.webview.postMessage({
+					type: 'catalogArtistResult',
+					id: message.id,
+					error: errorMessage(e),
+				});
+			}
+			return;
+		}
+		case 'addToLibrary': {
+			const activeSource = source;
+			if (!backend.capabilities.supportsLibraryManage || !activeSource?.addToLibrary) {
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'add',
+					kind: message.kind,
+					catalogId: message.catalogId,
+					ok: false,
+					error: '当前播放模式不支持资料库管理',
+				});
+				return;
+			}
+			try {
+				const res = await activeSource.addToLibrary!(message.kind, message.catalogId);
+				if (message.kind === 'song' && message.track) {
+					applyOptimisticLibraryAdd(message.track, message.catalogId, res?.libraryId);
+				}
+				scheduleLibraryRefresh(3500);
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'add',
+					kind: message.kind,
+					catalogId: message.catalogId,
+					ok: true,
+					label: message.label || message.track?.title || '',
+				});
+			} catch (e) {
+				report(e);
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'add',
+					kind: message.kind,
+					catalogId: message.catalogId,
+					ok: false,
+					label: message.label,
+					error: errorMessage(e),
+				});
+			}
+			return;
+		}
+		case 'removeFromLibrary': {
+			const activeSource = source;
+			if (!backend.capabilities.supportsLibraryManage || !activeSource?.removeFromLibrary) {
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'remove',
+					kind: 'song',
+					songId: message.songId,
+					catalogId: message.catalogId,
+					ok: false,
+					error: '当前播放模式不支持资料库管理',
+				});
+				return;
+			}
+			let resolvedSongId = message.songId;
+			if (message.songId.startsWith('cat:') && library) {
+				const catalogId = message.catalogId || message.songId.slice(4);
+				const titleNorm = normalizeMatchText(message.title);
+				const artistNorm = normalizeMatchText(message.artist);
+				const match = library.songs.find((song) => {
+					if (catalogId && song.catalogId === catalogId) {
+						return true;
+					}
+					if (!titleNorm || !artistNorm) {
+						return false;
+					}
+					return (
+						normalizeMatchText(song.title) === titleNorm &&
+						normalizeMatchText(song.artist) === artistNorm
+					);
+				});
+				if (match) {
+					resolvedSongId = match.id;
+				}
+			}
+			try {
+				await activeSource.removeFromLibrary!(resolvedSongId, {
+					title: message.title,
+					artist: message.artist,
+					catalogId: message.catalogId,
+				});
+				applyOptimisticLibraryRemove(resolvedSongId, {
+					catalogId: message.catalogId,
+					title: message.title,
+					artist: message.artist,
+				});
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'remove',
+					kind: 'song',
+					songId: resolvedSongId,
+					catalogId: message.catalogId,
+					ok: true,
+					label: message.title || '',
+				});
+			} catch (e) {
+				report(e);
+				void panel?.webview.postMessage({
+					type: 'libraryMutated',
+					action: 'remove',
+					kind: 'song',
+					songId: message.songId,
+					catalogId: message.catalogId,
+					ok: false,
+					label: message.title,
+					error: errorMessage(e),
+				});
+			}
+			return;
 		}
 	}
 }
