@@ -8048,7 +8048,7 @@ function renderSettings() {
 		const speedField = makeField('语速', speedWrap);
 
 		const rawVolume = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
-		const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0.2, rawVolume)) : 1;
+		const voiceVolume = Number.isFinite(rawVolume) ? Math.min(1.5, Math.max(0.2, rawVolume)) : 1;
 		const volumeWrap = document.createElement('div');
 		volumeWrap.className = 'radio-range-row';
 		const voiceVolumeInput = document.createElement('input');
@@ -8056,10 +8056,11 @@ function renderSettings() {
 		voiceVolumeInput.className = 'radio-range';
 		voiceVolumeInput.type = 'range';
 		voiceVolumeInput.min = '0.2';
-		voiceVolumeInput.max = '1';
+		voiceVolumeInput.max = '1.5';
 		voiceVolumeInput.step = '0.05';
 		voiceVolumeInput.value = String(voiceVolume);
 		voiceVolumeInput.setAttribute('aria-label', '主播音量');
+		voiceVolumeInput.title = '已开启广播响度均衡；100% 与音乐齐平，最高可调至 150%';
 		const voiceVolumeValue = document.createElement('span');
 		voiceVolumeValue.className = 'radio-range-value';
 		const formatVolume = (v) => `${Math.round(Number(v) * 100)}%`;

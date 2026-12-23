@@ -284,13 +284,21 @@ function languageFromVoice(voice: string): string {
 	return match ? match[1] : 'zh-CN';
 }
 
-export function buildEdgeSsml(text: string, voice: string, speed: number): string {
+export function formatProsodyVolume(volumeMultiplier: number): string {
+	const raw = Number.isFinite(volumeMultiplier) ? volumeMultiplier : 1.0;
+	const v = Math.min(1.5, Math.max(0.2, raw));
+	const pct = Math.max(-50, Math.min(100, Math.round(35 + (v - 1.0) * 90)));
+	return pct >= 0 ? `+${pct}%` : `${pct}%`;
+}
+
+export function buildEdgeSsml(text: string, voice: string, speed: number, volume?: number): string {
 	const lang = languageFromVoice(voice);
 	const safeText = escapeXml(stripIncompatibleXmlChars(text));
+	const volumeAttr = volume === undefined ? '+0%' : formatProsodyVolume(volume);
 	return (
 		`<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${escapeXml(lang)}'>` +
 		`<voice name='${escapeXml(voice)}'>` +
-		`<prosody pitch='+0Hz' rate='${formatProsodyRate(speed)}' volume='+0%'>` +
+		`<prosody pitch='+0Hz' rate='${formatProsodyRate(speed)}' volume='${volumeAttr}'>` +
 		`${safeText}` +
 		'</prosody></voice></speak>'
 	);
@@ -947,6 +955,7 @@ export interface EdgeSynthesisOptions {
 	text: string;
 	voice: string;
 	speed: number;
+	volume?: number;
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	proxyUrl?: string;
@@ -1101,7 +1110,7 @@ async function synthesizeEdgePart(
 							'"outputFormat":"audio-24khz-48kbitrate-mono-mp3"' +
 							'}}}}\r\n',
 					);
-					const ssml = buildEdgeSsml(text, options.voice, speed);
+					const ssml = buildEdgeSsml(text, options.voice, speed, options.volume);
 					conn.sendText(
 						`X-RequestId:${connectId}\r\n` +
 							'Content-Type:application/ssml+xml\r\n' +

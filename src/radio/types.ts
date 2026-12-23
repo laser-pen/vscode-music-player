@@ -92,5 +92,5 @@ export const DEFAULT_RADIO_CONFIG: RadioConfig = {
 	ttsModel: 'tts-1',
 	ttsVoice: '',
 	ttsSpeed: 1.0,
-	voiceVolume: 0.95,
+	voiceVolume: 1.0,
 };

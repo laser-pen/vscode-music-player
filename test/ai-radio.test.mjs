@@ -17,6 +17,7 @@ const {
 	resetBriefingCaches,
 } = require('../out/radio/briefing.js');
 const { buildFallbackScript, generateRadioScript } = require('../out/radio/script.js');
+const { normalizeWavBuffer, normalizeWavFile } = require('../out/radio/audio-gain.js');
 const {
 	RadioVoiceEngine,
 	resolveVoiceForProvider,
@@ -29,6 +30,7 @@ const {
 	EdgeHandshakeError,
 	generateSecMsGecV2,
 	formatProsodyRate,
+	formatProsodyVolume,
 	buildEdgeSsml,
 	splitEdgeText,
 	synthesizeEdgeSpeech,
@@ -415,6 +417,7 @@ function createController(options = {}) {
 			options.generateScriptFn ??
 			(async ({ track }) => ({ script: `脚本-${track.id}`, usedLlm: false, segmentKind: 'track-intro' })),
 		fadeStepMs: options.fadeStepMs ?? 0,
+		postSpeechPauseMs: options.postSpeechPauseMs,
 	});
 	return { controller, statuses, daily, voice, backend, config };
 }
@@ -464,6 +467,115 @@ function makeScriptParams(overrides = {}) {
 		greeting,
 		...overrides,
 	};
+}
+
+function makeWavBuffer({
+	samples,
+	audioFormat = 1,
+	bitsPerSample = 16,
+	sampleRate = 8000,
+	channels = 1,
+	extraChunks = [],
+}) {
+	const bytesPerSample = bitsPerSample / 8;
+	const data = Buffer.alloc(samples.length * bytesPerSample);
+	for (let i = 0; i < samples.length; i += 1) {
+		const value = samples[i];
+		if (audioFormat === 3) {
+			data.writeFloatLE(value, i * 4);
+		} else if (bitsPerSample === 16) {
+			const intValue = Math.max(-32768, Math.min(32767, Math.round(value * 32768)));
+			data.writeInt16LE(intValue, i * 2);
+		} else {
+			throw new Error(`unsupported test sample format: ${audioFormat}/${bitsPerSample}`);
+		}
+	}
+	const fmt = Buffer.alloc(16);
+	fmt.writeUInt16LE(audioFormat, 0);
+	fmt.writeUInt16LE(channels, 2);
+	fmt.writeUInt32LE(sampleRate, 4);
+	fmt.writeUInt32LE(sampleRate * channels * bytesPerSample, 8);
+	fmt.writeUInt16LE(channels * bytesPerSample, 12);
+	fmt.writeUInt16LE(bitsPerSample, 14);
+	const chunks = [
+		{ id: 'fmt ', body: fmt },
+		...extraChunks.map((chunk) => ({
+			id: chunk.id,
+			body: Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data),
+		})),
+		{ id: 'data', body: data },
+	];
+	const parts = [];
+	for (const chunk of chunks) {
+		const header = Buffer.alloc(8);
+		header.write(chunk.id, 0, 4, 'ascii');
+		header.writeUInt32LE(chunk.body.length, 4);
+		parts.push(header, chunk.body);
+		if (chunk.body.length % 2 === 1) {
+			parts.push(Buffer.alloc(1));
+		}
+	}
+	const payload = Buffer.concat(parts);
+	const riff = Buffer.alloc(12);
+	riff.write('RIFF', 0, 'ascii');
+	riff.writeUInt32LE(payload.length + 4, 4);
+	riff.write('WAVE', 8, 'ascii');
+	return Buffer.concat([riff, payload]);
+}
+
+function readWavData(buffer) {
+	let offset = 12;
+	let audioFormat = 1;
+	let bitsPerSample = 16;
+	let dataOffset = -1;
+	let dataSize = 0;
+	while (offset + 8 <= buffer.length) {
+		const id = buffer.toString('ascii', offset, offset + 4);
+		const size = buffer.readUInt32LE(offset + 4);
+		const bodyOffset = offset + 8;
+		if (id === 'fmt ') {
+			audioFormat = buffer.readUInt16LE(bodyOffset);
+			bitsPerSample = buffer.readUInt16LE(bodyOffset + 14);
+		} else if (id === 'data') {
+			dataOffset = bodyOffset;
+			dataSize = Math.min(size, buffer.length - bodyOffset);
+			break;
+		}
+		offset = bodyOffset + size + (size % 2);
+	}
+	const bytesPerSample = bitsPerSample / 8;
+	const values = [];
+	if (dataOffset >= 0) {
+		for (let at = dataOffset; at + bytesPerSample <= dataOffset + dataSize; at += bytesPerSample) {
+			if (audioFormat === 3) {
+				values.push(buffer.readFloatLE(at));
+			} else if (bitsPerSample === 16) {
+				values.push(buffer.readInt16LE(at) / 32768);
+			} else if (bitsPerSample === 24) {
+				values.push(buffer.readIntLE(at, 3) / 8388608);
+			}
+		}
+	}
+	const sumSq = values.reduce((sum, value) => sum + value * value, 0);
+	const rms = values.length ? Math.sqrt(sumSq / values.length) : 0;
+	const peak = values.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+	return {
+		values,
+		rms,
+		peak,
+		rmsDb: rms > 0 ? 20 * Math.log10(rms) : Number.NEGATIVE_INFINITY,
+		audioFormat,
+		bitsPerSample,
+		dataOffset,
+		dataSize,
+	};
+}
+
+function makeSineSamples(count, amplitude, periods = 10) {
+	return Array.from(
+		{ length: count },
+		(_, index) => amplitude * Math.sin((2 * Math.PI * periods * index) / count),
+	);
 }
 
 describe('Radio time slots and daily state', () => {
@@ -1108,8 +1220,9 @@ describe('Radio TTS engine', () => {
 			assert.equal(headerOf(calls[0], 'x-microsoft-outputformat'), 'audio-24khz-96kbitrate-mono-mp3');
 			assert.match(calls[0].body, /xml:lang="zh-CN"/);
 			assert.match(calls[0].body, /<mstts:express-as style="chat">/);
-			assert.match(calls[0].body, /<prosody rate="\+20%">/);
+			assert.match(calls[0].body, /<prosody rate="\+20%" volume="\+30%">/);
 			assert.doesNotMatch(calls[1].body, /<mstts:express-as/);
+			assert.match(calls[1].body, /<prosody rate="\+20%" volume="\+30%">/);
 			assert.equal(calls[1].url, calls[0].url);
 			assert.equal(headerOf(calls[1], 'ocp-apim-subscription-key'), 'azure-sub-key');
 			assert.equal(clip.engineLabel, 'Azure 晓晓');
@@ -1442,10 +1555,10 @@ describe('RadioController orchestration', () => {
 				.map((event) => event[1]);
 			assert.ok(volumesBeforePause.some((value) => value <= 0.03));
 			const lowStartIdx = events.findIndex(
-				(event, index) => event[0] === 'volume' && event[1] === 0.04 && index < startIdx,
+				(event, index) => index > pauseIdx && event[0] === 'volume' && event[1] === 0.005 && index < startIdx,
 			);
 			assert.ok(lowStartIdx > pauseIdx);
-			assert.ok(events.slice(speakIdx, startIdx).some((event) => event[0] === 'volume' && event[1] === 0.04));
+			assert.ok(events.slice(speakIdx, startIdx).some((event) => event[0] === 'volume' && event[1] === 0.005));
 			assert.equal(backend.state.volume, 0.9);
 			assert.ok(statuses.some((status) => status.phase === 'speaking' && status.canSkip === true));
 			assert.equal(statuses.at(-1).phase, 'idle');
@@ -1490,10 +1603,10 @@ describe('RadioController orchestration', () => {
 			assert.ok(startIdx >= 0 && startIdx < speakIdx, 'music must start before speech in ducking mode');
 			const playEvent = voice.state.playEvents[0];
 			assert.ok(
-				playEvent.backendVolume > 0.15 && playEvent.backendVolume < 0.25,
-				`expected ~20% duck volume, got ${playEvent.backendVolume}`,
+				playEvent.backendVolume > 0 && playEvent.backendVolume <= 0.14,
+				`expected <= 0.14 duck bed volume, got ${playEvent.backendVolume}`,
 			);
-			assert.ok(Math.abs(playEvent.backendVolume - 0.198) < 0.001);
+			assert.ok(Math.abs(playEvent.backendVolume - 0.126) < 0.001);
 			assert.equal(backend.state.volume, 0.9);
 			assert.equal(statuses.at(-1).phase, 'idle');
 		} finally {
@@ -3759,7 +3872,7 @@ describe('Run 14 DashScope native TTS provider', () => {
 				input: {
 					text: '欢迎收听 DashScope 电台。',
 					voice: 'longanhuan_v3.1',
-					format: 'mp3',
+					format: 'wav',
 					sample_rate: 24000,
 				},
 			});
@@ -3845,7 +3958,7 @@ describe('Run 14 DashScope native TTS provider', () => {
 				input: {
 					text: '内联音频测试。',
 					voice: 'longxiaochun_v3.1',
-					format: 'mp3',
+					format: 'wav',
 					sample_rate: 24000,
 				},
 			});
@@ -3894,7 +4007,7 @@ describe('Run 14 DashScope native TTS provider', () => {
 			});
 			assert.deepEqual(JSON.parse(calls[1].body), {
 				model: 'qwen3-tts-flash',
-				input: { text: '404 路径回退测试。', voice: 'Cherry', format: 'mp3', sample_rate: 24000 },
+				input: { text: '404 路径回退测试。', voice: 'Cherry', format: 'wav', sample_rate: 24000 },
 			});
 			assert.equal(clip.engineLabel, 'DashScope · qwen3-tts-flash/Cherry');
 			assert.ok(clip.path && clip.path.endsWith('.mp3'));
@@ -3933,7 +4046,7 @@ describe('Run 14 DashScope native TTS provider', () => {
 				input: {
 					text: '400 精简重试测试。',
 					voice: 'longxiaochun_v3.1',
-					format: 'mp3',
+					format: 'wav',
 					sample_rate: 24000,
 				},
 			});
@@ -4197,5 +4310,487 @@ describe('Run 14 DashScope native TTS provider', () => {
 		);
 		assert.match(notesBlock, /dashscope:\s*\n?\s*'[^']+'/);
 		assert.match(notesBlock, /openai: '支持标准 OpenAI \/v1\/audio\/speech 兼容接口[^']*千问/);
+	});
+});
+
+describe('Run 15 broadcast audio gain normalizer', () => {
+	it('boosts a quiet 16-bit PCM WAV toward broadcast loudness without clipping', () => {
+		const input = makeWavBuffer({ samples: makeSineSamples(800, 0.07) });
+		const original = Buffer.from(input);
+		const before = readWavData(input);
+		assert.ok(before.rmsDb < -24, `expected quiet ~-26 dBFS input, got ${before.rmsDb.toFixed(2)} dBFS`);
+
+		const output = normalizeWavBuffer(input, 1.0);
+		const after = readWavData(output);
+
+		assert.notEqual(output, input);
+		assert.deepEqual(input, original, 'normalizeWavBuffer must not mutate its input buffer');
+		assert.ok(after.rmsDb > before.rmsDb + 8, `expected substantial boost: ${before.rmsDb} -> ${after.rmsDb}`);
+		assert.ok(
+			Math.abs(after.rmsDb + 13.5) < 1.5,
+			`expected output near -13.5 dBFS target, got ${after.rmsDb.toFixed(2)} dBFS`,
+		);
+		assert.ok(after.peak <= 0.97, `expected peak <= 0.97, got ${after.peak}`);
+	});
+
+	it('soft-limits boosted peaks at the 0.97 knee instead of hard clipping', () => {
+		const samples = new Array(4000).fill(0.0005);
+		for (let index = 0; index < samples.length; index += 160) {
+			samples[index] = 0.9;
+		}
+		const input = makeWavBuffer({ samples, audioFormat: 3, bitsPerSample: 32 });
+		const original = Buffer.from(input);
+		const before = readWavData(input);
+
+		const output = normalizeWavBuffer(input, 1.0);
+		const after = readWavData(output);
+
+		assert.deepEqual(input, original);
+		assert.ok(after.rms > before.rms, 'expected gain to increase RMS');
+		assert.ok(after.peak > 0.9, `expected boosted peaks to reach the knee, got ${after.peak}`);
+		assert.ok(after.peak <= 0.970001, `expected soft-knee ceiling 0.97, got ${after.peak}`);
+		assert.ok(after.peak < 1.0, 'output must never hard clip at full scale');
+		assert.ok(after.values.every((value) => Number.isFinite(value)));
+	});
+
+	it('scales output loudness with userVolume (1.4 is louder than 0.6)', () => {
+		const input = makeWavBuffer({ samples: makeSineSamples(800, 0.075) });
+		const loud = readWavData(normalizeWavBuffer(input, 1.4));
+		const soft = readWavData(normalizeWavBuffer(input, 0.6));
+
+		assert.ok(
+			loud.rms > soft.rms * 1.8,
+			`expected 1.4x userVolume to be much louder than 0.6x, got ${loud.rms} vs ${soft.rms}`,
+		);
+		assert.ok(
+			Math.abs(loud.rms / soft.rms - 1.4 / 0.6) < 0.2,
+			`expected volume ratio ~${(1.4 / 0.6).toFixed(2)}, got ${(loud.rms / soft.rms).toFixed(2)}`,
+		);
+		assert.ok(loud.peak <= 0.97);
+	});
+
+	it('parses and normalizes WAV files with JUNK and LIST chunks before data', () => {
+		const input = makeWavBuffer({
+			samples: makeSineSamples(800, 0.05),
+			extraChunks: [
+				{ id: 'JUNK', data: Buffer.from([1, 2, 3]) },
+				{ id: 'LIST', data: Buffer.from('INFOmetadata', 'ascii') },
+			],
+		});
+		const before = readWavData(input);
+		const output = normalizeWavBuffer(input, 1.0);
+		const after = readWavData(output);
+
+		assert.equal(output.length, input.length);
+		assert.equal(after.dataOffset, before.dataOffset);
+		assert.ok(output.includes('JUNK'));
+		assert.ok(output.includes('LIST'));
+		assert.ok(after.rms > before.rms * 2, `expected boosted RMS, got ${before.rms} -> ${after.rms}`);
+		assert.ok(after.peak <= 0.97);
+	});
+
+	it('normalizes 32-bit IEEE float WAV buffers', () => {
+		const input = makeWavBuffer({
+			samples: makeSineSamples(800, 0.05),
+			audioFormat: 3,
+			bitsPerSample: 32,
+		});
+		const original = Buffer.from(input);
+		const before = readWavData(input);
+		const output = normalizeWavBuffer(input, 1.0);
+		const after = readWavData(output);
+
+		assert.notEqual(output, input);
+		assert.deepEqual(input, original);
+		assert.equal(after.audioFormat, 3);
+		assert.equal(after.bitsPerSample, 32);
+		assert.ok(after.rmsDb > before.rmsDb + 8);
+		assert.ok(Math.abs(after.rmsDb + 13.5) < 1.5, `expected ~-13.5 dBFS, got ${after.rmsDb.toFixed(2)}`);
+		assert.ok(after.peak <= 0.97);
+	});
+
+	it('returns non-WAV and pure-silence buffers unchanged without mutating input', () => {
+		const notWav = Buffer.from('definitely not a RIFF/WAVE buffer');
+		const notWavCopy = Buffer.from(notWav);
+		assert.strictEqual(normalizeWavBuffer(notWav, 1.5), notWav);
+		assert.deepEqual(notWav, notWavCopy);
+
+		const silence = makeWavBuffer({ samples: new Array(800).fill(0) });
+		const silenceCopy = Buffer.from(silence);
+		assert.strictEqual(normalizeWavBuffer(silence, 1.5), silence);
+		assert.deepEqual(silence, silenceCopy);
+	});
+
+	it('normalizeWavFile normalizes a WAV file in place', async () => {
+		const dir = makeTempDir('ai-radio-gain-file-');
+		const filePath = path.join(dir, 'quiet.wav');
+		const originalBytes = makeWavBuffer({ samples: makeSineSamples(800, 0.06) });
+		fs.writeFileSync(filePath, originalBytes);
+		const before = readWavData(originalBytes);
+
+		const ok = await normalizeWavFile(filePath, 1.2);
+		assert.equal(ok, true);
+
+		const normalizedBytes = fs.readFileSync(filePath);
+		const after = readWavData(normalizedBytes);
+		assert.notDeepEqual(normalizedBytes, originalBytes);
+		assert.ok(after.rmsDb > before.rmsDb + 8, `expected in-place boost: ${before.rmsDb} -> ${after.rmsDb}`);
+		assert.ok(after.peak <= 0.97);
+
+		const missing = await normalizeWavFile(path.join(dir, 'missing.wav'), 1.0);
+		assert.equal(missing, false);
+	});
+});
+
+describe('Run 15 TTS prosody volume and normalization', () => {
+	it('formatProsodyVolume maps multipliers to boosted and attenuated percentages', () => {
+		assert.equal(formatProsodyVolume(1.0), '+35%');
+		assert.equal(formatProsodyVolume(1.5), '+80%');
+		assert.equal(formatProsodyVolume(1.2), '+53%');
+		assert.equal(formatProsodyVolume(0.5), '-10%');
+		assert.equal(formatProsodyVolume(0.2), '-37%');
+		assert.equal(formatProsodyVolume(Number.NaN), '+35%');
+	});
+
+	it('buildEdgeSsml keeps +0% by default and applies formatProsodyVolume when provided', () => {
+		const defaultSsml = buildEdgeSsml('Hello', 'en-US-EmmaMultilingualNeural', 1.0);
+		assert.match(defaultSsml, /volume='\+0%'/);
+		assert.match(
+			buildEdgeSsml('Hello', 'en-US-EmmaMultilingualNeural', 1.0, 1.0),
+			/volume='\+35%'/,
+		);
+		assert.match(
+			buildEdgeSsml('Hello', 'en-US-EmmaMultilingualNeural', 1.0, 1.5),
+			/volume='\+80%'/,
+		);
+		assert.match(
+			buildEdgeSsml('Hello', 'en-US-EmmaMultilingualNeural', 1.0, 0.5),
+			/volume='-10%'/,
+		);
+	});
+
+	it('synthesizeDashScope requests wav and normalizes quiet WAV output with gainApplied', async () => {
+		const cacheDir = makeTempDir('ai-radio-dashscope-gain-');
+		const quietWav = makeWavBuffer({ samples: makeSineSamples(800, 0.07) });
+		const before = readWavData(quietWav);
+		const { calls } = useFetch((record) => {
+			if (record.method === 'POST') {
+				return jsonResponse(200, {
+					output: { audio: { data: quietWav.toString('base64') } },
+				});
+			}
+			return errorResponse(404);
+		});
+		const config = makeRadioConfig({
+			ttsProvider: 'dashscope',
+			ttsApiKey: 'sk-dash-gain',
+			ttsBaseUrl: '',
+			ttsModel: 'qwen-audio-3.1-tts-flash',
+			ttsVoice: 'longxiaochun_v3.1',
+			voiceVolume: 1.0,
+		});
+		const engine = new RadioVoiceEngine({
+			windowsAudioScriptPath: path.join(cacheDir, 'missing-radio-audio.ps1'),
+			cacheDir,
+		});
+		try {
+			const clip = await engine.synthesize('响度均衡测试。', config, new AbortController().signal);
+			assert.equal(calls.length, 1);
+			assert.equal(
+				calls[0].url,
+				'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer',
+			);
+			assert.deepEqual(JSON.parse(calls[0].body), {
+				model: 'qwen-audio-3.1-tts-flash',
+				input: {
+					text: '响度均衡测试。',
+					voice: 'longxiaochun_v3.1',
+					format: 'wav',
+					sample_rate: 24000,
+				},
+			});
+			assert.equal(clip.gainApplied, true);
+			assert.ok(clip.path && clip.path.endsWith('.wav'));
+			const written = fs.readFileSync(clip.path);
+			const after = readWavData(written);
+			assert.ok(after.rmsDb > before.rmsDb + 8, `expected normalized WAV, got ${before.rmsDb} -> ${after.rmsDb}`);
+			assert.ok(after.peak <= 0.97);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it('Azure SSML includes boosted volume and Google audioConfig includes volumeGainDb', async () => {
+		const cacheDir = makeTempDir('ai-radio-cloud-gain-');
+		const azureFetch = useFetch(() => audioResponse(200, Buffer.from('ID3-azure-gain-mp3')));
+		const azureEngine = new RadioVoiceEngine({
+			windowsAudioScriptPath: path.join(cacheDir, 'missing-radio-audio.ps1'),
+			cacheDir,
+		});
+		try {
+			const azureConfig = makeRadioConfig({
+				ttsProvider: 'azure',
+				ttsRegion: 'eastasia',
+				ttsApiKey: 'azure-gain-key',
+				ttsVoice: 'zh-CN-XiaoxiaoNeural',
+				ttsStyle: '',
+				ttsSpeed: 1.0,
+				voiceVolume: 1.5,
+			});
+			await azureEngine.synthesize('Azure 响度测试。', azureConfig, new AbortController().signal);
+			assert.equal(azureFetch.calls.length, 1);
+			assert.match(azureFetch.calls[0].body, /<prosody rate="\+0%" volume="\+80%">/);
+		} finally {
+			azureEngine.dispose();
+		}
+
+		const googleAudio = Buffer.from('ID3-google-gain-mp3');
+		const googleFetch = useFetch(() =>
+			textResponse(200, JSON.stringify({ audioContent: googleAudio.toString('base64') })),
+		);
+		const googleEngine = new RadioVoiceEngine({
+			windowsAudioScriptPath: path.join(cacheDir, 'missing-radio-audio.ps1'),
+			cacheDir,
+		});
+		try {
+			const googleConfig = makeRadioConfig({
+				ttsProvider: 'google',
+				ttsApiKey: 'google-gain-key',
+				ttsVoice: 'cmn-CN-Wavenet-A',
+				ttsSpeed: 1.0,
+				voiceVolume: 1.5,
+			});
+			await googleEngine.synthesize('Google 响度测试。', googleConfig, new AbortController().signal);
+			assert.equal(googleFetch.calls.length, 1);
+			const body = JSON.parse(googleFetch.calls[0].body);
+			assert.equal(body.audioConfig.audioEncoding, 'MP3');
+			assert.equal(body.audioConfig.speakingRate, 1.0);
+			assert.equal(body.audioConfig.volumeGainDb, 9);
+			assert.ok(body.audioConfig.volumeGainDb > 5, 'expected boosted volumeGainDb above neutral 5 dB');
+		} finally {
+			googleEngine.dispose();
+		}
+	});
+
+	it('play passes 1.0 to the Windows helper when gainApplied is true', async (t) => {
+		const ps = powershellPath();
+		const isWslHost = process.platform === 'linux' && os.release().toLowerCase().includes('microsoft');
+		if (process.platform !== 'win32' && (!isWslHost || !fs.existsSync(ps))) {
+			t.skip(`Windows helper playback requires Windows or WSL with ${ps}`);
+			return;
+		}
+		const cacheDir = makeTempDir('ai-radio-gain-play-');
+		const logPath = path.join(cacheDir, 'play-volumes.log');
+		const helperPath = path.join(cacheDir, 'fake-radio-audio.ps1');
+		const winLog = process.platform === 'win32' ? logPath : toWindowsPath(logPath);
+		const script = [
+			"$ErrorActionPreference = 'Stop'",
+			'[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+			'[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+			`$log = '${winLog.replace(/'/g, "''")}'`,
+			'while ($true) {',
+			'  $line = [Console]::In.ReadLine()',
+			'  if ($null -eq $line) { break }',
+			'  $msg = $line | ConvertFrom-Json',
+			"  if ($msg.op -eq 'quit') { break }",
+			"  if ($msg.op -eq 'playFile') {",
+			'    Add-Content -Path $log -Value ([string]$msg.volume)',
+			'    $payload = @{ id = [int]$msg.id; ok = $true; value = @{ ok = $true } } | ConvertTo-Json -Compress',
+			'    [Console]::Out.WriteLine($payload)',
+			'    [Console]::Out.Flush()',
+			'  }',
+			'}',
+		].join('\n');
+		fs.writeFileSync(helperPath, script, 'utf8');
+		const engine = new RadioVoiceEngine({ windowsAudioScriptPath: helperPath, cacheDir });
+		try {
+			const baseClip = {
+				path: path.join(cacheDir, 'normalized.wav'),
+				text: 'normalized clip',
+				engineLabel: 'Fake',
+				temporary: true,
+			};
+			await engine.play({ ...baseClip, gainApplied: true }, 0.8);
+			await engine.play({ ...baseClip, gainApplied: false }, 0.8);
+			const volumes = fs
+				.readFileSync(logPath, 'utf8')
+				.trim()
+				.split(/\r?\n/)
+				.map((line) => Number(line));
+			assert.deepEqual(volumes, [1, 0.8]);
+		} finally {
+			engine.dispose();
+		}
+	});
+});
+
+describe('Run 15 RadioController pauses, fade-in, ducking and voice volume', () => {
+	it('serial mode inserts a post-speech breathing pause before music starts', async () => {
+		const backend = createBackend({ initialVolume: 0.9 });
+		let speakEndedAt = 0;
+		const voice = createVoiceEngine({
+			onPlay: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				speakEndedAt = Date.now();
+			},
+		});
+		let musicStartedAt = 0;
+		const { controller, statuses } = createController({
+			config: makeRadioConfig({ transitionStyle: 'serial' }),
+			backend,
+			voice,
+			postSpeechPauseMs: 120,
+		});
+		try {
+			await controller.transitionToTrack({
+				track: makeTrack('t-pause', '晴天'),
+				context: makeContext(),
+				startMusic: async () => {
+					musicStartedAt = Date.now();
+				},
+				wasPlaying: false,
+			});
+			const pauseMs = musicStartedAt - speakEndedAt;
+			assert.ok(pauseMs >= 100, `expected post-speech pause ~120ms, got ${pauseMs}ms`);
+			assert.ok(pauseMs < 1000, `post-speech pause unexpectedly long: ${pauseMs}ms`);
+			assert.equal(statuses.at(-1).phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('skipSpeech bypasses the post-speech pause immediately', async () => {
+		const backend = createBackend({ initialVolume: 0.9 });
+		const voice = createVoiceEngine({ playDelayMs: 5000 });
+		const { controller, statuses } = createController({
+			config: makeRadioConfig({ transitionStyle: 'serial' }),
+			backend,
+			voice,
+			postSpeechPauseMs: 1000,
+		});
+		let startMusicCalls = 0;
+		try {
+			const transition = controller.transitionToTrack({
+				track: makeTrack('t-skip-pause', '青花瓷'),
+				context: makeContext(),
+				startMusic: async () => {
+					startMusicCalls += 1;
+				},
+				wasPlaying: false,
+			});
+			await voice.playStarted;
+			const skippedAt = Date.now();
+			controller.skipSpeech();
+			await transition;
+			const elapsed = Date.now() - skippedAt;
+			assert.equal(startMusicCalls, 1);
+			assert.ok(elapsed < 500, `expected skip to bypass the 1000ms pause, took ${elapsed}ms`);
+			assert.equal(statuses.at(-1).phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('startMusicAtLowVolume pins 0.005 before and after startMusic and fades in perceptually', async () => {
+		const events = [];
+		const backend = createBackend({
+			initialVolume: 0.9,
+			onVolume: (value) => events.push(['volume', value]),
+		});
+		const voice = createVoiceEngine();
+		const { controller } = createController({
+			config: makeRadioConfig({ transitionStyle: 'serial' }),
+			backend,
+			voice,
+		});
+		try {
+			await controller.transitionToTrack({
+				track: makeTrack('t-fade-in', '稻香'),
+				context: makeContext(),
+				startMusic: async () => {
+					events.push(['startMusic']);
+				},
+				wasPlaying: false,
+			});
+
+			const startIdx = events.findIndex((event) => event[0] === 'startMusic');
+			assert.ok(startIdx > 0, 'expected startMusic event');
+			assert.deepEqual(events[startIdx - 1], ['volume', 0.005], 'volume must be pinned before startMusic');
+			assert.deepEqual(events[startIdx + 1], ['volume', 0.005], 'volume must be pinned after startMusic');
+
+			const fadeVolumes = events
+				.slice(startIdx + 1)
+				.filter((event) => event[0] === 'volume')
+				.map((event) => event[1]);
+			const curve = fadeVolumes.slice(1);
+			assert.equal(curve.length, 21, 'expected 20-step fade curve');
+			const expectedMidpoint = 0.005 + (0.9 - 0.005) * Math.pow(0.5, 2.4);
+			assert.ok(
+				Math.abs(curve[10] - expectedMidpoint) < 1e-9,
+				`expected progress^2.4 midpoint ${expectedMidpoint}, got ${curve[10]}`,
+			);
+			assert.ok(
+				curve[10] < 0.9 * 0.35,
+				`expected gentle first half (<35% of target), got ${curve[10] / 0.9}`,
+			);
+			assert.equal(curve.at(-1), 0.9, 'fade must finish at exact savedUserVolume');
+			assert.equal(backend.state.volume, 0.9);
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it('ducking caps bed volume at 0.14 and accepts voiceVolume up to 1.5', async () => {
+		const backend = createBackend({ initialVolume: 1 });
+		const voice = createVoiceEngine({
+			getBackendVolume: () => backend.state.volume,
+		});
+		const { controller, statuses } = createController({
+			config: makeRadioConfig({ transitionStyle: 'ducking', voiceVolume: 1.5 }),
+			backend,
+			voice,
+			lastState: { volume: 1 },
+		});
+		try {
+			await controller.transitionToTrack({
+				track: makeTrack('t-duck-cap', '七里香'),
+				context: makeContext(),
+				startMusic: async () => {},
+				wasPlaying: true,
+			});
+			assert.equal(voice.state.playVolumes[0], 1.5, 'voiceVolume 1.5 must not be capped at 1.0');
+			const playEvent = voice.state.playEvents[0];
+			assert.ok(
+				playEvent.backendVolume <= 0.14 + 1e-9,
+				`expected ducked music <= 0.14, got ${playEvent.backendVolume}`,
+			);
+			assert.ok(Math.abs(playEvent.backendVolume - 0.14) < 1e-9);
+			assert.equal(statuses.at(-1).phase, 'idle');
+		} finally {
+			controller.dispose();
+		}
+	});
+});
+
+describe('Run 15 voice volume UI and schema allow 150%', () => {
+	it('main.js voice volume slider allows max 1.5 and package.json schema matches', () => {
+		const source = fs.readFileSync(path.join(ROOT, 'media', 'view', 'main.js'), 'utf8');
+		const start = source.indexOf("voiceVolumeInput.id = 'radio-cfg-voice-volume';");
+		const end = source.indexOf('volumeWrap.append(voiceVolumeInput, voiceVolumeValue);', start);
+		assert.ok(start >= 0 && end > start, 'missing #radio-cfg-voice-volume slider block');
+		const sliderBlock = source.slice(start, end);
+		assert.match(sliderBlock, /voiceVolumeInput\.min = '0\.2';/);
+		assert.match(sliderBlock, /voiceVolumeInput\.max = '1\.5';/);
+		assert.match(sliderBlock, /voiceVolumeInput\.step = '0\.05';/);
+		assert.match(source, /Number\.isFinite\(rawVolume\) \? Math\.min\(1\.5, Math\.max\(0\.2, rawVolume\)\) : 1;/);
+
+		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+		const voiceVolumeProp = pkg.contributes.configuration.properties['music.radio.voiceVolume'];
+		assert.ok(voiceVolumeProp, 'missing music.radio.voiceVolume schema');
+		assert.equal(voiceVolumeProp.type, 'number');
+		assert.equal(voiceVolumeProp.default, 1.0);
+		assert.equal(voiceVolumeProp.minimum, 0.2);
+		assert.equal(voiceVolumeProp.maximum, 1.5);
+		assert.match(voiceVolumeProp.description, /Broadcast loudness normalization/);
 	});
 });

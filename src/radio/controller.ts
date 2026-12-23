@@ -26,6 +26,8 @@ import type {
 export const VOICE_PREVIEW_TEXT =
 	'你好，欢迎收听音乐电台，这是一段当前音色的试听测试，祝你今天有个好心情。';
 
+const FADE_FLOOR_VOLUME = 0.005;
+
 export interface VoicePreviewEvent {
 	state: 'preparing' | 'speaking' | 'idle';
 	engineLabel?: string;
@@ -57,6 +59,7 @@ export interface RadioControllerDeps {
 	fetchNewsFn?: typeof fetchNewsBrief;
 	generateScriptFn?: typeof generateRadioScript;
 	fadeStepMs?: number;
+	postSpeechPauseMs?: number;
 }
 
 interface PrefetchedBroadcast {
@@ -169,6 +172,7 @@ export class RadioController {
 	private readonly fetchNewsFn: typeof fetchNewsBrief;
 	private readonly generateScriptFn: typeof generateRadioScript;
 	private readonly fadeStepMs: number | undefined;
+	private readonly postSpeechPauseMs: number;
 
 	private gen = 0;
 	private transitioning = false;
@@ -210,6 +214,12 @@ export class RadioController {
 		this.fetchNewsFn = deps.fetchNewsFn ?? fetchNewsBrief;
 		this.generateScriptFn = deps.generateScriptFn ?? generateRadioScript;
 		this.fadeStepMs = deps.fadeStepMs !== undefined ? Math.max(0, deps.fadeStepMs) : undefined;
+		this.postSpeechPauseMs =
+			deps.postSpeechPauseMs !== undefined
+				? Math.max(0, deps.postSpeechPauseMs)
+				: this.fadeStepMs === 0
+					? 0
+					: 650;
 		try {
 			const initialVolume = deps.getLastState()?.volume;
 			if (isSensibleVolume(initialVolume)) {
@@ -387,7 +397,7 @@ export class RadioController {
 		const combined = combineSignals(cancelCtrl.signal, speechCtrl.signal);
 		const style = cfg.transitionStyle === 'ducking' ? 'ducking' : 'serial';
 		const savedVol = this.captureSavedVolume();
-		const voiceVol = clamp(Number(cfg.voiceVolume ?? 0.95), 0.2, 1.0);
+		const voiceVol = clamp(Number(cfg.voiceVolume ?? 1.0), 0.2, 1.5);
 		const isCurrent = () => this.gen === myGen;
 
 		this.transitioning = true;
@@ -409,7 +419,7 @@ export class RadioController {
 		try {
 			if (backend && opts.wasPlaying) {
 				if (style === 'serial') {
-					await this.fadeVolume(backend, savedVol, 0.02, 1100, cancelCtrl.signal);
+					await this.fadeVolume(backend, savedVol, FADE_FLOOR_VOLUME, 1200, cancelCtrl.signal);
 					if (!isCurrent() || cancelCtrl.signal.aborted) {
 						return;
 					}
@@ -419,7 +429,7 @@ export class RadioController {
 						diagnostics.warn('radio', `pause failed: ${errorMessage(error)}`);
 					}
 				} else {
-					await this.fadeVolume(backend, savedVol, 0.04, 800, cancelCtrl.signal);
+					await this.fadeVolume(backend, savedVol, FADE_FLOOR_VOLUME, 900, cancelCtrl.signal);
 					if (!isCurrent() || cancelCtrl.signal.aborted) {
 						return;
 					}
@@ -457,10 +467,13 @@ export class RadioController {
 
 			const startMusicAtLowVolume = async () => {
 				if (backend) {
-					await this.safeSetVolume(backend, 0.04);
+					await this.safeSetVolume(backend, FADE_FLOOR_VOLUME);
 				}
 				await opts.startMusic();
 				musicStarted = true;
+				if (backend && isCurrent() && !cancelCtrl.signal.aborted) {
+					await this.safeSetVolume(backend, FADE_FLOOR_VOLUME);
+				}
 			};
 
 			if (skippedDuringPrepare || speechCtrl.signal.aborted) {
@@ -474,9 +487,9 @@ export class RadioController {
 				if (backend) {
 					await this.fadeVolume(
 						backend,
-						0.04,
+						FADE_FLOOR_VOLUME,
 						this.savedUserVolume,
-						style === 'ducking' ? 1500 : 1600,
+						style === 'ducking' ? 1500 : 1800,
 						cancelCtrl.signal,
 					);
 				}
@@ -490,7 +503,7 @@ export class RadioController {
 			if (!prepared) {
 				throw new Error('radio broadcast preparation failed');
 			}
-			const duckVol = Math.min(this.savedUserVolume * 0.22, 0.22);
+			const duckVol = Math.min(this.savedUserVolume * 0.14, 0.14);
 
 			if (style === 'serial') {
 				await this.beginSpeaking(prepared, opts.track.title, opts.context.label);
@@ -510,6 +523,12 @@ export class RadioController {
 				if (!isCurrent() || cancelCtrl.signal.aborted) {
 					return;
 				}
+				if (!speechCtrl.signal.aborted && !cancelCtrl.signal.aborted && this.postSpeechPauseMs > 0) {
+					await sleepResolveOnAbort(this.postSpeechPauseMs, cancelCtrl.signal);
+				}
+				if (!isCurrent() || cancelCtrl.signal.aborted) {
+					return;
+				}
 				await startMusicAtLowVolume();
 				if (!isCurrent() || cancelCtrl.signal.aborted) {
 					return;
@@ -518,7 +537,7 @@ export class RadioController {
 				this.canSkip = false;
 				this.notifyStatus();
 				if (backend) {
-					await this.fadeVolume(backend, 0.04, this.savedUserVolume, 1600, cancelCtrl.signal);
+					await this.fadeVolume(backend, FADE_FLOOR_VOLUME, this.savedUserVolume, 2400, cancelCtrl.signal);
 				}
 				if (!isCurrent() || cancelCtrl.signal.aborted) {
 					return;
@@ -530,7 +549,7 @@ export class RadioController {
 					return;
 				}
 				if (backend) {
-					await this.fadeVolume(backend, 0.04, duckVol, 500, cancelCtrl.signal);
+					await this.fadeVolume(backend, FADE_FLOOR_VOLUME, duckVol, 600, cancelCtrl.signal);
 				}
 				if (!isCurrent() || cancelCtrl.signal.aborted) {
 					return;
@@ -554,11 +573,17 @@ export class RadioController {
 						return;
 					}
 				}
+				if (!speechCtrl.signal.aborted && !cancelCtrl.signal.aborted && this.postSpeechPauseMs > 0) {
+					await sleepResolveOnAbort(Math.round(this.postSpeechPauseMs * 0.65), cancelCtrl.signal);
+				}
+				if (!isCurrent() || cancelCtrl.signal.aborted) {
+					return;
+				}
 				this.phase = 'fading';
 				this.canSkip = false;
 				this.notifyStatus();
 				if (backend) {
-					await this.fadeVolume(backend, duckVol, this.savedUserVolume, 1500, cancelCtrl.signal);
+					await this.fadeVolume(backend, duckVol, this.savedUserVolume, 2000, cancelCtrl.signal);
 				}
 				if (!isCurrent() || cancelCtrl.signal.aborted) {
 					return;
@@ -573,7 +598,7 @@ export class RadioController {
 			try {
 				if (!musicStarted) {
 					if (backend) {
-						await this.safeSetVolume(backend, 0.04);
+						await this.safeSetVolume(backend, FADE_FLOOR_VOLUME);
 					}
 					await opts.startMusic();
 					musicStarted = true;
@@ -986,7 +1011,7 @@ export class RadioController {
 
 		const config = this.deps.getConfig();
 		const requestedProvider: RadioTtsProvider = config.ttsProvider || 'edge';
-		const voiceVol = clamp(Number(config.voiceVolume ?? 0.95), 0.2, 1.0);
+		const voiceVol = clamp(Number(config.voiceVolume ?? 1.0), 0.2, 1.5);
 		const text = (opts?.text || VOICE_PREVIEW_TEXT).trim() || VOICE_PREVIEW_TEXT;
 
 		opts?.onProgress?.({ state: 'preparing', requestedProvider });
@@ -1133,8 +1158,8 @@ export class RadioController {
 		this.notifyStatus();
 
 		let clip: SynthesizedClip | undefined;
-		const duckVol = Math.min(this.savedUserVolume * 0.22, 0.22);
-		const voiceVol = clamp(Number(config.voiceVolume ?? 0.95), 0.2, 1.0);
+		const duckVol = Math.min(this.savedUserVolume * 0.14, 0.14);
+		const voiceVol = clamp(Number(config.voiceVolume ?? 1.0), 0.2, 1.5);
 
 		try {
 			await this.fetchGreetingExtras(config, greeting, combined);
@@ -1186,11 +1211,17 @@ export class RadioController {
 			if (!isCurrent() || cancelCtrl.signal.aborted) {
 				return;
 			}
+			if (!speechCtrl.signal.aborted && !cancelCtrl.signal.aborted && this.postSpeechPauseMs > 0) {
+				await sleepResolveOnAbort(Math.round(this.postSpeechPauseMs * 0.65), cancelCtrl.signal);
+			}
+			if (!isCurrent() || cancelCtrl.signal.aborted) {
+				return;
+			}
 			this.phase = 'fading';
 			this.canSkip = false;
 			this.notifyStatus();
 			if (musicPlaying && backend) {
-				await this.fadeVolume(backend, duckVol, this.savedUserVolume, 1200, cancelCtrl.signal);
+				await this.fadeVolume(backend, duckVol, this.savedUserVolume, 1600, cancelCtrl.signal);
 			}
 			if (!isCurrent() || cancelCtrl.signal.aborted) {
 				return;
@@ -1294,7 +1325,7 @@ export class RadioController {
 			return;
 		}
 		try {
-			await backend.setVolume(clamp(volume, 0.01, 1));
+			await backend.setVolume(clamp(volume, 0, 1));
 		} catch (error) {
 			diagnostics.warn('radio', `setVolume failed: ${errorMessage(error)}`);
 		}
@@ -1310,14 +1341,15 @@ export class RadioController {
 		if (!backend || signal?.aborted) {
 			return;
 		}
-		const steps = Math.max(4, Math.min(12, Math.round(durationMs / 130)));
+		const steps = Math.max(4, Math.min(20, Math.round(durationMs / 120)));
 		const delay = this.fadeStepMs !== undefined ? this.fadeStepMs : durationMs / steps;
 		for (let i = 0; i <= steps; i += 1) {
 			if (signal?.aborted) {
 				return;
 			}
 			const progress = i / steps;
-			const eased = 0.5 - Math.cos(Math.PI * progress) / 2;
+			const eased =
+				to >= from ? Math.pow(progress, 2.4) : 1 - Math.pow(1 - progress, 2.2);
 			// Pin the final step exactly to the target so floating-point drift cannot
 			// leave the user volume at e.g. 0.8999999999999999 instead of 0.9.
 			const volume = i === steps ? to : from + (to - from) * eased;

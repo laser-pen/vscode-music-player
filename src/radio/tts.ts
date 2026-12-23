@@ -5,7 +5,14 @@ import { diagnostics } from '../diagnostics';
 import { isWsl } from '../shared-paths';
 import { powershellPath, toWindowsPath } from '../play/bridge';
 import type { RadioConfig, RadioTtsProvider } from './types';
-import { escapeXml, formatProsodyRate, synthesizeEdgeSpeech, type EdgeWsTransport } from './tts-edge';
+import { normalizeWavBuffer, normalizeWavFile } from './audio-gain';
+import {
+	escapeXml,
+	formatProsodyRate,
+	formatProsodyVolume,
+	synthesizeEdgeSpeech,
+	type EdgeWsTransport,
+} from './tts-edge';
 
 export interface SynthesizedClip {
 	path?: string;
@@ -14,6 +21,11 @@ export interface SynthesizedClip {
 	temporary: boolean;
 	textOnly?: boolean;
 	fallbackReason?: string;
+	gainApplied?: boolean;
+}
+
+export function voiceGainFromConfig(config: RadioConfig): number {
+	return clamp(Number(config.voiceVolume ?? 1.0), 0.2, 1.5);
 }
 
 const CLOUD_TTS_TIMEOUT_MS = 20_000;
@@ -625,6 +637,7 @@ export class RadioVoiceEngine {
 			text,
 			voice,
 			speed,
+			volume: voiceGainFromConfig(config),
 			signal,
 			transport: this.opts.edgeTransport,
 		});
@@ -656,9 +669,10 @@ export class RadioVoiceEngine {
 		const langMatch = /^([a-z]{2,3}-[A-Z]{2})/.exec(voice);
 		const lang = langMatch ? langMatch[1] : 'zh-CN';
 		const rate = formatProsodyRate(Number(config.ttsSpeed ?? 1.0));
+		const volAttr = formatProsodyVolume(voiceGainFromConfig(config));
 		const style = config.ttsStyle?.trim() || '';
 		const buildSsml = (withStyle: boolean): string => {
-			const prosody = `<prosody rate="${escapeXml(rate)}">${escapeXml(text)}</prosody>`;
+			const prosody = `<prosody rate="${escapeXml(rate)}" volume="${escapeXml(volAttr)}">${escapeXml(text)}</prosody>`;
 			const styled =
 				withStyle && style
 					? `<mstts:express-as style="${escapeXml(style)}">${prosody}</mstts:express-as>`
@@ -714,17 +728,18 @@ export class RadioVoiceEngine {
 			url += `${url.includes('?') ? '&' : '?'}key=${encodeURIComponent(apiKey)}`;
 		}
 		const speed = clamp(Number(config.ttsSpeed ?? 1.0), 0.25, 2.0);
+		const volumeGainDb = clamp(5 + (voiceGainFromConfig(config) - 1) * 8, -12, 10);
 		const buildBody = (withRate: boolean): string =>
 			JSON.stringify({
 				input: { text },
 				voice: { languageCode, name: voice },
 				audioConfig: {
 					audioEncoding: 'MP3',
-					...(withRate ? { speakingRate: speed } : {}),
+					...(withRate ? { speakingRate: speed, volumeGainDb } : {}),
 				},
 			});
 		let result = await this.postTts(url, buildBody(true), headers, signal);
-		if (result.status === 400 && speed !== 1) {
+		if (result.status === 400 && (speed !== 1 || volumeGainDb !== 0)) {
 			result = await this.postTts(url, buildBody(false), headers, signal);
 		}
 		if (!result.ok) {
@@ -763,7 +778,7 @@ export class RadioVoiceEngine {
 		};
 		const buildPrimaryBody = (url: string): string =>
 			/SpeechSynthesizer$/i.test(url)
-				? JSON.stringify({ model, input: { text, voice, format: 'mp3', sample_rate: 24000 } })
+				? JSON.stringify({ model, input: { text, voice, format: 'wav', sample_rate: 24000 } })
 				: JSON.stringify({ model, input: { text, voice, language_type: 'Chinese' } });
 		const minimalBody = JSON.stringify({ model, input: { text, voice } });
 
@@ -894,7 +909,12 @@ export class RadioVoiceEngine {
 			throw new Error('DashScope TTS returned no audio URL or data');
 		}
 
-		return this.saveTempAudio(buffer, ext, text, `DashScope · ${model}/${voice}`, signal);
+		const gainApplied = ext === 'wav';
+		if (gainApplied) {
+			buffer = normalizeWavBuffer(buffer, voiceGainFromConfig(config));
+		}
+		const clip = await this.saveTempAudio(buffer, ext, text, `DashScope · ${model}/${voice}`, signal);
+		return gainApplied ? { ...clip, gainApplied: true } : clip;
 	}
 
 	private async synthesizeOpenAi(text: string, config: RadioConfig, signal?: AbortSignal): Promise<SynthesizedClip> {
@@ -1018,11 +1038,17 @@ export class RadioVoiceEngine {
 		if (!fs.existsSync(outPath)) {
 			throw new Error('system voice produced no audio file');
 		}
+		const gainApplied = await normalizeWavFile(outPath, voiceGainFromConfig(config));
+		if (signal?.aborted) {
+			await this.removeFileSafe(outPath);
+			throw createAbortError();
+		}
 		return {
 			path: outPath,
 			text,
 			engineLabel: result?.voice?.trim() || 'Windows 系统语音',
 			temporary: true,
+			gainApplied,
 		};
 	}
 
@@ -1069,9 +1095,10 @@ export class RadioVoiceEngine {
 			await this.waitReadingTime(clip.text, signal);
 			return;
 		}
+		const effectivePlayVol = clip.gainApplied ? 1.0 : volume;
 		if (this.useWindows()) {
 			try {
-				await this.playWindows(clip, volume, signal);
+				await this.playWindows(clip, clamp(effectivePlayVol, 0, 1), signal);
 			} catch (error) {
 				if (signal?.aborted || isAbortError(error)) {
 					return;
@@ -1083,7 +1110,7 @@ export class RadioVoiceEngine {
 		}
 		if (process.platform === 'darwin') {
 			try {
-				await this.playCommand('afplay', ['-v', String(clamp(volume, 0, 1)), clip.path], signal);
+				await this.playCommand('afplay', ['-v', String(clamp(effectivePlayVol, 0, 1.5)), clip.path], signal);
 			} catch (error) {
 				if (signal?.aborted || isAbortError(error)) {
 					return;

@@ -240,10 +240,10 @@
         },
         "music.radio.voiceVolume": {
           "type": "number",
-          "default": 0.95,
+          "default": 1.0,
           "minimum": 0.2,
-          "maximum": 1.0,
-          "description": "Volume of AI Radio narration (0.2–1.0)."
+          "maximum": 1.5,
+          "description": "Volume of AI Radio narration (0.2–1.5). Broadcast loudness normalization keeps narration balanced against music."
         }
       }
     }
