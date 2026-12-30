@@ -13,6 +13,7 @@ import type { TokenManager } from './api/tokens';
 import {
 	LIBRARY_SCHEMA,
 	type AudioTier,
+	type CatalogArtistDetail,
 	type ForYouData,
 	type Library,
 	type NowPlaying,
@@ -127,6 +128,7 @@ let lastState: NowPlaying | undefined;
 let backendAuthOk = false;
 let forYouCache: { data: ForYouData; fetchedAt: number } | undefined;
 const fullAlbumCache = new Map<string, { catalogAlbumId: string; tracks: Track[] }>();
+const resolvedCatalogArtistCache = new Map<string, CatalogArtistDetail>();
 let pendingLibraryRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 const LIBRARY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -500,6 +502,7 @@ function initRuntime(context: vscode.ExtensionContext, isProbe: boolean): void {
 	}
 	forYouCache = undefined;
 	fullAlbumCache.clear();
+	resolvedCatalogArtistCache.clear();
 	stopCloudAuthWatcher();
 	cloudAccountConnected = false;
 	unsubBackendPush?.();
@@ -1080,6 +1083,7 @@ async function signOut(): Promise<void> {
 	library = undefined;
 	forYouCache = undefined;
 	fullAlbumCache.clear();
+	resolvedCatalogArtistCache.clear();
 	if (pendingLibraryRefreshTimer) {
 		clearTimeout(pendingLibraryRefreshTimer);
 		pendingLibraryRefreshTimer = undefined;
@@ -1264,6 +1268,7 @@ async function disconnectCloudAccount(): Promise<void> {
 	cloudAccountConnected = false;
 	forYouCache = undefined;
 	fullAlbumCache.clear();
+	resolvedCatalogArtistCache.clear();
 	await pushAuth();
 	void panel?.webview.postMessage({
 		type: 'cloudAccountResult',
@@ -2824,16 +2829,31 @@ type InboundMessage =
 	| { type: 'jump'; index: number }
 	| { type: 'catalogSearch'; query: string; requestId: number }
 	| { type: 'loadForYou'; force?: boolean }
-	| { type: 'catalogTracks'; kind: 'album' | 'playlist'; id: string; isLibrary?: boolean }
+	| {
+			type: 'catalogTracks';
+			kind: 'album' | 'playlist';
+			id: string;
+			isLibrary?: boolean;
+			title?: string;
+			artist?: string;
+			catalogSongId?: string;
+	  }
 	| {
 			type: 'playCatalogCollection';
 			kind: 'album' | 'playlist';
 			id: string;
 			title: string;
+			artist?: string;
 			isLibrary?: boolean;
 			shuffled?: boolean;
 	  }
-	| { type: 'catalogArtist'; id: string }
+	| {
+			type: 'catalogArtist';
+			id: string;
+			name?: string;
+			catalogSongId?: string;
+			songTitle?: string;
+	  }
 	| {
 			type: 'addToLibrary';
 			kind: 'song' | 'album' | 'playlist';
@@ -3199,6 +3219,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				.update('metadataLanguage', nextLanguage, vscode.ConfigurationTarget.Global);
 			forYouCache = undefined;
 			fullAlbumCache.clear();
+			resolvedCatalogArtistCache.clear();
 			cache?.tracks.clear();
 			void pushAuth();
 			void refreshLibrary();
@@ -3213,6 +3234,7 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 			cache?.artistLocale.clear();
 			forYouCache = undefined;
 			fullAlbumCache.clear();
+			resolvedCatalogArtistCache.clear();
 			void pushAuth();
 			return;
 		}
@@ -3657,6 +3679,62 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				return;
 			}
 			try {
+				if (message.kind === 'album' && message.id.startsWith('lookup:')) {
+					if (!backend.capabilities.supportsCatalogSearch || !source.resolveFullAlbum) {
+						void panel?.webview.postMessage({
+							type: 'catalogTracksResult',
+							kind: 'album',
+							id: message.id,
+							tracks: [],
+							error: '当前播放模式不支持加载目录专辑',
+						});
+						return;
+					}
+					const resolved = await source.resolveFullAlbum({
+						title: message.title || message.id.slice(7),
+						artist: message.artist,
+						libraryTracks: message.catalogSongId
+							? [
+									{
+										id: `cat:${message.catalogSongId}`,
+										catalogId: message.catalogSongId,
+										title: message.title || '',
+										artist: message.artist || '',
+										album: message.title || '',
+										durationMs: 0,
+									},
+								]
+							: undefined,
+					});
+					if (!resolved || !resolved.tracks.length) {
+						void panel?.webview.postMessage({
+							type: 'catalogTracksResult',
+							kind: 'album',
+							id: message.id,
+							tracks: [],
+							error: '未在 Apple Music 目录中找到该专辑',
+						});
+						return;
+					}
+					const mapped = resolved.tracks.map((t) => {
+						const pref = preferLibraryTrack(t);
+						return {
+							...pref,
+							albumCatalogId: pref.albumCatalogId ?? resolved.catalogAlbumId,
+							trackNumber: pref.trackNumber ?? t.trackNumber,
+						};
+					});
+					const lang = currentMetadataLanguage();
+					cache?.tracks.set(`cat:album:${message.id}:${lang}`, mapped);
+					void panel?.webview.postMessage({
+						type: 'catalogTracksResult',
+						kind: 'album',
+						id: message.id,
+						resolvedId: resolved.catalogAlbumId,
+						tracks: mapped,
+					});
+					return;
+				}
 				const tracks = await fetchCatalogCollectionTracks(message.kind, message.id, message.isLibrary);
 				void panel?.webview.postMessage({
 					type: 'catalogTracksResult',
@@ -3681,11 +3759,28 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				return;
 			}
 			try {
-				const tracks = await fetchCatalogCollectionTracks(
-					message.kind,
-					message.id,
-					message.isLibrary,
-				);
+				let tracks: Track[];
+				if (message.kind === 'album' && message.id.startsWith('lookup:')) {
+					const lang = currentMetadataLanguage();
+					const cached = cache?.tracks.get(`cat:album:${message.id}:${lang}`);
+					if (cached?.length) {
+						tracks = cached;
+					} else if (backend.capabilities.supportsCatalogSearch && source?.resolveFullAlbum) {
+						const resolved = await source.resolveFullAlbum({
+							title: message.title || message.id.slice(7),
+							artist: message.artist,
+						});
+						tracks = resolved?.tracks ?? [];
+					} else {
+						tracks = [];
+					}
+				} else {
+					tracks = await fetchCatalogCollectionTracks(
+						message.kind,
+						message.id,
+						message.isLibrary,
+					);
+				}
 				const mapped = tracks.map(preferLibraryTrack);
 				if (mapped.length) {
 					return playContext(
@@ -3713,8 +3808,41 @@ async function handleMessage(message: InboundMessage, context: vscode.ExtensionC
 				return;
 			}
 			try {
-				const detail = await activeSource.catalogArtistDetail!(message.id);
-				void panel?.webview.postMessage({ type: 'catalogArtistResult', id: message.id, detail });
+				let detail: CatalogArtistDetail | undefined;
+				if (message.id.startsWith('name:')) {
+					const lang = currentMetadataLanguage();
+					const cacheKey = `${message.id}:${lang}`;
+					detail = resolvedCatalogArtistCache.get(cacheKey);
+					if (!detail && activeSource.resolveCatalogArtist) {
+						detail = await activeSource.resolveCatalogArtist({
+							name: message.name || message.id.slice(5),
+							catalogSongId: message.catalogSongId,
+							songTitle: message.songTitle,
+						});
+						if (detail) {
+							resolvedCatalogArtistCache.set(cacheKey, detail);
+						}
+					}
+					if (!detail) {
+						void panel?.webview.postMessage({
+							type: 'catalogArtistResult',
+							id: message.id,
+							error: '未在 Apple Music 目录中找到该艺人',
+						});
+						return;
+					}
+				} else {
+					detail = await activeSource.catalogArtistDetail!(message.id);
+				}
+				const mappedDetail: CatalogArtistDetail = {
+					...detail,
+					topSongs: detail.topSongs.map(preferLibraryTrack),
+				};
+				void panel?.webview.postMessage({
+					type: 'catalogArtistResult',
+					id: message.id,
+					detail: mappedDetail,
+				});
 			} catch (e) {
 				diagnostics.warn('catalog', `catalog artist detail failed: ${errorMessage(e)}`);
 				void panel?.webview.postMessage({

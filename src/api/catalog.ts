@@ -42,6 +42,12 @@ export interface ResolvedFullAlbum {
 	tracks: Track[];
 }
 
+export interface ResolveCatalogArtistInput {
+	name: string;
+	catalogSongId?: string;
+	songTitle?: string;
+}
+
 interface Artwork {
 	url?: string;
 }
@@ -67,7 +73,8 @@ interface Resource {
 	type?: string;
 	attributes?: ResourceAttributes;
 	relationships?: {
-		albums?: { data?: { id?: string }[] };
+		albums?: { data?: { id?: string; attributes?: ResourceAttributes }[] };
+		artists?: { data?: { id?: string; attributes?: ResourceAttributes }[] };
 		contents?: { data?: Resource[] };
 	};
 }
@@ -948,8 +955,10 @@ export class AppleMusicCatalogClient {
 
 	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
 		const lang = this.language();
+		const mode = normalizeMetadataLanguage(lang);
 		const basePath = `/v1/catalog/${this.storefront}/artists/${encodeURIComponent(catalogId)}?views=top-songs,full-albums`;
-		const path = withLanguage(basePath, lang);
+		const reqLang = mode === 'zh-en' ? 'storefront' : lang;
+		const path = withLanguage(basePath, reqLang);
 		const body = await this.withDev((dev) =>
 			apiRequest<{
 				data?: {
@@ -977,7 +986,6 @@ export class AppleMusicCatalogClient {
 				.map(mapCatalogAlbum)
 				.filter((a): a is CatalogAlbum => !!a),
 		};
-		const mode = normalizeMetadataLanguage(lang);
 		if (mode === 'storefront') {
 			return detail;
 		}
@@ -1014,6 +1022,206 @@ export class AppleMusicCatalogClient {
 				artist: localizedAlbums[index]?.subtitle || album.artist,
 			})),
 		};
+	}
+
+	private async searchCatalogArtists(query: string, limit = 8): Promise<CatalogArtist[]> {
+		const q = query.trim();
+		if (!q) {
+			return [];
+		}
+		const lang = this.language();
+		const hasLang = !!lang && lang !== 'storefront';
+		const basePath = `/v1/catalog/${this.storefront}/search?term=${encodeURIComponent(q)}&types=artists&limit=${limit}`;
+		const fetchArtists = async (p: string) =>
+			this.withDev((dev) =>
+				apiRequest<{ results?: { artists?: { data?: Resource[] } } }>({
+					path: p,
+					developer: dev,
+					method: 'GET',
+					host: 'api',
+				}),
+			);
+		try {
+			let body = await fetchArtists(withLanguage(basePath, lang));
+			let rows = body?.results?.artists?.data ?? [];
+			if (!rows.length && hasLang) {
+				body = await fetchArtists(basePath);
+				rows = body?.results?.artists?.data ?? [];
+			}
+			return rows.map(mapCatalogArtist).filter((a): a is CatalogArtist => !!a);
+		} catch (err) {
+			diagnostics.warn(
+				'catalog',
+				`catalog artist search failed, falling back to iTunes search: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			const params = new URLSearchParams({
+				term: q,
+				country: this.storefront || 'us',
+				entity: 'musicArtist',
+				limit: String(limit),
+			});
+			try {
+				const res = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+				if (!res.ok) {
+					return [];
+				}
+				const body = (await res.json()) as {
+					results?: {
+						artistId?: number;
+						artistName?: string;
+						primaryGenreName?: string;
+					}[];
+				};
+				const out: CatalogArtist[] = [];
+				for (const item of body.results ?? []) {
+					if (item.artistId === undefined || !item.artistName) {
+						continue;
+					}
+					out.push({
+						id: String(item.artistId),
+						name: item.artistName,
+						genres: item.primaryGenreName ? [item.primaryGenreName] : undefined,
+					});
+				}
+				return out;
+			} catch {
+				return [];
+			}
+		}
+	}
+
+	async resolveCatalogArtist(input: ResolveCatalogArtistInput): Promise<CatalogArtistDetail | undefined> {
+		const rawName = (input.name ?? '').trim();
+		const cleanPrimary = rawName
+			.replace(/\s*\((?:feat\.?|ft\.?|featuring|with)\s+[^)]+\)\s*$/i, '')
+			.replace(/\s+(?:feat\.?|ft\.?|featuring|with)\s+.+$/i, '')
+			.trim();
+		const splitMatch = cleanPrimary.match(/^(.*?)(?:\s*(?:&(?!\s+The\b)|,(?!\s+The\b)|×|、|\s+[xX]\s+)\s*)/);
+		const primaryName = splitMatch && splitMatch[1]?.trim() ? splitMatch[1].trim() : cleanPrimary;
+		const targetNames = [...new Set([rawName, primaryName].map(normText).filter(Boolean))];
+
+		const tryLoadArtistId = async (artistId: string | undefined): Promise<CatalogArtistDetail | undefined> => {
+			if (!artistId || !/^\d+$/.test(artistId)) {
+				return undefined;
+			}
+			try {
+				return await this.catalogArtistDetail(artistId);
+			} catch (err) {
+				diagnostics.warn(
+					'catalog',
+					`failed loading catalog artist ${artistId}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+				return undefined;
+			}
+		};
+
+		// 1. Exact resolution via song catalogId -> /songs/{id}?include=artists
+		const songId = (input.catalogSongId ?? '').replace(/^cat:/, '').trim();
+		if (/^\d+$/.test(songId)) {
+			try {
+				const songPath = `/v1/catalog/${this.storefront}/songs/${encodeURIComponent(songId)}?include=artists`;
+				const body = await this.withDev((dev) =>
+					apiRequest<PagedResources>({ path: songPath, developer: dev, method: 'GET', host: 'api' }),
+				);
+				const relArtists = body?.data?.[0]?.relationships?.artists?.data ?? [];
+				const includedById = new Map<string, Resource>();
+				for (const inc of body?.included ?? []) {
+					if (inc.id) {
+						includedById.set(String(inc.id), inc);
+					}
+				}
+				let chosenId: string | undefined;
+				if (relArtists.length > 1 && targetNames.length) {
+					const matched = relArtists.find((ref) => {
+						const name = ref.attributes?.name ?? includedById.get(String(ref.id ?? ''))?.attributes?.name;
+						const n = normText(name);
+						return !!n && targetNames.some((t) => n === t || n.includes(t) || t.includes(n));
+					});
+					chosenId = matched?.id ? String(matched.id) : undefined;
+				}
+				if (!chosenId && relArtists[0]?.id) {
+					chosenId = String(relArtists[0].id);
+				}
+				const hit = await tryLoadArtistId(chosenId);
+				if (hit) {
+					return hit;
+				}
+			} catch (err) {
+				diagnostics.warn(
+					'catalog',
+					`catalog song artist lookup failed for ${songId}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+
+		// 2. Catalog artist search by display / primary name
+		const queries = [...new Set([rawName, primaryName].filter((s) => s && !isVariousArtist(s)))];
+		let bestArtist: CatalogArtist | undefined;
+		let bestScore = -Infinity;
+		for (const q of queries) {
+			const candidates = await this.searchCatalogArtists(q, 8);
+			candidates.forEach((cand, idx) => {
+				const cn = normText(cand.name);
+				if (!cn) {
+					return;
+				}
+				let score = 0;
+				for (const target of targetNames) {
+					if (cn === target) {
+						score = Math.max(score, 12);
+					} else if (cn.includes(target) || target.includes(cn)) {
+						score = Math.max(score, 6);
+					}
+				}
+				if (score === 0 && idx === 0 && candidates.length === 1) {
+					score = 4;
+				}
+				if (idx === 0) {
+					score += 1;
+				}
+				if (score > bestScore) {
+					bestScore = score;
+					bestArtist = cand;
+				}
+			});
+			if (bestScore >= 12) {
+				break;
+			}
+		}
+		if (bestArtist && bestScore >= 6) {
+			const hit = await tryLoadArtistId(bestArtist.id);
+			if (hit) {
+				return hit;
+			}
+		}
+
+		// 3. Song-title assisted lookup (handles cross-language artist names when song came directly from Music.app)
+		const songTitle = (input.songTitle ?? '').trim();
+		if (songTitle) {
+			try {
+				const term = primaryName && !isVariousArtist(primaryName) ? `${songTitle} ${primaryName}` : songTitle;
+				const searchRes = await this.search(term, 5);
+				const firstSongId = searchRes.songs[0]?.catalogId;
+				if (firstSongId && /^\d+$/.test(firstSongId)) {
+					const songPath = `/v1/catalog/${this.storefront}/songs/${encodeURIComponent(firstSongId)}?include=artists`;
+					const body = await this.withDev((dev) =>
+						apiRequest<PagedResources>({ path: songPath, developer: dev, method: 'GET', host: 'api' }),
+					);
+					const artistId = body?.data?.[0]?.relationships?.artists?.data?.[0]?.id;
+					const hit = await tryLoadArtistId(artistId ? String(artistId) : undefined);
+					if (hit) {
+						return hit;
+					}
+				}
+			} catch {
+				// fall through to best-effort artist match
+			}
+		}
+
+		if (bestArtist) {
+			return await tryLoadArtistId(bestArtist.id);
+		}
+		return undefined;
 	}
 
 	async loadForYou(libraryHint?: Library): Promise<ForYouData> {

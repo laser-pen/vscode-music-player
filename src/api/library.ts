@@ -1,5 +1,10 @@
 import { ApiHttpError, apiGet, apiRequest, ORIGIN, TokenManager } from '../api/tokens';
-import { AppleMusicCatalogClient, type ResolveFullAlbumInput, type ResolvedFullAlbum } from './catalog';
+import {
+	AppleMusicCatalogClient,
+	type ResolveCatalogArtistInput,
+	type ResolveFullAlbumInput,
+	type ResolvedFullAlbum,
+} from './catalog';
 import {
 	MetadataLocalizer,
 	normalizeMetadataLanguage,
@@ -386,6 +391,10 @@ export class LibrarySource implements LibraryProvider {
 
 	async catalogArtistDetail(catalogId: string): Promise<CatalogArtistDetail> {
 		return this.catalog.catalogArtistDetail(catalogId);
+	}
+
+	async resolveCatalogArtist(input: ResolveCatalogArtistInput): Promise<CatalogArtistDetail | undefined> {
+		return this.catalog.resolveCatalogArtist(input);
 	}
 
 	async addToLibrary(

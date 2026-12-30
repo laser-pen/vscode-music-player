@@ -1028,7 +1028,27 @@ window.addEventListener('message', (event) => {
 			catalogTracksErrors.set(key, String(message.error));
 		} else {
 			catalogTracksErrors.delete(key);
-			catalogTracksCache.set(key, Array.isArray(message.tracks) ? message.tracks : []);
+			const rows = Array.isArray(message.tracks) ? message.tracks : [];
+			catalogTracksCache.set(key, rows);
+			if (message.resolvedId && detail && detail.kind === `catalog-${kind}` && String(detail.id) === id) {
+				detail.resolvedCatalogId = String(message.resolvedId);
+				const actionsRow = document.querySelector('.detail .hero-actions');
+				if (actionsRow && !actionsRow.querySelector('.lib-collection-add')) {
+					const btn = makeCollectionAddButton(
+						{
+							kind,
+							id: detail.resolvedCatalogId,
+							title: detail.label || detail.name || '',
+							subtitle: detail.subtitle || '',
+						},
+						'am-pill',
+						'pill',
+					);
+					if (btn) {
+						actionsRow.appendChild(btn);
+					}
+				}
+			}
 		}
 		if (detail && detail.kind === `catalog-${kind}` && String(detail.id) === id) {
 			const slot = document.getElementById('detail-tracks-slot');
@@ -1058,6 +1078,9 @@ window.addEventListener('message', (event) => {
 			catalogArtistErrors.delete(id);
 			if (message.detail) {
 				catalogArtistCache.set(id, message.detail);
+				if (message.detail.id && String(message.detail.id) !== id) {
+					catalogArtistCache.set(String(message.detail.id), message.detail);
+				}
 			}
 		}
 		if (detail && detail.kind === 'catalog-artist' && String(detail.id) === id) {
@@ -1823,10 +1846,10 @@ function primaryArtistFallback(raw) {
 	return match && match[1] && match[1].trim() ? match[1].trim() : clean;
 }
 
-function jumpToArtist(artistName) {
+function findLibraryArtistName(artistName) {
 	const raw = (artistName || '').trim();
 	if (!raw || !library) {
-		return false;
+		return null;
 	}
 	const artists = library.artists || [];
 	let target = artists.find((a) => a.name === raw)?.name;
@@ -1846,50 +1869,144 @@ function jumpToArtist(artistName) {
 		const fallback = primaryArtistFallback(raw);
 		target = artists.find((a) => a.name.toLowerCase() === fallback.toLowerCase())?.name;
 	}
-	if (!target) {
-		return false;
-	}
-	if (nowVisible) {
-		nowVisible = false;
-		applyNowVisibility();
-	}
-	openDetail({ kind: 'artist', name: target, label: target }, detail ? detailFrom : page);
-	return true;
+	return target || null;
 }
 
-function jumpToAlbum(albumTitle, artistName) {
+function isGenericArtistLabel(name) {
+	const n = normTextSimple(name);
+	return !n || n === 'various artists' || n === 'various' || n === '群星' || n === 'va' || n === 'apple music 专辑' || n === 'apple music 歌单';
+}
+
+function canNavigateToArtist(artistName) {
+	const raw = (artistName || '').trim();
+	if (!raw) {
+		return false;
+	}
+	if (findLibraryArtistName(raw)) {
+		return true;
+	}
+	return canSearchCatalog() && !isGenericArtistLabel(raw);
+}
+
+function findLibraryAlbum(albumTitle, artistName) {
 	const title = (albumTitle || '').trim();
 	const artist = (artistName || '').trim();
 	if (!title || !library) {
+		return null;
+	}
+	return (
+		(library.albums || []).find((a) => a.title === title && (!artist || (a.artist || '').trim() === artist)) ||
+		(library.albums || []).find((a) => a.title === title) ||
+		null
+	);
+}
+
+function canNavigateToAlbum(albumTitle, artistName) {
+	const title = (albumTitle || '').trim();
+	if (!title) {
 		return false;
 	}
-	const match =
-		(library.albums || []).find((a) => a.title === title && (!artist || (a.artist || '').trim() === artist)) ||
-		(library.albums || []).find((a) => a.title === title);
-	if (!match) {
+	if (findLibraryAlbum(title, artistName)) {
+		return true;
+	}
+	return canSearchCatalog();
+}
+
+function jumpToArtist(artistName, hint = null) {
+	const raw = (artistName || '').trim();
+	if (!raw) {
+		return false;
+	}
+	const target = findLibraryArtistName(raw);
+	if (target) {
+		if (nowVisible) {
+			nowVisible = false;
+			applyNowVisibility();
+		}
+		openDetail({ kind: 'artist', name: target, label: target }, detail ? detailFrom : page);
+		return true;
+	}
+	if (!canSearchCatalog() || isGenericArtistLabel(raw)) {
 		return false;
 	}
 	if (nowVisible) {
 		nowVisible = false;
 		applyNowVisibility();
 	}
-	openDetail({ kind: 'album', id: match.id, label: match.title }, detail ? detailFrom : page);
+	const lookupId = `name:${raw}`;
+	const cached = catalogArtistCache.get(lookupId);
+	const resolvedId = cached && cached.id ? String(cached.id) : lookupId;
+	openDetail(
+		{
+			kind: 'catalog-artist',
+			id: resolvedId,
+			name: raw,
+			label: (cached && cached.name) || raw,
+			artworkUrl: cached && cached.artworkUrl,
+			genres: cached && cached.genres,
+			catalogSongId: hint && hint.catalogId ? String(hint.catalogId).replace(/^cat:/, '') : '',
+			songTitle: hint && hint.songTitle ? String(hint.songTitle) : '',
+		},
+		detail ? detailFrom : page,
+	);
 	return true;
 }
 
-function renderArtistAlbumLinks(container, artist, album) {
+function jumpToAlbum(albumTitle, artistName, hint = null) {
+	const title = (albumTitle || '').trim();
+	const artist = (artistName || '').trim();
+	if (!title) {
+		return false;
+	}
+	const match = findLibraryAlbum(title, artist);
+	if (match) {
+		if (nowVisible) {
+			nowVisible = false;
+			applyNowVisibility();
+		}
+		openDetail({ kind: 'album', id: match.id, label: match.title }, detail ? detailFrom : page);
+		return true;
+	}
+	if (!canSearchCatalog()) {
+		return false;
+	}
+	if (nowVisible) {
+		nowVisible = false;
+		applyNowVisibility();
+	}
+	const albumCatalogId = hint && hint.albumCatalogId ? String(hint.albumCatalogId) : '';
+	const id = albumCatalogId || `lookup:${title}${artist ? `::${artist}` : ''}`;
+	openDetail(
+		{
+			kind: 'catalog-album',
+			id,
+			label: title,
+			name: title,
+			subtitle: artist || 'Apple Music 专辑',
+			artist,
+			artworkUrl: hint && hint.artworkUrl ? hint.artworkUrl : undefined,
+			catalogSongId: hint && hint.catalogId ? String(hint.catalogId).replace(/^cat:/, '') : '',
+		},
+		detail ? detailFrom : page,
+	);
+	return true;
+}
+
+function renderArtistAlbumLinks(container, artist, album, hint = null) {
 	container.replaceChildren();
 	const artistTrim = (artist || '').trim();
 	const albumTrim = (album || '').trim();
 	if (artistTrim) {
 		const span = document.createElement('span');
-		span.className = 'meta-link';
 		span.textContent = artistTrim;
-		span.title = `前往艺人：${artistTrim}`;
-		span.addEventListener('click', (event) => {
-			event.stopPropagation();
-			jumpToArtist(artistTrim);
-		});
+		if (canNavigateToArtist(artistTrim)) {
+			span.className = 'meta-link';
+			span.title = `前往艺人：${artistTrim}`;
+			span.addEventListener('click', (event) => {
+				event.stopPropagation();
+				jumpToArtist(artistTrim, hint);
+			});
+		}
 		container.appendChild(span);
 	}
 	if (artistTrim && albumTrim) {
@@ -1897,19 +2014,27 @@ function renderArtistAlbumLinks(container, artist, album) {
 	}
 	if (albumTrim) {
 		const span = document.createElement('span');
-		span.className = 'meta-link';
 		span.textContent = albumTrim;
-		span.title = `前往专辑：${albumTrim}`;
-		span.addEventListener('click', (event) => {
-			event.stopPropagation();
-			jumpToAlbum(albumTrim, artistTrim);
-		});
+		if (canNavigateToAlbum(albumTrim, artistTrim)) {
+			span.className = 'meta-link';
+			span.title = `前往专辑：${albumTrim}`;
+			span.addEventListener('click', (event) => {
+				event.stopPropagation();
+				jumpToAlbum(albumTrim, artistTrim, hint);
+			});
+		}
 		container.appendChild(span);
 	}
 }
 
 function gotoPlayingAlbum() {
-	if (!state || !jumpToAlbum(state.album, state.artist)) {
+	if (
+		!state ||
+		!jumpToAlbum(state.album, state.artist, {
+			catalogId: state.catalogId,
+			artworkUrl: state.artworkUrl,
+		})
+	) {
 		openNow();
 	}
 }
@@ -5557,6 +5682,15 @@ function renderCompactSongs(songs, label, query = '') {
 		const img = track.artworkUrl
 			? `<img class="compact-song-art" src="${artSize(track.artworkUrl, 96)}" alt="" loading="lazy">`
 			: '';
+		const artistTarget = (track.primaryArtist || track.artist || '').trim();
+		const artistClickable = artistTarget && canNavigateToArtist(artistTarget);
+		const artistHtml = track.artist
+			? artistClickable
+				? `<span class="compact-song-artist is-link" data-jump-artist="1" title="前往艺人：${escapeHtml(artistTarget)}">${highlightMatch(track.artist, query)}</span>`
+				: `<span>${highlightMatch(track.artist, query)}</span>`
+			: '';
+		const albumHtml = track.album ? `<span>${highlightMatch(track.album, query)}</span>` : '';
+		const subHtml = artistHtml && albumHtml ? `${artistHtml} — ${albumHtml}` : artistHtml || albumHtml;
 		row.innerHTML = `
 			<div class="compact-song-art-wrap">
 				${img}
@@ -5564,7 +5698,7 @@ function renderCompactSongs(songs, label, query = '') {
 			</div>
 			<div class="compact-song-meta">
 				<div class="compact-song-title" title="${escapeHtml(track.title)}">${highlightMatch(track.title, query)}</div>
-				<div class="compact-song-sub">${highlightMatch([track.artist, track.album].filter(Boolean).join(' — '), query)}</div>
+				<div class="compact-song-sub">${subHtml}</div>
 			</div>
 			<span class="compact-song-time">${formatMs(track.durationMs)}</span>`;
 		if (manage) {
@@ -5572,6 +5706,15 @@ function renderCompactSongs(songs, label, query = '') {
 		}
 		row.addEventListener('click', (event) => {
 			if (event.target.closest('.lib-action-btn, .lib-add-btn, .lib-del-btn, .lib-collection-add, .lib-action-slot')) {
+				return;
+			}
+			const artistJump = event.target.closest('[data-jump-artist]');
+			if (artistJump && artistTarget) {
+				event.stopPropagation();
+				if (query) {
+					recordSearch(query);
+				}
+				jumpToArtist(artistTarget, { catalogId: track.catalogId, songTitle: track.title });
 				return;
 			}
 			if (query) {
@@ -6337,11 +6480,18 @@ function trackList(tracks, label, showArtist = false) {
 	const list = document.createElement('div');
 	list.className = 'tracks';
 	const manage = canManageLibrary();
+	const effectiveShowArtist =
+		showArtist ||
+		new Set(tracks.map((t) => normTextSimple(t.primaryArtist || t.artist)).filter(Boolean)).size > 1;
 	tracks.forEach((track, index) => {
 		const row = document.createElement('div');
 		row.className = manage ? 'track-row has-lib-actions' : 'track-row';
 		row.dataset.trackId = track.id;
-		const sub = showArtist && track.artist ? `<span class="track-artist-sub">${escapeHtml(track.artist)}</span>` : '';
+		const artistTarget = (track.primaryArtist || track.artist || '').trim();
+		const artistClickable = effectiveShowArtist && artistTarget && canNavigateToArtist(artistTarget);
+		const sub = effectiveShowArtist && track.artist
+			? `<span class="track-artist-sub${artistClickable ? ' is-link' : ''}"${artistClickable ? ` data-jump-artist="1" title="前往艺人：${escapeHtml(artistTarget)}"` : ''}>${escapeHtml(track.artist)}</span>`
+			: '';
 		const rowNum = showArtist ? index + 1 : (track.trackNumber || index + 1);
 		row.innerHTML = `
 			<span class="track-index-cell">
@@ -6360,6 +6510,12 @@ function trackList(tracks, label, showArtist = false) {
 		}
 		row.addEventListener('click', (event) => {
 			if (event.target.closest('.lib-action-btn, .lib-add-btn, .lib-del-btn, .lib-collection-add, .lib-action-slot')) {
+				return;
+			}
+			const artistJump = event.target.closest('[data-jump-artist]');
+			if (artistJump && artistTarget) {
+				event.stopPropagation();
+				jumpToArtist(artistTarget, { catalogId: track.catalogId, songTitle: track.title });
 				return;
 			}
 			send({ type: 'playTrack', trackId: track.id, tracks, label });
@@ -6526,7 +6682,7 @@ function updateDetailTracksInPlace(kind, id, rows) {
 	return false;
 }
 
-function requestCatalogTracks(kind, id, force = false) {
+function requestCatalogTracks(kind, id, force = false, meta = null) {
 	const key = `${kind}:${id}`;
 	if (!force && catalogTracksCache.has(key)) {
 		return;
@@ -6536,10 +6692,18 @@ function requestCatalogTracks(kind, id, force = false) {
 	}
 	catalogTracksLoading.add(key);
 	catalogTracksErrors.delete(key);
-	send({ type: 'catalogTracks', kind, id: String(id), isLibrary: false });
+	send({
+		type: 'catalogTracks',
+		kind,
+		id: String(id),
+		isLibrary: false,
+		...(meta && meta.title ? { title: meta.title } : {}),
+		...(meta && meta.artist ? { artist: meta.artist } : {}),
+		...(meta && meta.catalogSongId ? { catalogSongId: meta.catalogSongId } : {}),
+	});
 }
 
-function requestCatalogArtist(id, force = false) {
+function requestCatalogArtist(id, force = false, meta = null) {
 	const key = String(id);
 	if (!force && catalogArtistCache.has(key)) {
 		return;
@@ -6549,7 +6713,13 @@ function requestCatalogArtist(id, force = false) {
 	}
 	catalogArtistLoading.add(key);
 	catalogArtistErrors.delete(key);
-	send({ type: 'catalogArtist', id: key });
+	send({
+		type: 'catalogArtist',
+		id: key,
+		...(meta && meta.name ? { name: meta.name } : {}),
+		...(meta && meta.catalogSongId ? { catalogSongId: meta.catalogSongId } : {}),
+		...(meta && meta.songTitle ? { songTitle: meta.songTitle } : {}),
+	});
 }
 
 function renderCatalogTracksError(kind, id, error) {
@@ -6562,7 +6732,11 @@ function renderCatalogTracksError(kind, id, error) {
 	retry.textContent = '重试';
 	retry.addEventListener('click', () => {
 		catalogTracksErrors.delete(`${kind}:${id}`);
-		requestCatalogTracks(kind, id, true);
+		requestCatalogTracks(kind, id, true, {
+			title: (detail && (detail.label || detail.name)) || '',
+			artist: (detail && (detail.artist || detail.subtitle)) || '',
+			catalogSongId: (detail && detail.catalogSongId) || '',
+		});
 	});
 	box.appendChild(retry);
 	return box;
@@ -6578,7 +6752,11 @@ function renderCatalogArtistError(id, error) {
 	retry.textContent = '重试';
 	retry.addEventListener('click', () => {
 		catalogArtistErrors.delete(String(id));
-		requestCatalogArtist(id, true);
+		requestCatalogArtist(id, true, {
+			name: (detail && (detail.name || detail.label)) || '',
+			catalogSongId: (detail && detail.catalogSongId) || '',
+			songTitle: (detail && detail.songTitle) || '',
+		});
 	});
 	box.appendChild(retry);
 	return box;
@@ -6702,7 +6880,11 @@ function renderCatalogArtistDetailPage() {
 		fillCatalogArtistContent(slot, detail, cached);
 	} else {
 		slot.appendChild(empty('正在读取艺人热门歌曲…'));
-		requestCatalogArtist(id);
+		requestCatalogArtist(id, false, {
+			name: detail.name || detail.label || '',
+			catalogSongId: detail.catalogSongId || '',
+			songTitle: detail.songTitle || '',
+		});
 	}
 
 	content.replaceChildren(container);
@@ -6746,6 +6928,8 @@ function renderCatalogDetail() {
 	if (rows) {
 		metaParts.push(`${rows.length} 首歌曲`);
 	}
+	const catalogArtistName = kind === 'album' ? (detail.artist || detail.subtitle || '').trim() : '';
+	const canClickCatalogArtist = kind === 'album' && catalogArtistName && canNavigateToArtist(catalogArtistName);
 	const heroEl = hero(
 		detail.artworkUrl,
 		title,
@@ -6758,6 +6942,7 @@ function renderCatalogDetail() {
 					kind,
 					id,
 					title,
+					artist: catalogArtistName || undefined,
 					isLibrary: false,
 					shuffled: false,
 				}),
@@ -6767,17 +6952,24 @@ function renderCatalogDetail() {
 					kind,
 					id,
 					title,
+					artist: catalogArtistName || undefined,
 					isLibrary: false,
 					shuffled: true,
 				}),
 		),
+		canClickCatalogArtist
+			? () =>
+					jumpToArtist(catalogArtistName, {
+						catalogId: rows && rows[0] ? rows[0].catalogId : detail.catalogSongId,
+						songTitle: rows && rows[0] ? rows[0].title : '',
+					})
+			: null,
 	);
 	const actionsRow = heroEl.querySelector('.hero-actions');
-	const collectionBtn = makeCollectionAddButton(
-		{ kind, id, title, subtitle },
-		'am-pill',
-		'pill',
-	);
+	const addCollectionId = detail.resolvedCatalogId || (id.startsWith('lookup:') ? '' : id);
+	const collectionBtn = addCollectionId
+		? makeCollectionAddButton({ kind, id: addCollectionId, title, subtitle }, 'am-pill', 'pill')
+		: null;
 	if (actionsRow && collectionBtn) {
 		actionsRow.appendChild(collectionBtn);
 	}
@@ -6799,7 +6991,11 @@ function renderCatalogDetail() {
 		slot.appendChild(trackList(rows, title, kind === 'playlist'));
 	} else {
 		slot.appendChild(empty('正在读取曲目…'));
-		requestCatalogTracks(kind, id);
+		requestCatalogTracks(kind, id, false, {
+			title,
+			artist: catalogArtistName,
+			catalogSongId: detail.catalogSongId || '',
+		});
 	}
 	container.appendChild(slot);
 	content.replaceChildren(container);
@@ -6912,7 +7108,7 @@ function renderDetail() {
 				: [album.year, libCount ? `${libCount} 首歌曲` : ''].filter(Boolean);
 		const artistName = (album.artist || '').trim();
 		const targetArtist = (album.primaryArtist || artistName).trim();
-		const hasArtist = targetArtist && (library.artists || []).some((a) => a.name === targetArtist);
+		const canClickArtist = targetArtist && canNavigateToArtist(targetArtist);
 
 		const banner = document.createElement('section');
 		banner.className = 'album-hero';
@@ -6945,7 +7141,13 @@ function renderDetail() {
 						...(canSearchCatalog() ? { scope: playScopeOf() } : {}),
 					}),
 			),
-			hasArtist ? () => openDetail({ kind: 'artist', name: targetArtist, label: targetArtist }, detailFrom) : null,
+			canClickArtist
+				? () =>
+						jumpToArtist(targetArtist, {
+							catalogId: (detailTracks && detailTracks[0] && detailTracks[0].catalogId) || '',
+							songTitle: (detailTracks && detailTracks[0] && detailTracks[0].title) || '',
+						})
+				: null,
 			{ caseStyle },
 		);
 		if (desktopScopeEnabled) {
@@ -8162,14 +8364,13 @@ function renderSongs() {
 		if (jumpEl) {
 			e.stopPropagation();
 			if (jumpEl.dataset.jump === 'artist') {
-				jumpToArtist(song.primaryArtist || song.artist);
+				jumpToArtist(song.primaryArtist || song.artist, { catalogId: song.catalogId, songTitle: song.title });
 			} else if (jumpEl.dataset.jump === 'album') {
-				const match = (library.albums || []).find(
-					(a) => a.title === song.album && (!song.artist || a.artist === song.artist),
-				);
-				if (match) {
-					openDetail({ kind: 'album', id: match.id, label: match.title }, 'songs');
-				}
+				jumpToAlbum(song.album, song.artist, {
+					catalogId: song.catalogId,
+					albumCatalogId: song.albumCatalogId,
+					artworkUrl: song.artworkUrl,
+				});
 			}
 			return;
 		}
@@ -12549,7 +12750,11 @@ function updateBar() {
 
 	if (has) {
 		el('bar-title').textContent = state.title || '';
-		renderArtistAlbumLinks(el('bar-artist'), state.artist, state.album);
+		renderArtistAlbumLinks(el('bar-artist'), state.artist, state.album, {
+			catalogId: state.catalogId,
+			songTitle: state.title,
+			artworkUrl: state.artworkUrl,
+		});
 		const thumbUrl = state.artworkUrl ? artSize(state.artworkUrl, 120) : '';
 		if (thumbUrl !== lastBarArtworkUrl) {
 			lastBarArtworkUrl = thumbUrl;
@@ -12702,7 +12907,11 @@ function updateNow() {
 		return;
 	}
 	el('now-title').textContent = state.title || '';
-	renderArtistAlbumLinks(el('now-sub'), state.artist, state.album);
+	renderArtistAlbumLinks(el('now-sub'), state.artist, state.album, {
+		catalogId: state.catalogId,
+		songTitle: state.title,
+		artworkUrl: state.artworkUrl,
+	});
 	updateNowQuality(state.audioQuality || null);
 	el('now-tape-title').textContent = [state.title, state.artist].filter(Boolean).join(' · ');
 	const bigUrl = state.artworkUrl ? artSize(state.artworkUrl, 640) : '';

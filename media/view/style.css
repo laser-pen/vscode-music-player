@@ -2380,6 +2380,17 @@ body.vscode-light .hero-crystal-disc {
 	text-decoration: underline;
 }
 
+.track-artist-sub.is-link,
+.compact-song-artist.is-link {
+	cursor: pointer;
+}
+
+.track-artist-sub.is-link:hover,
+.compact-song-artist.is-link:hover {
+	color: var(--am-fg);
+	text-decoration: underline;
+}
+
 .hero-line {
 	font-size: 12px;
 	color: var(--am-fg-muted);

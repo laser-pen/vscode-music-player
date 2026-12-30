@@ -1613,4 +1613,102 @@ describe('Webview and browser-mode strict isolation', () => {
 		assert.match(swiftSrc, /AXIsProcessTrusted/);
 		assert.match(swiftSrc, /AXManualAccessibility/);
 	});
+
+	it('resolveCatalogArtist() resolves un-added artists via song catalogId or artist search and respects Web mode gating', async () => {
+		const tokens = createTokens();
+
+		// 1. Exact resolution via catalogSongId (?include=artists)
+		{
+			useFetch((record) => {
+				if (record.url.includes('/v1/catalog/jp/songs/1810796702?include=artists')) {
+					return jsonResponse(200, {
+						data: [
+							{
+								id: '1810796702',
+								type: 'songs',
+								relationships: {
+									artists: { data: [{ id: '183313439', type: 'artists' }] },
+								},
+							},
+						],
+					});
+				}
+				if (record.url.includes('/v1/catalog/jp/artists/183313439?views=top-songs,full-albums')) {
+					return jsonResponse(200, {
+						data: [
+							{
+								id: '183313439',
+								type: 'artists',
+								attributes: { name: 'Ed Sheeran', genreNames: ['Pop'] },
+								views: {
+									'top-songs': { data: [songResource('1810796702', { name: 'Drive', artistName: 'Ed Sheeran' })] },
+									'full-albums': { data: [] },
+								},
+							},
+						],
+					});
+				}
+				return jsonResponse(404, {});
+			});
+			const client = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: async () => undefined,
+				language: () => 'storefront',
+			});
+			const artist = await client.resolveCatalogArtist({
+				name: 'Ed Sheeran',
+				catalogSongId: '1810796702',
+			});
+			assert.ok(artist);
+			assert.equal(artist.id, '183313439');
+			assert.equal(artist.name, 'Ed Sheeran');
+			assert.equal(artist.topSongs.length, 1);
+		}
+
+		// 2. Name-only search resolution (e.g. song played directly in Music.app without catalogId)
+		{
+			useFetch((record) => {
+				if (record.url.includes('/v1/catalog/jp/search?') && record.url.includes('types=artists')) {
+					return jsonResponse(200, {
+						results: {
+							artists: {
+								data: [{ id: '55501', type: 'artists', attributes: { name: 'Don Toliver' } }],
+							},
+						},
+					});
+				}
+				if (record.url.includes('/v1/catalog/jp/artists/55501?views=top-songs,full-albums')) {
+					return jsonResponse(200, {
+						data: [
+							{
+								id: '55501',
+								type: 'artists',
+								attributes: { name: 'Don Toliver', genreNames: ['Hip-Hop/Rap'] },
+								views: { 'top-songs': { data: [] }, 'full-albums': { data: [] } },
+							},
+						],
+					});
+				}
+				return jsonResponse(404, {});
+			});
+			const client = new AppleMusicCatalogClient({
+				tokens,
+				tryUserToken: async () => undefined,
+				language: () => 'storefront',
+			});
+			const artist = await client.resolveCatalogArtist({
+				name: 'Don Toliver & Doja Cat',
+				songTitle: 'Lose My Mind (feat. Doja Cat)',
+			});
+			assert.ok(artist);
+			assert.equal(artist.id, '55501');
+			assert.equal(artist.name, 'Don Toliver');
+		}
+
+		// 3. Webview strictly gates catalog artist/album fallback behind canSearchCatalog()
+		const mainSrc = fs.readFileSync(path.join(ROOT, 'media/view/main.js'), 'utf8');
+		assert.match(mainSrc, /function canNavigateToArtist\(artistName\)[\s\S]*?return canSearchCatalog\(\)/);
+		assert.match(mainSrc, /function jumpToArtist\(artistName, hint = null\)[\s\S]*?if \(!canSearchCatalog\(\)/);
+		assert.match(mainSrc, /function jumpToAlbum\(albumTitle, artistName, hint = null\)[\s\S]*?if \(!canSearchCatalog\(\)/);
+	});
 });
