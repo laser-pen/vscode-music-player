@@ -1659,14 +1659,44 @@ async function resolveFullAlbumTracks(
 	if (!resolved || !resolved.tracks.length) {
 		return undefined;
 	}
-	const mapped = resolved.tracks.map((track) => {
+	const matchAlbumLibraryTrack = (track: Track): Track => {
 		const preferred = preferLibraryTrack(track);
+		if (!preferred.id.startsWith('cat:') || !libraryTracks.length) {
+			return {
+				...preferred,
+				albumCatalogId: preferred.albumCatalogId ?? resolved.catalogAlbumId,
+				trackNumber: preferred.trackNumber ?? track.trackNumber,
+			};
+		}
+		// Cross-language fallback within the same album (e.g. localized "Michi" vs native "道"):
+		// match by exact trackNumber + close durationMs.
+		if (track.trackNumber && track.trackNumber > 0) {
+			const numMatch = libraryTracks.find((lib) => {
+				if (lib.trackNumber !== track.trackNumber) {
+					return false;
+				}
+				if (lib.durationMs > 0 && track.durationMs > 0) {
+					return Math.abs(lib.durationMs - track.durationMs) <= 3500;
+				}
+				return true;
+			});
+			if (numMatch) {
+				return {
+					...numMatch,
+					catalogId: numMatch.catalogId ?? track.catalogId,
+					albumCatalogId: numMatch.albumCatalogId ?? resolved.catalogAlbumId,
+					artworkUrl: numMatch.artworkUrl ?? track.artworkUrl,
+					trackNumber: numMatch.trackNumber ?? track.trackNumber,
+				};
+			}
+		}
 		return {
 			...preferred,
 			albumCatalogId: preferred.albumCatalogId ?? resolved.catalogAlbumId,
 			trackNumber: preferred.trackNumber ?? track.trackNumber,
 		};
-	});
+	};
+	const mapped = resolved.tracks.map(matchAlbumLibraryTrack);
 	fullAlbumCache.set(cacheKey, {
 		catalogAlbumId: resolved.catalogAlbumId,
 		tracks: mapped,

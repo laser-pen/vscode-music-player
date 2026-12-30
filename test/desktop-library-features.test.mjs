@@ -1577,4 +1577,40 @@ describe('Webview and browser-mode strict isolation', () => {
 			assert.equal(res.tracks.length, 2);
 		}
 	});
+
+	it('catalogTracksOf() keeps storefront titles in zh-en mode (no ?l=en-US romaji corruption) and wires macOS native playCatalogTrack', async () => {
+		const tokens = createTokens();
+		const { calls } = useFetch((record) => {
+			assert.ok(
+				record.url.includes('/v1/catalog/jp/albums/1148486369/tracks?limit=100'),
+				`unexpected url: ${record.url}`,
+			);
+			assert.ok(
+				!record.url.includes('l=en-US'),
+				`zh-en mode must not pass ?l=en-US to catalogTracksOf (got ${record.url})`,
+			);
+			return jsonResponse(200, {
+				data: [songResource('1148486531', { name: '道', artistName: '宇多田光', albumName: 'Fantôme', trackNumber: 1 })],
+			});
+		});
+		const client = new AppleMusicCatalogClient({
+			tokens,
+			tryUserToken: async () => undefined,
+			language: () => 'zh-en',
+		});
+		const tracks = await client.catalogTracksOf('album', '1148486369');
+		assert.equal(calls.length, 1);
+		assert.equal(tracks.length, 1);
+		assert.equal(tracks[0].title, '道');
+
+		const macBackendSrc = fs.readFileSync(path.join(ROOT, 'src/play/macos-music-backend.ts'), 'utf8');
+		assert.match(macBackendSrc, /'playCatalogTrack'/);
+		assert.match(macBackendSrc, /album\/\$\{track\.albumCatalogId\}\?i=\$\{track\.catalogId\}/);
+		assert.doesNotMatch(macBackendSrc, /切换网页引擎 \(Browser CDP\) 播放未入库曲目/);
+
+		const swiftSrc = fs.readFileSync(path.join(ROOT, 'bridge/macos-music-helper.swift'), 'utf8');
+		assert.match(swiftSrc, /case "playCatalogTrack":/);
+		assert.match(swiftSrc, /AXIsProcessTrusted/);
+		assert.match(swiftSrc, /AXManualAccessibility/);
+	});
 });

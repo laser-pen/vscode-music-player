@@ -602,6 +602,7 @@ export class AppleMusicCatalogClient {
 
 	async catalogTracksOf(kind: 'album' | 'playlist', catalogId: string): Promise<Track[]> {
 		const lang = this.language();
+		const mode = normalizeMetadataLanguage(lang);
 		const encodedId = encodeURIComponent(catalogId);
 		const isLibraryId =
 			(kind === 'album' && catalogId.startsWith('l.')) ||
@@ -613,6 +614,10 @@ export class AppleMusicCatalogClient {
 			: kind === 'album'
 				? `/v1/catalog/${this.storefront}/albums/${encodedId}/tracks?limit=100`
 				: `/v1/catalog/${this.storefront}/playlists/${encodedId}/tracks?limit=100`;
+		// In `zh-en` mode, fetch storefront-native titles first so Kanji titles (e.g. "道")
+		// are not romanized by `?l=en-US` and `MetadataLocalizer` preserves `nativeTitle`
+		// for reliable macOS/Windows local library matching.
+		const reqLang = mode === 'zh-en' ? 'storefront' : lang;
 		let rawTracks: Track[] = [];
 		try {
 			const tracks = await this.withOptionalUser(async (dev, user) => {
@@ -620,7 +625,7 @@ export class AppleMusicCatalogClient {
 					return [];
 				}
 				const out: Track[] = [];
-				let next: string | undefined = withLanguage(basePath, lang);
+				let next: string | undefined = withLanguage(basePath, reqLang);
 				for (let pageIndex = 0; pageIndex < 2 && next; pageIndex += 1) {
 					const reqPath = pathOf(next);
 					const page: PagedResources | undefined = user
@@ -659,7 +664,6 @@ export class AppleMusicCatalogClient {
 				throw err;
 			}
 		}
-		const mode = normalizeMetadataLanguage(this.language());
 		if (mode === 'storefront' || rawTracks.length === 0) {
 			return rawTracks;
 		}

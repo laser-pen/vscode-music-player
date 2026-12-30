@@ -360,6 +360,9 @@ export class MacMusicAppBackend implements PlaybackBackend {
 	private lastKnownPlayingPosMs = 0;
 	private lastKnownDurationMs = 0;
 	private lastPlayingTimestamp = 0;
+	private navInFlight = false;
+	private activeCatalogAlbumId: string | undefined;
+	private promptedAccessibility = false;
 	private readonly pushHandlers = new Set<(state: NowPlaying | undefined, meta?: StatePushMeta) => void>();
 
 	constructor(
@@ -461,7 +464,7 @@ export class MacMusicAppBackend implements PlaybackBackend {
 	}
 
 	private async handlePlayerInfoEvent(info: Record<string, unknown>): Promise<void> {
-		if (this.disposed) {
+		if (this.disposed || this.navInFlight) {
 			return;
 		}
 		const now = Date.now();
@@ -610,7 +613,9 @@ export class MacMusicAppBackend implements PlaybackBackend {
 
 	async signOut(): Promise<void> {
 		this.wasPlayingManagedTrack = false;
+		this.navInFlight = false;
 		this.activeTrackId = undefined;
+		this.activeCatalogAlbumId = undefined;
 		this.connected = false;
 	}
 
@@ -639,9 +644,13 @@ export class MacMusicAppBackend implements PlaybackBackend {
 			return;
 		}
 		const seq = ++this.navSeq;
-		await ensureMacMusicAppRunning();
-		this.startWatcher();
-		this.connected = true;
+		const prevIndex = this.currentIndex;
+		const prevCatalogAlbumId = this.activeCatalogAlbumId;
+		this.navInFlight = true;
+		this.wasPlayingManagedTrack = false;
+		this.lastKnownPlayingPosMs = 0;
+		this.lastKnownDurationMs = track.durationMs;
+		this.lastPlayingTimestamp = 0;
 		this.previousTrackId = this.activeTrackId;
 		this.currentIndex = index;
 		this.activeTrackId = track.id;
@@ -650,74 +659,200 @@ export class MacMusicAppBackend implements PlaybackBackend {
 		this.completionInFlightUntil = 0;
 		this.userPaused = false;
 
-		const res = this.nativeBridge
-			? await this.nativeBridge.call<{ ok: boolean; id?: string; error?: string }>(
-					'playTrack',
-					{
-						trackId: track.id,
-						title: track.title,
-						artist: track.artist,
-						nativeTitle: track.nativeTitle || '',
-						nativeArtist: track.nativeArtist || '',
-					},
-					12_000,
-				)
-			: await runJxaJson<{ ok: boolean; id?: string; error?: string }>(
-					JXA_PLAY_TRACK,
-					[
-						track.id,
-						track.title,
-						track.artist,
-						track.nativeTitle || '',
-						track.nativeArtist || '',
-					],
-					12_000,
-				);
-		if (seq !== this.navSeq) {
-			return;
-		}
-		let openedInCatalog = false;
-		if (!res?.ok) {
-			if (!track.catalogId) {
-				diagnostics.error(
-					'macos-music',
-					`playTrack failed (not in library/playlists, no catalogId): title="${track.title}" id=${track.id}`,
-				);
-				throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
-			}
-			const url = `music://music.apple.com/${this.storefront}/song/${track.catalogId}`;
-			diagnostics.info(
-				'macos-music',
-				`track not in local Music.app library, opening catalog URL: title="${track.title}" catalogId=${track.catalogId}`,
-			);
-			const opened = await runJxaJson<{ ok?: boolean; openedPageOnly?: boolean; id?: string; error?: string }>(
-				JXA_OPEN_CATALOG_SONG,
-				[url],
-				12_000,
-			).catch(() => undefined);
+		try {
+			await ensureMacMusicAppRunning();
+			this.startWatcher();
+			this.connected = true;
+
+			const res = this.nativeBridge
+				? await this.nativeBridge.call<{ ok: boolean; id?: string; error?: string }>(
+						'playTrack',
+						{
+							trackId: track.id,
+							title: track.title,
+							artist: track.artist,
+							nativeTitle: track.nativeTitle || '',
+							nativeArtist: track.nativeArtist || '',
+						},
+						12_000,
+					)
+				: await runJxaJson<{ ok: boolean; id?: string; error?: string }>(
+						JXA_PLAY_TRACK,
+						[
+							track.id,
+							track.title,
+							track.artist,
+							track.nativeTitle || '',
+							track.nativeArtist || '',
+						],
+						12_000,
+					);
 			if (seq !== this.navSeq) {
 				return;
 			}
-			if (!opened?.ok) {
-				diagnostics.error(
-					'macos-music',
-					`catalog URL did not start playback in Music.app (openedPageOnly=${Boolean(opened?.openedPageOnly)}): title="${track.title}" catalogId=${track.catalogId}`,
-				);
-				throw new Error(
-					`「${track.title}」尚未同步到 macOS「音乐」资料库，已在「音乐」App 打开页面；可直接添加到资料库或在设置中切换网页引擎 (Browser CDP) 播放未入库曲目`,
-				);
+			let openedInCatalog = false;
+			let catalogOpenedId: string | undefined;
+			let catalogOpenedName: string | undefined;
+			if (!res?.ok) {
+				if (!track.catalogId) {
+					diagnostics.error(
+						'macos-music',
+						`playTrack failed (not in library/playlists, no catalogId): title="${track.title}" id=${track.id}`,
+					);
+					throw new Error(`未在 macOS「音乐」资料库中找到曲目：${track.title}`);
+				}
+
+				// Fast-path: advancing to the immediate next track on the same active catalog album
+				// uses Music.app's native Up Next queue via AppleScript `next track` (~150ms, zero UI focus change).
+				const normTitle = (s: string | undefined) =>
+					(s ?? '')
+						.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]/gi, '')
+						.trim()
+						.toLowerCase()
+						.replace(/\s+/g, ' ')
+						.normalize('NFKC');
+				const targetNorms = [normTitle(track.nativeTitle), normTitle(track.title)].filter(Boolean);
+				if (
+					this.nativeBridge &&
+					prevIndex >= 0 &&
+					index === prevIndex + 1 &&
+					track.albumCatalogId &&
+					prevCatalogAlbumId === track.albumCatalogId
+				) {
+					try {
+						await this.nativeBridge.call<boolean>('nextTrack', {}, 4_000);
+						for (let attempt = 0; attempt < 5; attempt++) {
+							await new Promise((r) => setTimeout(r, 110));
+							if (seq !== this.navSeq) {
+								return;
+							}
+							const raw = await this.nativeBridge.call<RawMacState>('state', {}, 3_000).catch(() => undefined);
+							const curName = normTitle(raw?.track?.name);
+							if (
+								raw?.playerState === 'playing' &&
+								curName &&
+								targetNorms.some((t) => curName === t || (t.length >= 2 && (curName.includes(t) || t.includes(curName))))
+							) {
+								openedInCatalog = true;
+								catalogOpenedId = raw.track?.id || undefined;
+								catalogOpenedName = raw.track?.name || undefined;
+								diagnostics.info(
+									'macos-music',
+									`fast same-album nextTrack OK: title="${track.title}" musicTrack="${catalogOpenedName || ''}"`,
+								);
+								break;
+							}
+						}
+					} catch {
+						// Fall back to catalog URL playback cleanly.
+					}
+				}
+
+				if (!openedInCatalog) {
+					const url = track.albumCatalogId
+						? `music://music.apple.com/${this.storefront}/album/${track.albumCatalogId}?i=${track.catalogId}`
+						: `music://music.apple.com/${this.storefront}/song/${track.catalogId}`;
+					diagnostics.info(
+						'macos-music',
+						`track not in local Music.app library, opening catalog URL: title="${track.title}" catalogId=${track.catalogId} url=${url}`,
+					);
+					const opened = this.nativeBridge
+						? await this.nativeBridge
+								.call<{
+									ok?: boolean;
+									openedPageOnly?: boolean;
+									needsAccessibility?: boolean;
+									axTrusted?: boolean;
+									superseded?: boolean;
+									id?: string;
+									name?: string;
+									method?: string;
+									diag?: string;
+									error?: string;
+								}>(
+									'playCatalogTrack',
+									{
+										url,
+										title: track.title,
+										nativeTitle: track.nativeTitle || '',
+										artist: track.artist,
+										nativeArtist: track.nativeArtist || '',
+										album: track.album || '',
+										trackNumber: track.trackNumber || 0,
+										promptAccessibility: !this.promptedAccessibility,
+									},
+									18_000,
+								)
+								.catch((err) => {
+									diagnostics.warn(
+										'macos-music',
+										`native playCatalogTrack error: ${err instanceof Error ? err.message : String(err)}`,
+									);
+									return undefined;
+								})
+						: await runJxaJson<{
+								ok?: boolean;
+								openedPageOnly?: boolean;
+								needsAccessibility?: boolean;
+								axTrusted?: boolean;
+								superseded?: boolean;
+								id?: string;
+								name?: string;
+								method?: string;
+								diag?: string;
+								error?: string;
+							}>(JXA_OPEN_CATALOG_SONG, [url], 12_000).catch(() => undefined);
+					if (seq !== this.navSeq || opened?.superseded) {
+						return;
+					}
+					if (!opened?.ok) {
+						if (opened?.needsAccessibility) {
+							this.promptedAccessibility = true;
+							diagnostics.warn(
+								'macos-music',
+								`catalog playback requires macOS Accessibility permission for VS Code: title="${track.title}" catalogId=${track.catalogId}`,
+							);
+							throw new Error(
+								`「${track.title}」未在资料库中，已在「音乐」App 打开页面。macOS 桌面端直接播放未入库 Apple Music 曲目需授权 VS Code 的「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能），授权后即可直接播放任意曲目。`,
+							);
+						}
+						diagnostics.error(
+							'macos-music',
+							`catalog URL did not start playback in Music.app (openedPageOnly=${Boolean(opened?.openedPageOnly)} axTrusted=${Boolean(opened?.axTrusted)} diag=${opened?.diag || 'none'}): title="${track.title}" catalogId=${track.catalogId}`,
+						);
+						throw new Error(
+							`「${track.title}」已在 macOS「音乐」App 中打开页面，但未能自动触发播放；请确认「音乐」App 已登录 Apple Music 订阅并保持窗口可见后重试。`,
+						);
+					}
+					openedInCatalog = true;
+					catalogOpenedId = opened.id || undefined;
+					catalogOpenedName = opened.name || undefined;
+					diagnostics.info(
+						'macos-music',
+						`catalog playback started via ${opened.method || 'url'}: title="${track.title}" musicTrack="${catalogOpenedName || ''}"`,
+					);
+				}
 			}
-			openedInCatalog = true;
+			if (openedInCatalog) {
+				this.activeTrackId = catalogOpenedId || track.id;
+				this.activeCatalogAlbumId = track.albumCatalogId;
+				if (catalogOpenedName) {
+					this.activeTrackTitle = catalogOpenedName;
+				}
+			} else if (res?.id) {
+				this.activeTrackId = res.id;
+				this.activeCatalogAlbumId = undefined;
+			}
+			this.lastCommandAt = Date.now();
+			this.wasPlayingManagedTrack = true;
+			this.lastKnownPlayingPosMs = 0;
+			this.lastKnownDurationMs = track.durationMs;
+			this.lastPlayingTimestamp = Date.now();
+		} finally {
+			if (seq === this.navSeq) {
+				this.navInFlight = false;
+			}
 		}
-		if (openedInCatalog) {
-			this.activeTrackId = track.id;
-		} else if (res?.id) {
-			this.activeTrackId = res.id;
-		}
-		this.wasPlayingManagedTrack = true;
-		this.lastKnownPlayingPosMs = 0;
-		this.lastKnownDurationMs = track.durationMs;
-		this.lastPlayingTimestamp = Date.now();
 
 		// Push an immediate confirmed state shortly after playback begins.
 		setTimeout(() => {
@@ -825,6 +960,9 @@ export class MacMusicAppBackend implements PlaybackBackend {
 			return { state: undefined, stateCode: 0 };
 		}
 		this.connected = true;
+		if (this.navInFlight) {
+			return { state: undefined, stateCode: 1 };
+		}
 		if (raw.playerState === 'stopped' || !raw.track?.id) {
 			if (this.wasPlayingManagedTrack && !this.userPaused) {
 				const elapsed = this.lastPlayingTimestamp > 0 ? Date.now() - this.lastPlayingTimestamp : 0;
@@ -905,14 +1043,37 @@ export class MacMusicAppBackend implements PlaybackBackend {
 			this.lastPlayingTimestamp = Date.now();
 		}
 
-		const idx = this.queueTracks.findIndex((q) => q.id === t.id);
+		let idx = this.queueTracks.findIndex((q) => q.id === t.id);
+		if (idx < 0 && t.name) {
+			const norm = (s: string | undefined) =>
+				(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ').normalize('NFKC');
+			const tn = norm(t.name);
+			const ta = norm(t.artist);
+			idx = this.queueTracks.findIndex((q) => {
+				const titleHit = norm(q.title) === tn || (!!q.nativeTitle && norm(q.nativeTitle) === tn);
+				if (!titleHit) {
+					return false;
+				}
+				if (!ta) {
+					return true;
+				}
+				return (
+					norm(q.artist) === ta ||
+					norm(q.primaryArtist) === ta ||
+					(!!q.nativeArtist && norm(q.nativeArtist) === ta) ||
+					norm(q.artist).includes(ta) ||
+					ta.includes(norm(q.artist))
+				);
+			});
+		}
 		if (idx >= 0) {
 			this.currentIndex = idx;
 		}
 		const matched = idx >= 0 ? this.queueTracks[idx] : undefined;
 
 		const state: NowPlaying = {
-			trackId: t.id,
+			trackId: matched?.id ?? t.id,
+			catalogId: matched?.catalogId,
 			title: t.name,
 			artist: t.artist,
 			album: t.album,
